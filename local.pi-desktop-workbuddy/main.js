@@ -1024,7 +1024,6 @@ async function statusDocument(options) {
     pluginVersion: pluginVersion(),
     distribution: distributionSetting(),
     declaration: runtimeState.write,
-    declaration: runtimeState.write,
     hostReloadRequired: pendingHostReload,
     // Kept separate from `hostReloadRequired`: that flag tracks a declaration
     // the host has not picked up yet, this one tracks an address the host is

@@ -10,6 +10,11 @@
       "name": "Keep junk off C:",
       "description": "Keep test, log, cache, and temp files out of the system drive, Desktop, and Downloads. Junk stays in the current project's Temp or scratch.",
       "safetyNotes": "Behavioral confinement, not a disk lock. The plugin only classifies paths and injects agent rules. It does not change ACLs or use the network."
+    },
+    "zh-CN": {
+      "name": "工作区文件隔离守卫",
+      "description": "防止智能体将测试、日志、缓存与临时文件写入系统盘、桌面或下载目录，将其收敛到项目 Temp 或 PI scratch 目录。",
+      "safetyNotes": "仅提供路径合规校验与临时目录环境变量约束，不修改系统权限，不发起任何网络请求。"
     }
   },
   "author": "xingleiwu",

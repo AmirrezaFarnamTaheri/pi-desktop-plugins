@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PI-Desktop Plugins Workbench</title>
-  <meta name="description" content="Interactive host workbench and runtime shim for all 19 PI-Desktop plugins in this repository." />
+  <meta name="description" content="Interactive host workbench and runtime shim for all PI-Desktop plugins in this repository." />
   <meta property="og:title" content="PI-Desktop Plugins Workbench" />
-  <meta property="og:description" content="Interactive host workbench and runtime shim for all 19 PI-Desktop plugins in this repository." />
+  <meta property="og:description" content="Interactive host workbench and runtime shim for all PI-Desktop plugins in this repository." />
   <style>
     :root {
       color-scheme: light;
@@ -184,8 +184,22 @@
 
       var $ = function (id) { return document.getElementById(id); };
 
-      function showToast(msg, level) {
+      var seenToastIds = new Set();
+      var recentToasts = new Map();
+
+      function showToast(msg, level, id) {
         if (!msg) return;
+        if (id) {
+          if (seenToastIds.has(id)) return;
+          seenToastIds.add(id);
+          if (seenToastIds.size > 100) seenToastIds.clear();
+        }
+        var dedupeKey = (level || 'info') + ':' + msg;
+        var now = Date.now();
+        var prev = recentToasts.get(dedupeKey) || 0;
+        if (now - prev < 600) return;
+        recentToasts.set(dedupeKey, now);
+
         var host = $('toasts');
         var el = document.createElement('div');
         el.className = 'toast' + (level ? ' ' + level : '');
@@ -748,24 +762,88 @@
         if (p.agentExtensions && p.agentExtensions.length) {
           var extCard = document.createElement('div');
           extCard.className = 'card';
-          extCard.innerHTML = '<div class="tool-head"><h3>Agent Extensions (' + p.agentExtensions.length + ')</h3><button type="button" class="btn btn-primary" id="simExtBtn">Simulate before_agent_start</button></div><p></p>';
+          extCard.innerHTML = '<div class="tool-head"><h3>Agent Extensions (' + p.agentExtensions.length + ')</h3><button type="button" class="btn btn-primary" id="simExtBtn">Simulate Extension Hooks</button></div><p></p>';
           extCard.querySelector('p').textContent = 'Files: ' + p.agentExtensions.join(', ');
+
+          var hookRow = document.createElement('div');
+          hookRow.style.display = 'grid';
+          hookRow.style.gridTemplateColumns = '160px 1fr';
+          hookRow.style.gap = '8px';
+          hookRow.style.marginBottom = '8px';
+
+          var hookSelect = document.createElement('select');
+          hookSelect.className = 'setting-input';
+          [
+            ['all', 'All hooks'],
+            ['before_agent_start', 'before_agent_start'],
+            ['tool_call', 'tool_call gate'],
+            ['agent_end', 'agent_end'],
+          ].forEach(function (pair) {
+            var opt = document.createElement('option');
+            opt.value = pair[0];
+            opt.textContent = pair[1];
+            hookSelect.appendChild(opt);
+          });
+
+          var toolNameInput = document.createElement('input');
+          toolNameInput.type = 'text';
+          toolNameInput.className = 'setting-input';
+          toolNameInput.placeholder = 'Simulated toolName (e.g. bash, write, task)';
+          toolNameInput.value = p.id === 'pi.thinkrail'
+            ? 'write'
+            : p.id === 'eskwisit.llm-superagent'
+              ? 'task'
+              : p.id === 'io.github.xideadev.skill-hub'
+                ? 'write'
+                : 'bash';
+
+          hookRow.appendChild(hookSelect);
+          hookRow.appendChild(toolNameInput);
+
           var promptInput = document.createElement('textarea');
           promptInput.className = 'args-input';
           promptInput.value = 'You are a coding agent working in the PI-Desktop workspace.';
+
+          var toolArgsInput = document.createElement('textarea');
+          toolArgsInput.className = 'args-input';
+          toolArgsInput.value = JSON.stringify(
+            p.id === 'io.github.xideadev.skill-hub'
+              ? { path: '.agents/skills/demo/SKILL.md', content: 'test' }
+              : p.id === 'eskwisit.llm-superagent'
+                ? { agent: 'explorer', task: 'inspect repo' }
+                : { path: 'README.md' },
+            null,
+            2,
+          );
+
           var extOut = document.createElement('pre');
           extOut.hidden = true;
           extCard.querySelector('#simExtBtn').onclick = async function () {
+            var parsedToolArgs = {};
+            try {
+              parsedToolArgs = toolArgsInput.value.trim() ? JSON.parse(toolArgsInput.value) : {};
+            } catch (err) {
+              extOut.hidden = false;
+              extOut.textContent = 'Invalid toolArgs JSON: ' + err.message;
+              return;
+            }
             var res = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/extension-test', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ systemPrompt: promptInput.value }),
+              body: JSON.stringify({
+                hook: hookSelect.value,
+                systemPrompt: promptInput.value,
+                toolName: toolNameInput.value.trim() || 'bash',
+                toolArgs: parsedToolArgs,
+              }),
             });
             var data = await res.json();
             extOut.hidden = false;
             extOut.textContent = JSON.stringify(data, null, 2);
           };
+          extCard.appendChild(hookRow);
           extCard.appendChild(promptInput);
+          extCard.appendChild(toolArgsInput);
           extCard.appendChild(extOut);
           wrap.appendChild(extCard);
         }
@@ -910,6 +988,41 @@
         await fetchPlugins();
       });
 
+      function connectHostEvents() {
+        if (typeof window.EventSource !== 'function') return;
+        try {
+          var es = new EventSource('/api/events');
+          es.addEventListener('toast', function (ev) {
+            try {
+              var entry = JSON.parse(ev.data);
+              showToast(entry.message, entry.level, entry.id);
+            } catch {}
+          });
+          es.addEventListener('navigate', function (ev) {
+            try {
+              var nav = JSON.parse(ev.data);
+              if (!nav || !nav.pluginId) return;
+              var p = state.plugins.find(function (item) { return item.id === nav.pluginId; });
+              if (!p || !p.views.length) return;
+              var targetView = (nav.opts && nav.opts.viewId && p.views.find(function (v) { return v.id === nav.opts.viewId; }))
+                || p.views[0];
+              if (state.mode !== 'plugin' || state.activeId !== p.id) {
+                selectPlugin(p.id).then(function () {
+                  if (targetView && state.activeTab !== targetView.id) {
+                    state.activeTab = targetView.id;
+                    renderMain();
+                  }
+                });
+              } else if (state.activeTab !== targetView.id) {
+                state.activeTab = targetView.id;
+                renderMain();
+              }
+            } catch {}
+          });
+        } catch {}
+      }
+
+      connectHostEvents();
       fetchPlugins().catch(function (err) {
         showToast('Failed to load plugins: ' + err.message, 'error');
       });

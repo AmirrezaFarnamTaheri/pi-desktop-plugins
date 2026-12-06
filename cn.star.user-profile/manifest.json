@@ -11,6 +11,11 @@
       "name": "User Profile",
       "description": "Hermes-style USER.md / MEMORY.md profile: bounded local facts injected each turn.",
       "safetyNotes": "Requests agent.extension (unsandboxed sidecar, same trust as the agent). Writes only ~/.pi/agent/user-profile/USER.md, MEMORY.md, and config.json. Does not call a remote memory API, does not write skills, and does not wrap MCP knowledge-graph memory."
+    },
+    "zh-CN": {
+      "name": "用户画像",
+      "description": "Hermes 风格的 USER.md / MEMORY.md 本地用户画像与记忆：每轮注入有界本地事实。",
+      "safetyNotes": "申请 agent.extension 权限（与智能体同信任级别）。仅读写 ~/.pi/agent/user-profile/ 下的 USER.md、MEMORY.md 与 config.json，不请求远程记忆接口。"
     }
   },
   "main": "main.js",

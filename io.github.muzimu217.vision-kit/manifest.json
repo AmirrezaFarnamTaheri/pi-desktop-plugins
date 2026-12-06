@@ -117,6 +117,11 @@
       "name": "Vision Kit",
       "description": "Reads local images into tool results, reports image metadata without decoding, and lists the images in the workspace so a vision model can look at them.",
       "safetyNotes": "Read-only. No network egress, no writes or deletes, nothing executed from image content. File access goes exclusively through the host's scoped fs API: workspace images per the declared glob scope, anything else requires an explicit user grant per path; the host's secret-file denylist always applies. Image bytes are attached to the current agent conversation as multimodal input only."
+    },
+    "zh-CN": {
+      "name": "视觉工具套件",
+      "description": "读取本地图片并作为多模态内容附加到对话中，同时提供只读图片元数据探测与工作区图片列表检索。",
+      "safetyNotes": "纯只读插件：无网络外联、无写删操作，所有文件读取均受宿主 scoped fs 接口与敏感路径黑名单管控。"
     }
   },
   "id": "io.github.muzimu217.vision-kit",

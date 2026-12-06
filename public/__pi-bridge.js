@@ -74,10 +74,6 @@
         throw new Error('Invalid JSON response from plugin host');
       }
 
-      if (channel === 'ui.showToast' && payload && payload.message) {
-        window.parent.postMessage({ __piToast: true, message: payload.message, level: payload.level || 'info' }, '*');
-      }
-
       if (!res.ok && (!data || data.ok !== false)) {
         throw new Error((data && data.error) || ('Host bridge error (' + res.status + ')'));
       }

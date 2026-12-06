@@ -51,10 +51,17 @@ const VIEW_LABELS = {
     branches: "Branches",
     blame: "Blame",
   },
+  "zh-CN": {
+    overview: "概览",
+    history: "历史",
+    diff: "变更",
+    branches: "分支",
+    blame: "追溯",
+  },
 };
 
 function isZhLocale(locale) {
-  return false; // English-only build
+  return String(locale || "").toLowerCase().startsWith("zh");
 }
 
 async function hostLocale() {

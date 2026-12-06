@@ -9,6 +9,11 @@
       "name": "PI Matt Workflow",
       "description": "Matt Pocock engineering skills for PI-Desktop: plan, implement, test, review. No memory, media, or MCP is bundled.",
       "safetyNotes": "Instruction documents only. Does not write files, start MCP, or register tools. Upstream skills are MIT from mattpocock/skills."
+    },
+    "zh-CN": {
+      "name": "PI Matt 工程工作流",
+      "description": "为 PI-Desktop 带来 Matt Pocock 工程技能集：规划、实现、测试与代码审查（纯指令文档，不含 MCP）。",
+      "safetyNotes": "仅包含提示词与工作流说明文档，不写文件、不启动 MCP 服务、不注册额外工具。"
     }
   },
   "author": "YahooYuan666",

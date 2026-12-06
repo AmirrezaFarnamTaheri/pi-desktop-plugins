@@ -10,6 +10,11 @@
       "name": "Git Lens",
       "description": "GitLens-inspired local Git management for PI-Desktop: status, history, diff, blame, branches, commits and stashes. Docks in the right work panel (no separate window). Human UI only — no agent tools.",
       "safetyNotes": "Runs the system git binary (git on PATH) against the repository root resolved from the currently open workspace; the plugin never touches files outside that repository, never passes shell strings (execFile with argument arrays, no shell), never sends network requests, and never reads credentials."
+    },
+    "zh-CN": {
+      "name": "Git Lens",
+      "description": "面向 PI-Desktop 的本地 Git 管理面板：支持状态总览、提交历史、差异对比、行级追溯、分支与贮藏管理（停靠右侧工作面板，纯人工操作界面）。",
+      "safetyNotes": "仅对当前工作区解析出的仓库根目录执行系统 git 命令（execFile 参数数组方式，无 shell 拼接），不外联网络、不读取凭据。"
     }
   },
   "author": "PI-Desktop",

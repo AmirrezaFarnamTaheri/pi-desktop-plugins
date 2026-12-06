@@ -66,6 +66,9 @@ const specGrep = textTool({
 		["pattern"],
 	),
 	async run(args, exec) {
+		if (!args || typeof args.pattern !== "string" || args.pattern.trim() === "") {
+			return { error: "spec_grep requires a non-empty `pattern` string." };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const entries = await index.contentEntries();
@@ -102,6 +105,9 @@ const specGet = textTool({
 		"Resolves forward and reverse edges across parent / depends-on / references / implements. Returns no prose body.",
 	parameters: params({ id: { type: "string", description: "The spec id to look up." } }, ["id"]),
 	async run(args, exec) {
+		if (!args || typeof args.id !== "string" || args.id.trim() === "") {
+			return { error: "spec_get requires a non-empty `id` string." };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });
@@ -158,6 +164,12 @@ const specGraph = textTool({
 		["root", "direction"],
 	),
 	async run(args, exec) {
+		if (!args || typeof args.root !== "string" || args.root.trim() === "") {
+			return { error: "spec_graph requires a non-empty `root` string." };
+		}
+		if (!SLICE_DIRECTIONS.includes(args.direction)) {
+			return { error: `spec_graph requires \`direction\` to be one of: ${SLICE_DIRECTIONS.join(", ")}.` };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const graph = await index.graph();
@@ -223,6 +235,18 @@ const specCreate = textTool({
 		["path", "id", "type", "title"],
 	),
 	async run(args, exec) {
+		if (!args || typeof args.path !== "string" || args.path.trim() === "") {
+			return { error: "spec_create requires a non-empty `path` string." };
+		}
+		if (typeof args.id !== "string" || args.id.trim() === "") {
+			return { error: "spec_create requires a non-empty `id` string." };
+		}
+		if (typeof args.type !== "string" || !SPEC_TYPES.includes(args.type)) {
+			return { error: `spec_create requires \`type\` to be one of: ${SPEC_TYPES.join(", ")}.` };
+		}
+		if (typeof args.title !== "string" || args.title.trim() === "") {
+			return { error: "spec_create requires a non-empty `title` string." };
+		}
 		const pi = host();
 		const key = exec.sessionId;
 		const fio = createFio(pi);
@@ -323,6 +347,9 @@ const specUpdate = textTool({
 		["id"],
 	),
 	async run(args, exec) {
+		if (!args || typeof args.id !== "string" || args.id.trim() === "") {
+			return { error: "spec_update requires a non-empty `id` string." };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });
@@ -355,6 +382,9 @@ const specDelete = textTool({
 	risk: "high",
 	parameters: params({ id: { type: "string", description: "Id of the spec to delete." } }, ["id"]),
 	async run(args, exec) {
+		if (!args || typeof args.id !== "string" || args.id.trim() === "") {
+			return { error: "spec_delete requires a non-empty `id` string." };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });

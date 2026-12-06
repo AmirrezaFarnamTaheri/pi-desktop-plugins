@@ -89,6 +89,11 @@
       "name": "Subscription Quotas",
       "description": "Visualize the remaining quota of your subscription accounts in the work panel — Anthropic (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter and more — as 5-hour / weekly / monthly / credit windows with remaining percentage, reset countdown and a progress bar (green = remaining, grey = used). Only accounts signed in on this machine are shown.",
       "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist; shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
+    },
+    "zh-CN": {
+      "name": "订阅配额监控",
+      "description": "在工作面板中可视化 Claude、ChatGPT、GitHub Copilot、OpenRouter 等订阅账号的 5 小时/周/月/余额剩余配额与重置倒计时。",
+      "safetyNotes": "OAuth 令牌使用本地加密保存在插件专属数据目录，不读取 PI-Desktop 主密钥库，推荐结果仅供参考且绝不自动切换宿主对话账号。"
     }
   },
   "id": "io.github.czp0312.subscription-quota",

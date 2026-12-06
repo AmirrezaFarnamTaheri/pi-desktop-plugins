@@ -20,6 +20,8 @@ const hostState = {
   locale: process.env.PI_LOCALE || 'en',
   toasts: [],
 };
+const hostEvents = new EventEmitter();
+hostEvents.setMaxListeners(50);
 
 // Realistic sample sessions & usage turns so Usage Dashboard and Trajectory render rich visualizations
 const SAMPLE_NOW = Date.now();
@@ -237,10 +239,16 @@ function walkRelFiles(baseDir, relDir, out, limit = 5000) {
   }
 }
 
+function resolveWorkspaceTarget(workspaceRoot, rel) {
+  return path.isAbsolute(rel)
+    ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
+    : safeResolveInside(workspaceRoot, rel);
+}
+
 function createHostFs(workspaceRoot) {
   return {
     async list(rel = '') {
-      const target = safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       const entries = await fs.promises.readdir(target, { withFileTypes: true });
       const results = [];
       for (const entry of entries) {
@@ -271,9 +279,7 @@ function createHostFs(workspaceRoot) {
       return all.filter((p) => regex.test(p));
     },
     async stat(rel) {
-      const target = path.isAbsolute(rel)
-        ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
-        : safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       const st = await fs.promises.stat(target);
       return {
         size: st.size,
@@ -283,15 +289,11 @@ function createHostFs(workspaceRoot) {
       };
     },
     async readText(rel) {
-      const target = path.isAbsolute(rel)
-        ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
-        : safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       return fs.promises.readFile(target, 'utf8');
     },
     async readRange(rel, start = 0, length = 65536) {
-      const target = path.isAbsolute(rel)
-        ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
-        : safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       const fh = await fs.promises.open(target, 'r');
       try {
         const buf = Buffer.alloc(Math.max(0, Math.min(length, 10 * 1024 * 1024)));
@@ -302,12 +304,12 @@ function createHostFs(workspaceRoot) {
       }
     },
     async writeText(rel, content) {
-      const target = safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
       await fs.promises.writeFile(target, String(content), 'utf8');
     },
     async remove(rel) {
-      const target = safeResolveInside(workspaceRoot, rel);
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
       await fs.promises.unlink(target);
     },
     async reveal(targetPath) {
@@ -338,7 +340,7 @@ function discoverPlugins() {
     const dataDir = path.join(TMP_DATA_ROOT, id);
     fs.mkdirSync(dataDir, { recursive: true });
 
-    // Initialize settings from manifest defaults
+    // Initialize settings from manifest defaults, then overlay persisted settings.json
     const settings = {};
     if (Array.isArray(manifest.contributes?.settings)) {
       for (const s of manifest.contributes.settings) {
@@ -347,7 +349,17 @@ function discoverPlugins() {
         }
       }
     }
-
+    const persistedSettingsPath = path.join(dataDir, 'settings.json');
+    if (fs.existsSync(persistedSettingsPath)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(persistedSettingsPath, 'utf8'));
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+          Object.assign(settings, saved);
+        }
+      } catch {
+        /* ignore corrupt settings cache */
+      }
+    }
 
     const record = {
       id,
@@ -375,6 +387,22 @@ function discoverPlugins() {
   return plugins;
 }
 
+function updatePluginSettings(record, next) {
+  if (next && typeof next === 'object' && !Array.isArray(next)) {
+    Object.assign(record.settings, next);
+    try {
+      const settingsPath = path.join(record.dataDir, 'settings.json');
+      const tmpPath = `${settingsPath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(record.settings, null, 2), 'utf8');
+      fs.renameSync(tmpPath, settingsPath);
+    } catch (err) {
+      console.warn(`[workbench] Failed persisting settings for ${record.id}:`, err.message);
+    }
+    record.events.emit('plugin:settingsChanged', { ...record.settings });
+  }
+  return { ...record.settings };
+}
+
 function pushToast(record, message, level = 'info') {
   const entry = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -385,6 +413,7 @@ function pushToast(record, message, level = 'info') {
   };
   hostState.toasts.unshift(entry);
   if (hostState.toasts.length > 20) hostState.toasts.length = 20;
+  hostEvents.emit('toast', entry);
 }
 
 function createPluginPi(record) {
@@ -421,10 +450,7 @@ function createPluginPi(record) {
         return { ...record.settings };
       },
       async setSettings(next) {
-        if (next && typeof next === 'object') {
-          Object.assign(record.settings, next);
-        }
-        return { ...record.settings };
+        return updatePluginSettings(record, next);
       },
     },
     commands: {
@@ -455,10 +481,14 @@ function createPluginPi(record) {
         pushToast(record, message, level);
       },
       async openPanel(opts = {}) {
-        record.lastActions.push({ type: 'openPanel', opts, at: Date.now() });
+        const payload = { type: 'openPanel', opts, at: Date.now() };
+        record.lastActions.push(payload);
+        if (record.loaded) hostEvents.emit('navigate', { pluginId: record.id, ...payload });
       },
       async revealView(opts = {}) {
-        record.lastActions.push({ type: 'revealView', opts, at: Date.now() });
+        const payload = { type: 'revealView', opts, at: Date.now() };
+        record.lastActions.push(payload);
+        if (record.loaded) hostEvents.emit('navigate', { pluginId: record.id, ...payload });
       },
     },
     shell: {
@@ -570,6 +600,25 @@ function createPluginPi(record) {
       },
       async cdp() {
         return { ok: false, error: 'CDP requires PI-Desktop host.' };
+      },
+    },
+    desktop: {
+      async listOperations() {
+        return [
+          { id: 'agent/prompt', description: 'Send prompt text to a bound host session' },
+        ];
+      },
+      async invoke(req = {}) {
+        const op = String(req?.operation || '');
+        const args = Array.isArray(req?.args) ? req.args : [];
+        if (op === 'agent/prompt') {
+          const payload = args[0] || {};
+          record.lastActions.push({ type: 'desktop.invoke', operation: op, payload, at: Date.now() });
+          const snippet = String(payload.content || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          pushToast(record, `Sent to session ${String(payload.sessionId || '').slice(-8)}: ${snippet}`, 'info');
+          return { ok: true, accepted: true };
+        }
+        throw new Error(`Unsupported desktop operation: ${op}`);
       },
     },
   };
@@ -686,6 +735,33 @@ app.use(express.json({ limit: '4mb' }));
 // Serve workbench client files
 app.use(express.static(path.join(WORKSPACE_ROOT, 'public')));
 
+// Server-Sent Events stream for real-time toasts & UI navigation
+app.get('/api/events', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+  });
+  res.write('retry: 3000\n\n');
+
+  const send = (event, data) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const onToast = (entry) => send('toast', entry);
+  const onNavigate = (nav) => send('navigate', nav);
+
+  hostEvents.on('toast', onToast);
+  hostEvents.on('navigate', onNavigate);
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), 25_000);
+  heartbeat.unref?.();
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    hostEvents.off('toast', onToast);
+    hostEvents.off('navigate', onNavigate);
+  });
+});
+
 // Host appearance & notifications API
 app.get('/api/appearance', (_req, res) => {
   res.json({
@@ -700,11 +776,15 @@ app.post('/api/appearance', (req, res) => {
   const { theme, locale } = req.body || {};
   if (theme === 'light' || theme === 'dark') hostState.theme = theme;
   if (typeof locale === 'string' && locale.trim()) hostState.locale = locale.trim();
-  res.json({
+  const payload = {
     theme: hostState.theme,
     base: hostState.theme,
     locale: hostState.locale,
-  });
+  };
+  for (const rec of plugins.values()) {
+    if (rec.loaded) rec.events.emit('appearance:changed', payload);
+  }
+  res.json(payload);
 });
 
 // Ecosystem audit report
@@ -770,16 +850,27 @@ app.post('/api/plugins/:id/service', async (req, res) => {
   }
 });
 
-// Simulate before_agent_start on a plugin's agentExtensions
+// Simulate before_agent_start, tool_call, and agent_end on a plugin's agentExtensions
 app.post('/api/plugins/:id/extension-test', async (req, res) => {
   const record = plugins.get(req.params.id);
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   const exts = Array.isArray(record.manifest.contributes?.agentExtensions) ? record.manifest.contributes.agentExtensions : [];
   if (!exts.length) return res.status(400).json({ ok: false, error: 'Plugin has no agentExtensions' });
 
+  const requestedHook = typeof req.body?.hook === 'string' ? req.body.hook : 'all';
   const basePrompt = typeof req.body?.systemPrompt === 'string'
     ? req.body.systemPrompt
     : 'You are a helpful coding assistant.';
+  const simToolName = typeof req.body?.toolName === 'string' ? req.body.toolName : 'bash';
+  const simToolArgs = req.body?.toolArgs && typeof req.body.toolArgs === 'object'
+    ? req.body.toolArgs
+    : { command: 'echo hello' };
+  const simMessages = Array.isArray(req.body?.messages)
+    ? req.body.messages
+    : [
+        { role: 'user', content: 'Review repository architecture and update docs.' },
+        { role: 'assistant', content: 'Inspected modules and updated documentation cleanly.' },
+      ];
   const results = [];
 
   for (const rel of exts) {
@@ -797,6 +888,7 @@ app.post('/api/plugins/:id/extension-test', async (req, res) => {
         },
         registerTool() {},
         registerCommand() {},
+        sendMessage() {},
       };
       const prevSkillHubDir = process.env.PI_SKILL_HUB_DATA_DIR;
       if (record.id === 'io.github.xideadev.skill-hub') {
@@ -815,22 +907,56 @@ app.post('/api/plugins/:id/extension-test', async (req, res) => {
         if (typeof mod === 'function') {
           await mod(mockExtPi);
         }
-        const handlers = hooks.get('before_agent_start') || [];
-        let output = null;
-        const promptSections = {};
-        for (const fn of handlers) {
-          const r = await fn(
-            { systemPrompt: basePrompt, promptSections },
-            { cwd: WORKSPACE_ROOT, sessionId: SAMPLE_SESSIONS[0].sessionId },
-          );
-          if (r !== undefined) output = r;
-        }
-        results.push({
+
+        const extCtx = { cwd: WORKSPACE_ROOT, sessionId: SAMPLE_SESSIONS[0].sessionId };
+        const entry = {
           file: rel,
           eventsRegistered: [...hooks.keys()],
-          beforeAgentStartResult: output,
-          promptSections,
-        });
+        };
+
+        if (requestedHook === 'all' || requestedHook === 'before_agent_start') {
+          const handlers = hooks.get('before_agent_start') || [];
+          let output = null;
+          const promptSections = {};
+          for (const fn of handlers) {
+            const r = await fn(
+              { systemPrompt: basePrompt, promptSections, systemPromptOptions: { sections: promptSections } },
+              extCtx,
+            );
+            if (r !== undefined) output = r;
+          }
+          entry.beforeAgentStartResult = output;
+          entry.promptSections = promptSections;
+        }
+
+        if (requestedHook === 'all' || requestedHook === 'tool_call') {
+          const handlers = hooks.get('tool_call') || [];
+          const decisions = [];
+          for (const fn of handlers) {
+            const r = await fn(
+              { toolName: simToolName, input: simToolArgs, toolCallId: `sim-${Date.now()}` },
+              extCtx,
+            );
+            if (r !== undefined) decisions.push(r);
+          }
+          entry.toolCallResult = {
+            toolName: simToolName,
+            blocked: decisions.some((d) => Boolean(d && d.block)),
+            decisions,
+          };
+        }
+
+        if (requestedHook === 'all' || requestedHook === 'agent_end') {
+          const handlers = hooks.get('agent_end') || [];
+          const outputs = [];
+          for (const fn of handlers) {
+            const r = await fn({ messages: simMessages }, extCtx);
+            if (r !== undefined) outputs.push(r);
+          }
+          entry.agentEndResult = { invoked: handlers.length, outputs };
+        }
+
+        results.push(entry);
       } finally {
         if (record.id === 'io.github.xideadev.skill-hub') {
           if (prevSkillHubDir === undefined) delete process.env.PI_SKILL_HUB_DATA_DIR;
@@ -850,7 +976,7 @@ app.post('/api/plugins/:id/settings', async (req, res) => {
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   await ensurePluginLoaded(record);
   const next = req.body && typeof req.body === 'object' ? req.body : {};
-  Object.assign(record.settings, next);
+  updatePluginSettings(record, next);
   res.json({ ok: true, settings: record.settings, plugin: serializePlugin(record) });
 });
 
@@ -932,10 +1058,7 @@ app.post('/api/plugins/:id/invoke', async (req, res) => {
       case 'plugin.getSettings':
         return res.json({ ...record.settings });
       case 'plugin.setSettings':
-        if (payload && typeof payload === 'object') {
-          Object.assign(record.settings, payload);
-        }
-        return res.json({ ...record.settings });
+        return res.json(updatePluginSettings(record, payload));
       case 'clipboard.writeText':
         return res.json({ ok: true });
       case 'shell.openExternal':
@@ -945,9 +1068,12 @@ app.post('/api/plugins/:id/invoke', async (req, res) => {
         pushToast(record, payload?.message || '', payload?.level || 'info');
         return res.json({ ok: true });
       case 'ui.openPanel':
-      case 'ui.revealView':
-        record.lastActions.push({ type: channel, payload, at: Date.now() });
+      case 'ui.revealView': {
+        const action = { type: channel, payload, at: Date.now() };
+        record.lastActions.push(action);
+        hostEvents.emit('navigate', { pluginId: record.id, action: channel, opts: payload || {}, at: action.at });
         return res.json({ ok: true });
+      }
       default:
         break;
     }
@@ -993,8 +1119,14 @@ app.use('/plugins/:id', async (req, res, next) => {
   if (filePath.endsWith('.html') || filePath.endsWith('.htm')) {
     await ensurePluginLoaded(record);
     let html = fs.readFileSync(filePath, 'utf8');
-    // Relax restrictive `connect-src 'none'` to `connect-src 'self'` so the injected same-origin bridge works
+    // Relax restrictive CSP so injected same-origin `/__pi-bridge.js` fetch calls work cleanly
     html = html.replace(/connect-src\s+'none'/gi, "connect-src 'self'");
+    html = html.replace(/(<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]+content=["'])([^"']+)(["'])/gi, (_m, p1, csp, p3) => {
+      if (!/connect-src/i.test(csp) && /default-src\s+'none'/i.test(csp)) {
+        return `${p1}${csp.replace(/;\s*$/, '')}; connect-src 'self'${p3}`;
+      }
+      return `${p1}${csp}${p3}`;
+    });
     const bridgeTag = `<script src="/__pi-bridge.js?pluginId=${encodeURIComponent(record.id)}"></script>`;
     if (/<head[^>]*>/i.test(html)) {
       html = html.replace(/<head[^>]*>/i, (m) => `${m}\n  ${bridgeTag}`);

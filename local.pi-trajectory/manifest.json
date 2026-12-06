@@ -10,6 +10,11 @@
       "name": "Trajectory",
       "description": "Projects the PI-Desktop session you are viewing into a timing-aware ledger: a paged record table, a tool-concurrency timeline and an inspector. Read-only, local, replay-only.",
       "safetyNotes": "Read-only. session.read.all reads session titles and history; usage.read reads per-turn counters; fs.read reads the session JSONL under the app data directory to recover per-message timing, tool durations, compaction rows and prompt snapshots that the session API does not project. Nothing is written, no agent is controlled, and there is no network access."
+    },
+    "zh-CN": {
+      "name": "会话轨迹回放",
+      "description": "将当前查看的 PI-Desktop 会话投射为按时间排序的记录表、工具并发时间轴与详情检查器（纯只读本地回放）。",
+      "safetyNotes": "纯只读插件：读取宿主会话历史、用量统计与会话 JSONL 以恢复耗时和工具并发信息，绝不写文件、不控制智能体、不访问网络。"
     }
   },
   "author": "port of ktappdev/pi-Trajectory",

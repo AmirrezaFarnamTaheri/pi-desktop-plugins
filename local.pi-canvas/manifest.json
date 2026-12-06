@@ -272,6 +272,11 @@
       "name": "PI Canvas",
       "description": "Keeps a local right-side Canvas of isolated React views with versioned source and persistent state.",
       "safetyNotes": "Trusted backend uses Node for its private library and packaged assets. Project TSX/JSX reads use host permissions. Generated views run in script-only sandbox iframes with no network or same-origin access. No chat reads, draft edits or message sends in the default package. Clipboard writes require an explicit user action. Back up the library before uninstalling."
+    },
+    "zh-CN": {
+      "name": "PI 画布",
+      "description": "在右侧工作面板中维护带源码版本管理与持久状态的隔离 React 画布视图。",
+      "safetyNotes": "受信任后端仅在本地私有目录管理画布库；读取工作区 TSX/JSX 经宿主权限管控，生成视图运行于无网络、无同源权限的沙箱 iframe 中。"
     }
   },
   "id": "local.pi-canvas",

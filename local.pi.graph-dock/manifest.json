@@ -12,6 +12,11 @@
       "name": "Graph Dock",
       "description": "Explore project dependencies in a directional graph with folder overview, file focus, search, and Git change context.",
       "safetyNotes": "Reads source imports and Git working-tree status in the open project. Static dependency hints only; no network requests."
+    },
+    "zh-CN": {
+      "name": "依赖图谱面板",
+      "description": "以有向图探索项目模块依赖关系，支持目录总览、文件聚焦、搜索与 Git 变更上下文。",
+      "safetyNotes": "仅在当前打开项目中分析源码导入与 Git 工作区状态，纯静态本地分析，不发起网络请求。"
     }
   },
   "ui": {

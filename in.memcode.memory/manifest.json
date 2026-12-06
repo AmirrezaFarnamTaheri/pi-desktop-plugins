@@ -12,6 +12,11 @@
       "name": "Memcode Memory",
       "description": "Give PI-Desktop agents explicit tools to save, search, and retrieve the signed-in user's Memcode memories.",
       "safetyNotes": "Makes bounded requests only to memory.memcode.in. Reads MEMCODE_API_KEY from the PI-Desktop process environment and never stores or returns it. Saving memory is persistent and requires PI-Desktop's high-risk tool approval."
+    },
+    "zh-CN": {
+      "name": "Memcode 记忆",
+      "description": "为 PI-Desktop 智能体提供保存、搜索与检索已登录用户 Memcode 云端记忆的工具。",
+      "safetyNotes": "仅向 memory.memcode.in 发起有界请求，从进程环境变量读取 MEMCODE_API_KEY 且绝不存储或回传密钥；保存记忆属于高风险持久化写入并需要宿主确认。"
     }
   },
   "author": "Memcode",

@@ -7,13 +7,23 @@ const { auditEcosystem } = require('./audit-plugins.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const SUITES = [
+  'cn.star.user-profile',
   'eskwisit.llm-superagent',
+  'in.memcode.memory',
   'io.github.czp0312.subscription-quota',
   'io.github.ldzhouquan.fast-browser',
+  'io.github.muzimu217.usage-dashboard',
+  'io.github.muzimu217.vision-kit',
   'io.github.xideadev.skill-hub',
+  'local.pi-canvas',
   'local.pi-desktop-workbuddy',
+  'local.pi-matt-workflow',
+  'local.pi-trajectory',
   'local.pi.graph-dock',
   'local.pi.keypool',
+  'pi.gitlens',
+  'pi.thinkrail',
+  'pi.workspace-file-guard',
 ];
 
 let failed = 0;

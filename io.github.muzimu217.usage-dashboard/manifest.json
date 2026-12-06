@@ -30,6 +30,11 @@
       "name": "Usage Dashboard",
       "description": "Shows PI-Desktop usage as a 365-day heatmap, a model-share donut and daily trends, read through the official usage contract.",
       "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps at most an 8-character session id prefix; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files."
+    },
+    "zh-CN": {
+      "name": "用量统计看板",
+      "description": "通过官方只读用量接口以 365 天活跃热力图、模型占比环形图及每日趋势展示 PI-Desktop 原生用量。",
+      "safetyNotes": "仅调用宿主官方用量接口（pi.usage.listTurns）统计 Token 数量，不读取消息正文或凭据，不发起任何网络请求，全部数据保留在本地。"
     }
   },
   "id": "io.github.muzimu217.usage-dashboard",

@@ -109,6 +109,78 @@ const STRINGS = {
     errorBody: "The panel could not reach its plugin settings. Try again, or reopen the panel from the command palette.",
     retry: "Try again",
   },
+  "zh-CN": {
+    title: "用量统计看板",
+    subtitle: "PI-Desktop 原生用量",
+    refresh: "从设置刷新",
+    rescanHint: "请从命令面板运行“用量统计看板: 打开”以重新扫描。",
+    themeAuto: "主题: 自动",
+    themeLight: "主题: 浅色",
+    themeDark: "主题: 深色",
+    langAuto: "语言: 自动",
+    langEn: "语言: EN",
+    rangeLabel: "时间范围",
+    range7: "7天",
+    range30: "30天",
+    range90: "90天",
+    range365: "1年",
+    totalTokens: "总 Token",
+    turnCount: "轮次",
+    sessionCount: "会话数",
+    peakDay: "峰值日",
+    inRange: (days) => `最近 ${days} 天`,
+    allTime: "全部历史",
+    noPeak: "—",
+    activity: "活跃度",
+    activityNote: "最近 365 天 · Token > 0 即记为活跃",
+    streakCurrent: (days) => `连续 ${days} 天`,
+    streakThroughYesterday: (days) => `连续 ${days} 天（截至昨日）`,
+    streakNone: "暂无连续记录",
+    streakLongest: (days) => `最长 ${days} 天`,
+    less: "少",
+    more: "多",
+    heatAria: (total, peak, date) => `最近 365 天活跃热力图：累计 ${total} tokens，峰值 ${peak}（${date}）。`,
+    heatCell: (date, tokens, turns) => `${date} · ${tokens} tokens · ${turns} 轮`,
+    heatEmpty: (date) => `${date} · 无活动`,
+    heatFuture: (date) => `${date}`,
+    heatTableCaption: "最近 365 天每日 Token 总计",
+    columnDate: "日期",
+    columnTokens: "Tokens",
+    modelUsage: "模型占比",
+    modelsInHistory: (count) => `范围内共 ${count} 个模型`,
+    otherModel: "其他",
+    unknownModel: "未知模型",
+    donutCenterLabel: "范围内 tokens",
+    donutAria: (parts) => `模型占比：${parts}。`,
+    trend: "趋势",
+    trendNote: "每日 tokens · 点击图例可隐藏单个模型",
+    trendTotal: "总计",
+    trendAria: (days, total, peak, date) => `最近 ${days} 天每日 Token 趋势：累计 ${total} tokens，峰值 ${peak}（${date}）。`,
+    trendTableCaption: "按模型统计的每日 Token 总计",
+    topSessions: "高频会话",
+    sessionsNote: "全部历史 · 仅保留 8 位会话 ID，完整标题不会离开本机",
+    sessionTurns: (count) => `${count} 轮`,
+    lastActive: (label) => `活跃于 ${label}`,
+    noTitle: "未命名会话",
+    diagnostics: (read, write, reasoning) =>
+      `诊断明细（不计入主统计）：缓存读取 ${read} · 缓存写入 ${write} · 推理 ${reasoning}（全部历史）`,
+    provenance: (turns, windows, time) =>
+      `来自 PI-Desktop 官方用量接口 (pi.usage.listTurns)：跨 ${windows} 个窗口共 ${turns} 轮 · 仅统计数量，不含消息正文 · 更新于 ${time}`,
+    disclaimer: "本看板仅通过正式合约聚合 PI-Desktop 原生用量，从不读取消息正文，最多保留 8 位会话 ID 前缀，所有数据均保留在本地。",
+    scanning: (windows, turns) => `正在扫描用量历史… 已扫描 ${windows} 个窗口，共 ${turns} 轮`,
+    scanFailed: (message) => `上次扫描失败：${message}`,
+    scanUnsupported: "当前 PI-Desktop 版本尚未暴露 pi.usage.listTurns 接口。",
+    loadingTitle: "正在读取原生用量",
+    loadingBody: "插件正在通过官方接口读取 PI-Desktop 用量历史。",
+    emptyTitle: "暂无用量统计",
+    emptyBody: "本看板读取 PI-Desktop 原生用量。请先进行对话（并确保设置中启用了用量索引），再重新扫描。",
+    failedTitle: "无法读取用量历史",
+    unsupportedTitle: "宿主接口不可用",
+    unsupportedBody: "本面板依赖 PI-Desktop 只读接口 pi.usage.listTurns。当前宿主尚未支持，请更新后重新打开面板。",
+    errorTitle: "无法读取看板数据",
+    errorBody: "面板无法访问插件设置，请重试或从命令面板重新打开。",
+    retry: "重试",
+  },
 };
 
 /* -------------------------------------------------------------------- state */
@@ -117,6 +189,7 @@ const state = {
   locale: "en",
   t: STRINGS.en,
   prefs: defaultPrefs(),
+  hostAppearance: { base: null, locale: null },
   cube: null,
   scanState: null,
   range: 30,
@@ -173,7 +246,7 @@ function writeStore(key, value) {
 }
 
 function intlLocale() {
-  return "en-US";
+  return state.locale === "zh-CN" ? "zh-CN" : "en-US";
 }
 
 function compact(value) {
@@ -244,14 +317,26 @@ function niceCeil(value) {
 
 /* ------------------------------------------------------- theme and language */
 
+function resolveLocaleCode(rawLocale) {
+  const val = String(rawLocale || "").toLowerCase();
+  if (val.startsWith("zh")) return "zh-CN";
+  return "en";
+}
+
 function applyPreferences() {
-  const base = state.prefs.theme === "auto" ? (state.darkQuery.matches ? "dark" : "light") : state.prefs.theme;
-  if (state.prefs.theme === "auto") delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = state.prefs.theme;
+  const hostBase = state.hostAppearance?.base === "light" || state.hostAppearance?.base === "dark"
+    ? state.hostAppearance.base
+    : (state.darkQuery.matches ? "dark" : "light");
+  const base = state.prefs.theme === "auto" ? hostBase : state.prefs.theme;
+  document.documentElement.dataset.theme = base;
   document.documentElement.style.colorScheme = base;
 
-  state.locale = "en";
-  state.t = STRINGS.en;
+  const nextLocale = resolveLocaleCode(
+    state.prefs.locale !== "auto" ? state.prefs.locale : (state.hostAppearance?.locale || navigator.language),
+  );
+  state.locale = nextLocale;
+  state.t = STRINGS[nextLocale] || STRINGS.en;
+  document.documentElement.lang = nextLocale;
 }
 
 function setPrefs(patch) {
@@ -989,6 +1074,22 @@ function bindEvents() {
 
 /* --------------------------------------------------------------------- init */
 
+async function syncHostAppearance() {
+  try {
+    const app = await bridge.invoke("app.getAppearance");
+    if (app && typeof app === "object") {
+      state.hostAppearance = {
+        base: app.base === "dark" || app.theme === "dark" ? "dark" : (app.base === "light" || app.theme === "light" ? "light" : null),
+        locale: app.locale || null,
+      };
+      applyPreferences();
+      render();
+    }
+  } catch {
+    /* keep defaults */
+  }
+}
+
 async function init() {
   state.prefs = readStore(PREFS_KEY, defaultPrefs());
   const storedRange = readStore(`${PREFS_KEY}.range`, { range: 30 });
@@ -997,6 +1098,19 @@ async function init() {
   renderStaticText();
   render();
   bindEvents();
+  if (typeof bridge.on === "function") {
+    bridge.on("appearance:changed", (app) => {
+      if (app && typeof app === "object") {
+        state.hostAppearance = {
+          base: app.base === "dark" || app.theme === "dark" ? "dark" : (app.base === "light" || app.theme === "light" ? "light" : state.hostAppearance.base),
+          locale: app.locale || state.hostAppearance.locale,
+        };
+        applyPreferences();
+        render();
+      }
+    });
+  }
+  await syncHostAppearance();
   await poll(true);
   startPolling();
 }
