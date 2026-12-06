@@ -83,3 +83,29 @@ test('sample sessions activate, paginate, and expose an isolated log with a chan
   assert.equal(store.getLog('one').entries[1].sample, false);
   assert.equal(store.getLog('two').entries.length, 0);
 });
+
+
+test('extension dry runs isolate module state, HOME, and workspace fixtures between requests', async () => {
+  const { runExtensionSimulation } = require('../shared/workbench-extension-simulator.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'extension-fixture-'));
+  const extension = path.join(root, 'extension.cjs');
+  fs.writeFileSync(extension, [
+    'const fs = require("node:fs"), path = require("node:path"), os = require("node:os");',
+    'let count = 0;',
+    'module.exports = (pi) => pi.on("tool_call", (event, ctx) => {',
+    '  fs.writeFileSync(path.join(os.homedir(), "marker"), "written");',
+    '  return { count: ++count, fixture: fs.readFileSync(path.join(ctx.cwd, "fixture.txt"), "utf8"), home: os.homedir() };',
+    '});',
+  ].join('\n'));
+  try {
+    const [a, b] = await Promise.all(['one', 'two'].map((value) =>
+      runExtensionSimulation(extension, { hook: 'tool_call', fixtures: { 'fixture.txt': value } })));
+    assert.equal(a.toolCallResult.decisions[0].count, 1);
+    assert.equal(b.toolCallResult.decisions[0].count, 1);
+    assert.equal(a.toolCallResult.decisions[0].fixture, 'one');
+    assert.equal(b.toolCallResult.decisions[0].fixture, 'two');
+    assert.notEqual(a.toolCallResult.decisions[0].home, b.toolCallResult.decisions[0].home);
+    assert.equal(fs.existsSync(a.toolCallResult.decisions[0].home), false);
+    assert.throws(() => runExtensionSimulation(extension, { fixtures: { '../escape': 'no' } }), { code: 'EACCES' });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

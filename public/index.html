@@ -72,6 +72,8 @@
     .plugin-item .ver { font-size: 11px; color: var(--muted); flex-shrink: 0; }
     .plugin-item .sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sidebar-foot { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
+    .sidebar-foot { flex-wrap: wrap; }
+    #sessionSelect { flex-basis: 100%; max-width: 100%; min-width: 0; }
     .sidebar-foot select, .sidebar-foot button { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-size: 12px; }
     .main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
     .topbar { min-height: 52px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -834,12 +836,21 @@
             2,
           );
 
+          var advanced = document.createElement('details');
+          var advancedTitle = document.createElement('summary');
+          advancedTitle.textContent = 'Advanced dry-run: tool sequence and isolated fixture files';
+          advanced.appendChild(advancedTitle);
+          var advancedInput = document.createElement('textarea');
+          advancedInput.className = 'args-input';
+          advancedInput.placeholder = '{"calls":[{"toolName":"spec_validate","input":{},"result":"..."}],"fixtures":{".superagent/state.json":"{}"}}';
+          advanced.appendChild(advancedInput);
           var extOut = document.createElement('pre');
           extOut.hidden = true;
           extCard.querySelector('#simExtBtn').onclick = async function () {
-            var parsedToolArgs = {};
+            var parsedToolArgs = {}, extras = {};
             try {
               parsedToolArgs = toolArgsInput.value.trim() ? JSON.parse(toolArgsInput.value) : {};
+              extras = advancedInput.value.trim() ? JSON.parse(advancedInput.value) : {};
             } catch (err) {
               extOut.hidden = false;
               extOut.textContent = 'Invalid toolArgs JSON: ' + err.message;
@@ -853,6 +864,9 @@
                 systemPrompt: promptInput.value,
                 toolName: toolNameInput.value.trim() || 'bash',
                 toolArgs: parsedToolArgs,
+                calls: extras.calls,
+                fixtures: extras.fixtures,
+                messages: extras.messages,
               }),
             });
             var data = await res.json();
@@ -862,6 +876,7 @@
           extCard.appendChild(hookRow);
           extCard.appendChild(promptInput);
           extCard.appendChild(toolArgsInput);
+          extCard.appendChild(advanced);
           extCard.appendChild(extOut);
           wrap.appendChild(extCard);
         }

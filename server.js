@@ -9,6 +9,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { auditEcosystem } = require('./scripts/audit-plugins.cjs');
 const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbench-runtime.cjs');
 const { createSessionStore } = require('./shared/workbench-sessions.cjs');
+const { runExtensionSimulation } = require('./shared/workbench-extension-simulator.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
@@ -867,124 +868,21 @@ app.post('/api/plugins/:id/service', async (req, res) => {
   }
 });
 
-// Simulate before_agent_start, tool_call, and agent_end on a plugin's agentExtensions
+// Dry-run extension hooks in a fresh process with a disposable HOME and workspace.
 app.post('/api/plugins/:id/extension-test', async (req, res) => {
   const record = plugins.get(req.params.id);
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   const exts = Array.isArray(record.manifest.contributes?.agentExtensions) ? record.manifest.contributes.agentExtensions : [];
   if (!exts.length) return res.status(400).json({ ok: false, error: 'Plugin has no agentExtensions' });
-
-  const requestedHook = typeof req.body?.hook === 'string' ? req.body.hook : 'all';
-  const basePrompt = typeof req.body?.systemPrompt === 'string'
-    ? req.body.systemPrompt
-    : 'You are a helpful coding assistant.';
-  const simToolName = typeof req.body?.toolName === 'string' ? req.body.toolName : 'bash';
-  const simToolArgs = req.body?.toolArgs && typeof req.body.toolArgs === 'object'
-    ? req.body.toolArgs
-    : { command: 'echo hello' };
-  const simMessages = Array.isArray(req.body?.messages)
-    ? req.body.messages
-    : [
-        { role: 'user', content: 'Review repository architecture and update docs.' },
-        { role: 'assistant', content: 'Inspected modules and updated documentation cleanly.' },
-      ];
   const results = [];
-
   for (const rel of exts) {
-    const full = safeResolveInside(record.dir, rel);
-    if (!fs.existsSync(full)) {
-      results.push({ file: rel, error: 'Extension file missing' });
-      continue;
-    }
     try {
-      const hooks = new Map();
-      const mockExtPi = {
-        on(evt, fn) {
-          if (!hooks.has(evt)) hooks.set(evt, []);
-          hooks.get(evt).push(fn);
-        },
-        registerTool() {},
-        registerCommand() {},
-        sendMessage() {},
-      };
-      const prevSkillHubDir = process.env.PI_SKILL_HUB_DATA_DIR;
-      if (record.id === 'io.github.xideadev.skill-hub') {
-        process.env.PI_SKILL_HUB_DATA_DIR = record.dataDir;
-      }
-      try {
-        let mod;
-        if (full.endsWith('.mjs')) {
-          const urlMod = require('node:url');
-          const imported = await import(urlMod.pathToFileURL(full).href);
-          mod = imported.default || imported;
-        } else {
-          mod = require(full);
-          if (mod && typeof mod.default === 'function') mod = mod.default;
-        }
-        if (typeof mod === 'function') {
-          await mod(mockExtPi);
-        }
-
-        const extCtx = { cwd: WORKSPACE_ROOT, sessionId: sessionStore.getActive()?.sessionId };
-        const entry = {
-          file: rel,
-          eventsRegistered: [...hooks.keys()],
-        };
-
-        if (requestedHook === 'all' || requestedHook === 'before_agent_start') {
-          const handlers = hooks.get('before_agent_start') || [];
-          let output = null;
-          const promptSections = {};
-          for (const fn of handlers) {
-            const r = await fn(
-              { systemPrompt: basePrompt, promptSections, systemPromptOptions: { sections: promptSections } },
-              extCtx,
-            );
-            if (r !== undefined) output = r;
-          }
-          entry.beforeAgentStartResult = output;
-          entry.promptSections = promptSections;
-        }
-
-        if (requestedHook === 'all' || requestedHook === 'tool_call') {
-          const handlers = hooks.get('tool_call') || [];
-          const decisions = [];
-          for (const fn of handlers) {
-            const r = await fn(
-              { toolName: simToolName, input: simToolArgs, toolCallId: `sim-${Date.now()}` },
-              extCtx,
-            );
-            if (r !== undefined) decisions.push(r);
-          }
-          entry.toolCallResult = {
-            toolName: simToolName,
-            blocked: decisions.some((d) => Boolean(d && d.block)),
-            decisions,
-          };
-        }
-
-        if (requestedHook === 'all' || requestedHook === 'agent_end') {
-          const handlers = hooks.get('agent_end') || [];
-          const outputs = [];
-          for (const fn of handlers) {
-            const r = await fn({ messages: simMessages }, extCtx);
-            if (r !== undefined) outputs.push(r);
-          }
-          entry.agentEndResult = { invoked: handlers.length, outputs };
-        }
-
-        results.push(entry);
-      } finally {
-        if (record.id === 'io.github.xideadev.skill-hub') {
-          if (prevSkillHubDir === undefined) delete process.env.PI_SKILL_HUB_DATA_DIR;
-          else process.env.PI_SKILL_HUB_DATA_DIR = prevSkillHubDir;
-        }
-      }
-    } catch (err) {
-      results.push({ file: rel, error: err instanceof Error ? err.message : String(err) });
-    }
+      const full = safeResolveInside(record.dir, rel);
+      const result = await runExtensionSimulation(full, { ...req.body, sessionId: sessionStore.getActive()?.sessionId });
+      results.push({ file: rel, ...result });
+    } catch (error) { results.push({ file: rel, error: error.message }); }
   }
-  res.json({ ok: true, results });
+  res.json({ ok: results.every((result) => !result.error), isolated: true, results });
 });
 
 // Update plugin settings
