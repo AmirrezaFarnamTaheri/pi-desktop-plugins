@@ -280,6 +280,13 @@ test('Git reports changes through a symlinked workspace path', () => {
     execFileSync('git', ['init', repo], { stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'changed.txt'), 'new');
     fs.symlinkSync(repo, link, process.platform === 'win32' ? 'junction' : 'dir');
-    assert.equal(workspaceChanges(link).changes['changed.txt'], 'untracked');
+    const actual = workspaceChanges(link);
+    assert.equal(actual.repo, true, JSON.stringify(actual));
+    assert.equal(actual.changes['changed.txt'], 'untracked', JSON.stringify(actual));
+    fs.mkdirSync(path.join(repo, 'nested'));
+    fs.writeFileSync(path.join(repo, 'nested', 'inside.txt'), 'new');
+    const nested = workspaceChanges(path.join(link, 'nested'));
+    assert.equal(nested.repo, true, JSON.stringify(nested));
+    assert.deepEqual({ ...nested.changes }, { 'inside.txt': 'untracked' });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
