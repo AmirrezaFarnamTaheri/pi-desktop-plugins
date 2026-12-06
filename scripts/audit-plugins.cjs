@@ -5,6 +5,11 @@ const path = require('node:path');
 
 const SHARED_TARGETS = [
   {
+    name: 'git-runner.js',
+    canonical: 'shared/git-runner.js',
+    copies: ['pi.gitlens/git-runner.cjs', 'local.pi.graph-dock/shared/git.cjs'],
+  },
+  {
     name: 'appearance.js',
     canonical: 'shared/appearance.js',
     copies: [
@@ -56,7 +61,7 @@ const OVERLAP_GROUPS = [
     title: 'Git Status & Codebase Inspection',
     plugins: ['pi.gitlens', 'local.pi.graph-dock'],
     summary:
-      'Both execute git status --porcelain=v1 via execFile("git", ["-C", ...]) with identical safety flags matching shared/git-runner.js. gitlens focuses on history/diff/branches/blame; graph-dock renders dependency graphs and change impact.',
+      'Both use the synchronized canonical Git runner and NUL-delimited status parser. gitlens focuses on history/diff/branches/blame; graph-dock renders dependency graphs and change impact.',
     recommendation:
       'Both are safe to run side-by-side; safety invariants align with shared/git-runner.js.',
   },

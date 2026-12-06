@@ -117,3 +117,35 @@ describe("pi.gitlens plugin lifecycle & panel state", () => {
     }
   });
 });
+
+
+describe("canonical status and non-repository regression tests", () => {
+  it("reports a file changed in both the index and worktree in both categories", () => {
+    const status = git.parseStatusPorcelain("MM both.js\n");
+    assert.equal(status.staged[0].path, "both.js");
+    assert.equal(status.unstaged[0].path, "both.js");
+  });
+  it("handles literal arrows, Unicode, and rename origins in NUL status", () => {
+    const status = git.parseStatusPorcelain("?? literal -> 名字.js\0R  new.js\0old.js\0");
+    assert.equal(status.untracked[0].path, "literal -> 名字.js");
+    assert.deepEqual(status.entries[1], { x: "R", y: " ", path: "new.js", origPath: "old.js" });
+  });
+  it("keeps the workspace identity when the folder is not a Git repository", async () => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "gitlens-nonrepo-"));
+    const prevPi = globalThis.pi;
+    globalThis.pi = {
+      workspace: { get: async () => ({ path: folder, name: "plain folder" }) },
+      app: { getAppearance: async () => ({ base: "light", locale: "en" }) },
+    };
+    try {
+      const state = await plugin.onPanelInvoke("git.state", {});
+      assert.equal(state.workspace.path, folder);
+      assert.equal(state.repoRoot, null);
+      const runner = require("../git-runner.cjs");
+      assert.deepEqual(runner.workspaceChanges(folder), { repo: false, changes: Object.create(null), errorCode: null });
+    } finally { globalThis.pi = prevPi; fs.rmSync(folder, { recursive: true, force: true }); }
+  });
+});

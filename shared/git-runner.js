@@ -138,10 +138,25 @@ function parseStatusPorcelain(output) {
   return result;
 }
 
+const conflict=code=>/^(DD|AU|UD|UA|DU|AA|UU)$/.test(code)||code.includes('U');
+function changeState(code){if(conflict(code))return 'conflict';if(code==='??')return 'untracked';if(code.includes('D'))return 'deleted';if(code.includes('R'))return 'renamed';if(code.includes('A')||code.includes('C'))return 'added';if(code.includes('M')||code.includes('T'))return 'modified';return null;}
+
+function workspaceChanges(workspace,opts={}){
+ const changes=Object.create(null);
+ try{
+  const root=runGitSync(workspace,['rev-parse','--show-toplevel'],opts).replace(/\r?\n$/,'');
+  const status=parseStatusPorcelain(runGitSync(root,['status','--porcelain=v1','-z','-uall'],opts));
+  for(const entry of status.entries){const relative=path.relative(path.resolve(workspace),path.resolve(root,entry.path));if(!relative||path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))continue;const state=changeState(entry.x+entry.y);if(state)changes[relative.split(path.sep).join('/')]=state;}
+  return {repo:true,changes};
+ }catch(error){return {repo:false,changes,errorCode:/not a git repository/i.test(error.message || '') ? null : error.code||'GIT_FAILED'};}
+}
+
 module.exports = {
   runGit,
   runGitSync,
   isSafeRelativePath,
   isSafeRef,
   parseStatusPorcelain,
+  workspaceChanges,
+  changeState,
 };
