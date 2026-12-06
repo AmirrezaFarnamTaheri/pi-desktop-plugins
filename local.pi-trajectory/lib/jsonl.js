@@ -157,7 +157,11 @@ function readBlocks(blocks) {
  */
 function readSessionDetails(sessionId) {
   const { file, entries } = readEntries(sessionId);
-  if (file === undefined) {
+  return parseSessionDetails(entries, file ?? null);
+}
+
+function parseSessionDetails(entries, file = 'host-log') {
+  if (file == null || !Array.isArray(entries)) {
     return { available: false, byId: new Map(), extra: [], prompts: [], order: [] };
   }
 
@@ -248,4 +252,4 @@ function readStamp(sessionId) {
   }
 }
 
-module.exports = { sessionsDir, sessionFile, hasSource, readEntries, readSessionDetails, normalizeUsage, readStamp };
+module.exports = { sessionsDir, sessionFile, hasSource, readEntries, readSessionDetails, parseSessionDetails, normalizeUsage, readStamp };

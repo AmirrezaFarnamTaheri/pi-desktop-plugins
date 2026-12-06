@@ -148,6 +148,7 @@
       <div class="plugin-list" id="pluginList"></div>
       <div class="sidebar-foot">
         <button id="themeBtn" type="button" title="Toggle Light/Dark theme">Theme: Light</button>
+        <select id="sessionSelect" aria-label="Active demo session" title="Active demo session"></select>
         <select id="localeSelect" aria-label="Language">
           <option value="en">English</option>
           <option value="zh-CN">简体中文</option>
@@ -176,6 +177,7 @@
         plugins: [],
         activeId: null,
         activeTab: null, // view id, 'inspector', or 'audit'
+        viewLocation: null,
         mode: 'plugin', // 'plugin' | 'audit'
         filter: '',
         auditReport: null,
@@ -270,6 +272,15 @@
         var res = await fetch('/api/plugins');
         var data = await res.json();
         state.plugins = data.plugins || [];
+        var sessionSelect = $('sessionSelect');
+        sessionSelect.replaceChildren();
+        (data.sessions || []).forEach(function (session) {
+          var option = document.createElement('option');
+          option.value = session.sessionId;
+          option.textContent = 'Demo: ' + session.title;
+          sessionSelect.appendChild(option);
+        });
+        sessionSelect.value = data.activeSessionId || '';
         state.appearance = data.appearance || state.appearance;
         applyTheme();
         var uiCount = state.plugins.filter(function (p) { return p.views.length > 0; }).length;
@@ -329,12 +340,13 @@
         addGroup('Tools & Skills', headless);
       }
 
-      async function selectPlugin(id) {
+      async function selectPlugin(id, viewId, location) {
         state.mode = 'plugin';
         state.activeId = id;
         var p = state.plugins.find(function (item) { return item.id === id; });
         if (!p) return;
-        state.activeTab = p.views.length ? p.views[0].id : 'inspector';
+        state.activeTab = viewId || (p.views.length ? p.views[0].id : 'inspector');
+        state.viewLocation = location || null;
         renderList();
         renderMain();
         try {
@@ -409,6 +421,7 @@
           b.textContent = v.title || v.id;
           b.onclick = function () {
             state.activeTab = v.id;
+            state.viewLocation = null;
             renderMain();
           };
           tabs.appendChild(b);
@@ -445,6 +458,11 @@
             var iframe = document.createElement('iframe');
             iframe.title = p.name + ' — ' + view.title;
             iframe.src = '/plugins/' + encodeURIComponent(p.id) + '/' + view.path.replace(/^\/+/, '');
+            if (state.viewLocation) {
+              var frameUrl = new URL(iframe.src, window.location.href);
+              frameUrl.searchParams.set('piViewOpen', state.viewLocation);
+              iframe.src = frameUrl.href;
+            }
             stage.appendChild(iframe);
             return;
           }
@@ -988,6 +1006,24 @@
         await fetchPlugins();
       });
 
+      function forwardHostEvent(event, payload) {
+        var frame = $('stage').querySelector('iframe');
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage({
+          __piHostEvent: true, event: event, payload: payload,
+        }, window.location.origin);
+      }
+
+      $('sessionSelect').addEventListener('change', async function (event) {
+        try {
+          var res = await fetch('/api/sessions/activate', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: event.target.value }),
+          });
+          var data = await res.json();
+          if (!data.ok) throw new Error(data.error);
+        } catch (error) { showToast(error.message, 'error'); await fetchPlugins(); }
+      });
+
       function connectHostEvents() {
         if (typeof window.EventSource !== 'function') return;
         try {
@@ -998,24 +1034,34 @@
               showToast(entry.message, entry.level, entry.id);
             } catch {}
           });
+          es.addEventListener('session', function (ev) {
+            try {
+              var message = JSON.parse(ev.data);
+              if (message.event === 'session:activated') {
+                $('sessionSelect').value = message.payload.sessionId;
+                // The active view now follows the session rather than its old location.
+                state.viewLocation = null;
+              }
+              forwardHostEvent(message.event, message.payload);
+            } catch {}
+          });
           es.addEventListener('navigate', function (ev) {
             try {
               var nav = JSON.parse(ev.data);
               if (!nav || !nav.pluginId) return;
               var p = state.plugins.find(function (item) { return item.id === nav.pluginId; });
               if (!p || !p.views.length) return;
-              var targetView = (nav.opts && nav.opts.viewId && p.views.find(function (v) { return v.id === nav.opts.viewId; }))
-                || p.views[0];
+              var targetView = (nav.opts && nav.opts.viewId && p.views.find(function (v) { return v.id === nav.opts.viewId; })) || p.views[0];
+              var location = typeof nav.opts?.location === 'string' ? nav.opts.location : null;
               if (state.mode !== 'plugin' || state.activeId !== p.id) {
-                selectPlugin(p.id).then(function () {
-                  if (targetView && state.activeTab !== targetView.id) {
-                    state.activeTab = targetView.id;
-                    renderMain();
-                  }
-                });
+                void selectPlugin(p.id, targetView.id, location);
               } else if (state.activeTab !== targetView.id) {
                 state.activeTab = targetView.id;
+                state.viewLocation = location;
                 renderMain();
+              } else if (location) {
+                state.viewLocation = location;
+                forwardHostEvent('view:open', { path: location });
               }
             } catch {}
           });

@@ -8,6 +8,7 @@ const { EventEmitter } = require('node:events');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { auditEcosystem } = require('./scripts/audit-plugins.cjs');
 const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbench-runtime.cjs');
+const { createSessionStore } = require('./shared/workbench-sessions.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
@@ -162,6 +163,7 @@ function buildSampleTurns() {
 }
 
 const SAMPLE_TURNS = buildSampleTurns();
+const sessionStore = createSessionStore(SAMPLE_SESSIONS, SAMPLE_MESSAGES);
 
 // AsyncLocalStorage gives each plugin its own isolated `globalThis.pi` even across async calls
 const piStorage = new AsyncLocalStorage();
@@ -562,19 +564,12 @@ function createPluginPi(record) {
       },
     },
     session: {
-      async list() {
-        return SAMPLE_SESSIONS.map((s) => ({ ...s }));
-      },
-      async get({ sessionId } = {}) {
-        return SAMPLE_SESSIONS.find((s) => s.sessionId === sessionId) || null;
-      },
-      async getActive() {
-        return { ...SAMPLE_SESSIONS[0] };
-      },
-      async listMessages({ sessionId, limit = 500 } = {}) {
-        const items = SAMPLE_MESSAGES[sessionId] || [];
-        return { items: items.slice(0, limit), nextCursor: null };
-      },
+      async list() { return sessionStore.list(); },
+      async get({ sessionId } = {}) { return sessionStore.get(sessionId); },
+      async getActive() { return sessionStore.getActive(); },
+      async listMessages(args) { return sessionStore.listMessages(args); },
+      async getLog({ sessionId } = {}) { return sessionStore.getLog(sessionId); },
+      async getLogStamp({ sessionId } = {}) { return sessionStore.getLogStamp(sessionId); },
     },
     usage: {
       async listTurns({ sessionId, fromMs, toMs, cursor, limit = 250 } = {}) {
@@ -747,9 +742,11 @@ app.get('/api/events', (req, res) => {
   };
   const onToast = (entry) => send('toast', entry);
   const onNavigate = (nav) => send('navigate', nav);
+  const onSession = (event) => send('session', event);
 
   hostEvents.on('toast', onToast);
   hostEvents.on('navigate', onNavigate);
+  hostEvents.on('session', onSession);
   const heartbeat = setInterval(() => res.write(': ping\n\n'), 25_000);
   heartbeat.unref?.();
 
@@ -757,6 +754,7 @@ app.get('/api/events', (req, res) => {
     clearInterval(heartbeat);
     hostEvents.off('toast', onToast);
     hostEvents.off('navigate', onNavigate);
+    hostEvents.off('session', onSession);
   });
 });
 
@@ -785,6 +783,25 @@ app.post('/api/appearance', (req, res) => {
   res.json(payload);
 });
 
+async function publishSessionEvent(event, payload) {
+  hostEvents.emit('session', { event, payload });
+  await Promise.all([...plugins.values()].filter((record) => record.loaded)
+    .map((record) => dispatchPluginEvent(record, event, payload)));
+}
+
+app.get('/api/sessions', (_req, res) => res.json({
+  sessions: sessionStore.list(), active: sessionStore.getActive(), source: 'workbench-demo',
+}));
+app.post('/api/sessions/activate', async (req, res) => {
+  try {
+    const { changed, session } = sessionStore.activate(req.body?.sessionId);
+    if (changed) await publishSessionEvent('session:activated', { ...session });
+    res.json({ ok: true, session, changed });
+  } catch (error) {
+    res.status(404).json({ ok: false, error: error.message });
+  }
+});
+
 // Ecosystem audit report
 app.get('/api/audit', (_req, res) => {
   const report = auditEcosystem(WORKSPACE_ROOT);
@@ -809,6 +826,8 @@ app.get('/api/plugins', (_req, res) => {
   });
   res.json({
     workspace: WORKSPACE_ROOT,
+    sessions: sessionStore.list(),
+    activeSessionId: sessionStore.getActive()?.sessionId || null,
     appearance: { theme: hostState.theme, base: hostState.theme, locale: hostState.locale },
     plugins: list,
     toasts: hostState.toasts,
@@ -906,7 +925,7 @@ app.post('/api/plugins/:id/extension-test', async (req, res) => {
           await mod(mockExtPi);
         }
 
-        const extCtx = { cwd: WORKSPACE_ROOT, sessionId: SAMPLE_SESSIONS[0].sessionId };
+        const extCtx = { cwd: WORKSPACE_ROOT, sessionId: sessionStore.getActive()?.sessionId };
         const entry = {
           file: rel,
           eventsRegistered: [...hooks.keys()],
@@ -1012,7 +1031,7 @@ app.post('/api/plugins/:id/tool', async (req, res) => {
     return res.status(404).json({ ok: false, error: `Tool ${toolName} is not registered` });
   }
   try {
-    const result = await piStorage.run(record.pi, () => tool.execute(args, { workspacePath: WORKSPACE_ROOT }));
+    const result = await piStorage.run(record.pi, () => tool.execute(args, { workspacePath: WORKSPACE_ROOT, sessionId: sessionStore.getActive()?.sessionId }));
     res.json({ ok: true, result, toasts: hostState.toasts });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1057,6 +1076,8 @@ app.post('/api/plugins/:id/invoke', async (req, res) => {
         });
       case 'app.getLocale':
         return res.json(hostState.locale);
+      case 'session.getActive':
+        return res.json(sessionStore.getActive());
       case 'plugin.getSettings':
         return res.json({ ...record.settings });
       case 'plugin.setSettings':

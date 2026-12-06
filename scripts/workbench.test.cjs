@@ -59,3 +59,27 @@ test('host events isolate plugin context and contain rejected listeners', async 
   assert.deepEqual(errors, ['listener failure']);
   assert.equal(first.events.listenerCount('appearance:changed'), 0);
 });
+
+
+test('sample sessions activate, paginate, and expose an isolated log with a change stamp', () => {
+  const { createSessionStore } = require('../shared/workbench-sessions.cjs');
+  const store = createSessionStore([
+    { sessionId: 'one', title: 'One', createdAt: 1000, updatedAt: 2000 },
+    { sessionId: 'two', title: 'Two', createdAt: 1000, updatedAt: 2000 },
+  ], { one: [{ id: 'm', role: 'assistant', content: 'demo', createdAt: 1500 }] });
+  assert.equal(store.getActive().sessionId, 'one');
+  assert.equal(store.activate('two').changed, true);
+  assert.equal(store.activate('two').changed, false);
+  assert.throws(() => store.activate('unknown'), { code: 'NOT_FOUND' });
+  assert.equal(store.getActive().sessionId, 'two');
+  assert.equal(store.get('one').sample, true);
+  const old = store.getLogStamp('one');
+  store.append('one', { role: 'user', content: 'real prompt' });
+  assert.ok(store.getLogStamp('one').mtimeMs > old.mtimeMs);
+  const page = store.listMessages({ sessionId: 'one', limit: 1 });
+  assert.equal(page.nextCursor, '1');
+  assert.equal(store.listMessages({ sessionId: 'one', cursor: page.nextCursor }).items[0].content, 'real prompt');
+  assert.equal(store.getLog('one').entries[0].sample, true);
+  assert.equal(store.getLog('one').entries[1].sample, false);
+  assert.equal(store.getLog('two').entries.length, 0);
+});
