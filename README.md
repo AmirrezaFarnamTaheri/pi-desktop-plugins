@@ -25,3 +25,7 @@ Run `npm test` for plugin suites and shared-module drift checks. Run `npm run sy
 ### Integration verification
 
 Install Playwright with `npm install --no-save playwright@1.56.1` and `npx playwright install chromium`, then run `npm run test:integration`. It exercises actual HTTP transport against a local test endpoint, Chromium CDP against a local form, server restart and settings persistence, Trajectory session switching, and Graph Dock appearance in Chromium. It never uses a real provider key or native desktop account. CI publishes screenshots as `workbench-ui-evidence` when available. This is browser-workbench acceptance, not native PI-Desktop acceptance.
+
+### Native host transport compatibility
+
+The workbench bus checks manifest publish/subscribe permissions and topic declarations, excludes the publisher, isolates subscriber context, and enforces bounded payloads and rate limits. `pi.net.fetch` checks declared network domains (or the explicit `net.anyHost` permission and manifest setting) on every redirect, limits response sizes, and does not forward recognized credential headers across origins. These are host-shim contracts for trusted local plugins, not an operating-system sandbox for arbitrary Node code. Reference: PI-Desktop host at `257e0ce1e6f45d8d2a5f2877e48629e33a9c0b28`, `packages/plugin-sdk/src/bus-topics.ts` and `apps/desktop/electron/main/plugin-runtime.ts`.

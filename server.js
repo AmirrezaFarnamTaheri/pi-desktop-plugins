@@ -11,6 +11,7 @@ const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbe
 const { createSessionStore } = require('./shared/workbench-sessions.cjs');
 const { runExtensionSimulation } = require('./shared/workbench-extension-simulator.cjs');
 const { createCompletionAdapter, createBrowserAdapter, createSessionPromptQueue } = require('./shared/workbench-adapters.cjs');
+const { createPluginBus, fetchForPlugin } = require('./shared/workbench-transport.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
@@ -185,6 +186,7 @@ const promptSession = createSessionPromptQueue({
 
 // AsyncLocalStorage gives each plugin its own isolated `globalThis.pi` even across async calls
 const piStorage = new AsyncLocalStorage();
+const pluginBus = createPluginBus({ run: (record, callback) => piStorage.run(record.pi, callback), onError: error => console.warn('[workbench] Bus subscriber failed:', error.message) });
 let fallbackPi = null;
 if (!Object.getOwnPropertyDescriptor(globalThis, 'pi')?.get) {
   Object.defineProperty(globalThis, 'pi', {
@@ -389,7 +391,6 @@ function discoverPlugins() {
       services: new Map(),
       serviceStates: new Map(),
       events: new EventEmitter(),
-      bus: new EventEmitter(),
       lastActions: [],
     };
 
@@ -539,34 +540,7 @@ function createPluginPi(record) {
     },
     fs: hostFs,
     net: {
-      async fetch(input, init) {
-        const isOptionsObj = input && typeof input === 'object' && !(input instanceof URL) && typeof input.url === 'string';
-        const url = isOptionsObj ? input.url : input;
-        const fetchInit = isOptionsObj
-          ? {
-              method: input.method || 'GET',
-              headers: input.headers,
-              body: input.body,
-              signal: input.timeoutMs ? AbortSignal.timeout(input.timeoutMs) : undefined,
-            }
-          : init;
-        const res = await globalThis.fetch(url, fetchInit);
-        if (!isOptionsObj) return res;
-        const bodyText = await res.text();
-        const headerObj = {};
-        res.headers.forEach((v, k) => {
-          headerObj[k.toLowerCase()] = v;
-        });
-        return {
-          ok: res.ok,
-          status: res.status,
-          statusText: res.statusText,
-          headers: headerObj,
-          bodyText,
-          text: async () => bodyText,
-          json: async () => JSON.parse(bodyText),
-        };
-      },
+      fetch(input, init) { return fetchForPlugin(record, input, init); },
     },
     models: {
       async list() { return completionAdapter.models(); },
@@ -592,9 +566,8 @@ function createPluginPi(record) {
       },
     },
     bus: {
-      async publish(topic, payload) {
-        record.bus.emit(topic, payload);
-      },
+      publish(topic, payload) { return pluginBus.publish(record, topic, payload); },
+      subscribe(topic, handler) { return pluginBus.subscribe(record, topic, handler); },
     },
     browser: {
       async navigate(request) {

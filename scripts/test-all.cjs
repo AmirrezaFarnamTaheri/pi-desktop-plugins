@@ -29,7 +29,7 @@ const SUITES = [
 let failed = 0;
 
 console.log('\n=== Running workbench runtime tests ===');
-const workbench = spawnSync(process.execPath, ['--test', path.join(ROOT, 'scripts', 'workbench.test.cjs'), path.join(ROOT, 'scripts', 'workbench-bridge.test.cjs')], { cwd: ROOT, stdio: 'inherit' });
+const workbench = spawnSync(process.execPath, ['--test', path.join(ROOT, 'scripts', 'workbench.test.cjs'), path.join(ROOT, 'scripts', 'workbench-bridge.test.cjs'), path.join(ROOT, 'scripts', 'workbench-transport.test.cjs')], { cwd: ROOT, stdio: 'inherit' });
 if (workbench.status !== 0) failed += 1;
 
 for (const dir of SUITES) {
