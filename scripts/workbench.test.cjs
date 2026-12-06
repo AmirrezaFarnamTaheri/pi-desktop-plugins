@@ -205,3 +205,81 @@ test('modified workbench and plugin renderer scripts parse without syntax errors
     new vm.Script(fs.readFileSync(path.join(root, relative), 'utf8'), { filename: relative });
   }
 });
+
+
+test('fractional session limits produce reusable integer cursors', () => {
+  const { createSessionStore } = require('../shared/workbench-sessions.cjs');
+  const store = createSessionStore([{ sessionId: 's', createdAt: 1, updatedAt: 1 }], {});
+  for (const content of ['a','b','c']) store.append('s', { role: 'user', content });
+  const first = store.listMessages({ sessionId: 's', limit: 1.5 });
+  assert.equal(first.nextCursor, '1');
+  assert.equal(store.listMessages({ sessionId: 's', cursor: first.nextCursor }).items[0].content, 'b');
+});
+
+test('same-session prompt requested by turn listener cannot deadlock the queue', { timeout: 3000 }, async () => {
+  const { createSessionStore } = require('../shared/workbench-sessions.cjs');
+  const { createSessionPromptQueue } = require('../shared/workbench-adapters.cjs');
+  const store = createSessionStore([{ sessionId: 's', createdAt: 1, updatedAt: 1 }], {});
+  let finish;
+  const completed = new Promise(resolve => { finish = resolve; });
+  let prompt;
+  prompt = createSessionPromptQueue({ store, completion: {
+    enabled: true, models: () => [{ id: 'test' }],
+    complete: async () => ({ text: 'reply', usage: {} }),
+  }, onTurn: async ({ user }) => {
+    if (user.content === 'first') { await prompt({ sessionId: 's', content: 'followup' }); finish(); }
+  } });
+  await prompt({ sessionId: 's', content: 'first' });
+  await completed;
+  assert.deepEqual(store.listMessages({ sessionId: 's' }).items.map(m => m.content), ['first', 'reply', 'followup', 'reply']);
+});
+
+test('appearance preserves cached locale and host palette across overrides and ignores stale reads', async () => {
+  const vm = require('node:vm');
+  const root = { dataset: { theme: 'dark' }, lang: 'zh-CN', getAttribute: () => 'dark' };
+  const ctx = { window: { localStorage: { setItem() {} }, __appearanceBoot: {
+    cached: { base: 'dark', locale: 'zh-CN' },
+    resolveLocale: x => String(x).startsWith('zh') ? 'zh-CN' : 'en',
+    applyAppearance: x => x,
+  } }, document: { documentElement: root, hidden: false, addEventListener() {} }, setInterval: () => 1 };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../shared/appearance.js'), 'utf8'), ctx);
+  const api = ctx.window.__appearance;
+  let push, resolveRead;
+  api.init({ invoke: () => new Promise(resolve => { resolveRead = resolve; }), on: (_, fn) => { push = fn; } });
+  push({ base: 'dark' });
+  assert.equal(api.current().locale, 'zh-CN');
+  api.setThemeOverride('light');
+  push({ locale: 'en' });
+  api.setThemeOverride(null);
+  assert.equal(api.current().base, 'dark');
+  push({ base: 'light', locale: 'zh-CN' });
+  resolveRead({ base: 'dark', locale: 'en' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(api.current().base, 'light');
+  assert.equal(api.current().locale, 'zh-CN');
+});
+
+test('extension tool_result preserves simulated failure state', async () => {
+  const { runExtensionSimulation } = require('../shared/workbench-extension-simulator.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workbench-result-'));
+  try {
+    const entry = path.join(root, 'extension.cjs');
+    fs.writeFileSync(entry, 'module.exports = api => api.on("tool_result", event => ({ isError: event.isError === true }));');
+    const result = await runExtensionSimulation(entry, { hook: 'tool_call', calls: [{ toolName: 'example', result: 'failed', isError: true }] });
+    assert.equal(result.toolCallHistory[0].resultDecisions[0].isError, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Git reports changes through a symlinked workspace path', () => {
+  const { execFileSync } = require('node:child_process');
+  const { workspaceChanges } = require('../shared/git-runner.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workbench-git-link-'));
+  try {
+    const repo = path.join(root, 'repo'), link = path.join(root, 'link');
+    fs.mkdirSync(repo);
+    execFileSync('git', ['init', repo], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'changed.txt'), 'new');
+    fs.symlinkSync(repo, link, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(workspaceChanges(link).changes['changed.txt'], 'untracked');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

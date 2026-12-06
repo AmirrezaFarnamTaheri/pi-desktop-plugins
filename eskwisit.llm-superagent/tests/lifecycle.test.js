@@ -216,3 +216,17 @@ describe("workbench persona isolation", () => {
     assert.ok(!fs.existsSync(path.join(dirs.data, "subagents", "superagent-writer.md")));
   });
 });
+
+
+describe("workbench persona ownership", () => {
+  it("preserves a user-edited fallback list on unload", async () => {
+    const { dirs, pi, main } = setup();
+    pi.app = { runtime: "workbench" };
+    await main.onLoad();
+    const file = path.join(dirs.data, "subagents", "superagent-writer.md");
+    const edited = fs.readFileSync(file, "utf8").replace(/^fallbackModels:.*\n?/m, "").replace(/^(thinkingLevel:.*)$/m, "$1\nfallbackModels: [custom/model]");
+    fs.writeFileSync(file, edited);
+    await main.onUnload();
+    assert.equal(fs.readFileSync(file, "utf8"), edited);
+  });
+});

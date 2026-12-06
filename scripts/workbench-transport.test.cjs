@@ -80,3 +80,14 @@ test('allowed redirects drop cross-origin credentials and return native-style bo
   assert.equal(binary.bodyBase64, 'AQID');
   await assert.rejects(() => fetchForPlugin(p, { url: 'https://api.example.test', maxResponseBytes: 2 }, undefined, async () => new Response('too large')), { code: 'RESPONSE_TOO_LARGE' });
 });
+
+
+test('URL/init fetch enforces the explicit response byte limit', async () => {
+  const p = record('p', ['net.fetch'], { net: { domains: ['api.example.test'] } });
+  await assert.rejects(() => fetchForPlugin(p, 'https://api.example.test', { maxResponseBytes: 2 },
+    async () => new Response('123')), { code: 'RESPONSE_TOO_LARGE' });
+  const result = await fetchForPlugin(p, 'https://api.example.test', { maxResponseBytes: 3 },
+    async () => new Response('123', { headers: { 'content-type': 'text/plain' } }));
+  assert.ok(result instanceof Response);
+  assert.equal(await result.text(), '123');
+});
