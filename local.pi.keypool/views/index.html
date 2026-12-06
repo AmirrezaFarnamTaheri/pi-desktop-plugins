@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:;" />
+    <title>Key Pools</title>
+    <link rel="stylesheet" href="dock.css" />
+  </head>
+  <body>
+    <!--
+      Work-panel dock: a narrow, always-available read-out of every pool. Adding
+      keys opens a paste dialog instead of a cramped inline form, so a whole batch
+      goes in at once and no half-typed secret is left sitting in the strip.
+    -->
+    <header class="bar">
+      <span class="bar-title">Key Pools</span>
+      <span id="tally" class="tally" title="Keys ready / total">—</span>
+      <button id="refreshBtn" class="icon-btn" type="button" title="Refresh" aria-label="Refresh">↻</button>
+      <button id="openPanelBtn" class="icon-btn" type="button" title="Open the full Key Pool panel" aria-label="Open panel">⤢</button>
+    </header>
+
+    <p id="statusLine" class="status" role="status" hidden></p>
+
+    <main id="providers" class="providers" aria-busy="false"></main>
+
+    <template id="providerTemplate">
+      <section class="provider">
+        <button class="provider-head" type="button" aria-expanded="false">
+          <span class="provider-name"></span>
+          <span class="provider-summary"></span>
+          <span class="health-mini"></span>
+        </button>
+        <div class="provider-body" hidden>
+          <ul class="keys"></ul>
+          <p class="hint"></p>
+        </div>
+      </section>
+    </template>
+
+    <template id="keyTemplate">
+      <li class="key">
+        <div class="key-line">
+          <span class="dot" aria-hidden="true"></span>
+          <span class="key-label"></span>
+          <span class="key-secret"></span>
+          <span class="badge"></span>
+        </div>
+        <div class="meter"><i></i></div>
+        <div class="key-line key-meta">
+          <span class="key-detail"></span>
+          <span class="key-actions"></span>
+        </div>
+      </li>
+    </template>
+
+    <script src="dock.js"></script>
+  </body>
+</html>

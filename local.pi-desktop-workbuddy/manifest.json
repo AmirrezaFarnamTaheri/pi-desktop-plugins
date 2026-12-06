@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi-desktop-workbuddy",
+  "name": "pi-desktop-workbuddy",
+  "version": "1.0.7",
+  "description": "Merges every account signed in to the WorkBuddy desktop app into one model pool: each signed-in account joins the pool, and when one account is rate-limited (429) the request moves to the next available one. The domestic and global editions are separate groups and can be used at the same time.",
+  "author": "PI-Desktop port of aosi526/dsh-workbuddy-xdpool",
+  "license": "MIT",
+  "homepage": "https://github.com/aosi526/dsh-workbuddy-xdpool",
+  "repository": "https://github.com/aosi526/dsh-workbuddy-xdpool",
+  "main": "main.js",
+  "categories": [
+    "productivity"
+  ],
+  "permissions": [
+    "ui.panel",
+    "background.service",
+    "provider.register"
+  ],
+  "engines": {
+    "piDesktop": ">=0.15.0"
+  },
+  "i18n": {
+    "en": {
+      "name": "pi-desktop-workbuddy",
+      "description": "Merge every account you have signed in to in the WorkBuddy desktop app into one model pool: each sign-in becomes a pool member automatically, and when an account is rate-limited (HTTP 429) the request moves to the next available one. The domestic and international editions are separate groups and can be used at the same time.",
+      "safetyNotes": "Read-only discovery: it reuses the WorkBuddy desktop app's own saved sign-ins and never starts a separate login. It reads only the app's auth files under the local app-data folder, keeps no credential copies of its own, and sends tokens nowhere except to Tencent's own WorkBuddy/CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin itself runs and that attaches the token upstream. No telemetry and no third-party server."
+    }
+  },
+  "safetyNotes": "Read-only discovery of the WorkBuddy desktop app's own saved sign-ins (local app-data only; no credential copies are kept). Upstream traffic goes only to Tencent WorkBuddy / CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin runs and that requires either the host's key-less sentinel or this run's per-process secret. No telemetry, no third-party server.",
+  "ui": {
+    "panel": "renderer/index.html",
+    "title": {
+      "en": "pi-desktop-workbuddy",
+      "zh-CN": "pi-desktop-workbuddy"
+    },
+    "width": 760,
+    "height": 800
+  },
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "xdpool.open",
+        "title": "pi-desktop-workbuddy: Open Panel",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "pool"
+        ]
+      },
+      {
+        "id": "xdpool.rescan",
+        "title": "pi-desktop-workbuddy: Detect Accounts Again",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "rescan"
+        ]
+      },
+      {
+        "id": "xdpool.resetCooldowns",
+        "title": "pi-desktop-workbuddy: Clear All Cooldowns",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "cooldown"
+        ]
+      },
+      {
+        "id": "xdpool.checkin",
+        "title": "pi-desktop-workbuddy: Daily Check-in (All Accounts)",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "checkin"
+        ]
+      },
+      {
+        "id": "xdpool.doctor",
+        "title": "pi-desktop-workbuddy: Run Connection Check",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "doctor"
+        ]
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "type": "boolean",
+        "title": "Enable the WorkBuddy account pool",
+        "default": true,
+        "scope": "plugin"
+      },
+      {
+        "key": "distribution",
+        "type": "select",
+        "title": "Account usage mode",
+        "default": "priority",
+        "scope": "plugin",
+        "enum": [
+          {
+            "label": "Prefer one account (switch only when it is used up)",
+            "value": "priority"
+          },
+          {
+            "label": "Rotate (spread usage across every account)",
+            "value": "round-robin"
+          }
+        ]
+      },
+      {
+        "key": "cooldownSeconds",
+        "type": "number",
+        "title": "Rate-limit cooldown (seconds)",
+        "default": 60,
+        "scope": "plugin"
+      },
+      {
+        "key": "catalogRefreshMinutes",
+        "type": "number",
+        "title": "Model list refresh interval (minutes)",
+        "default": 30,
+        "scope": "plugin"
+      },
+      {
+        "key": "authFile",
+        "type": "string",
+        "title": "Session file override path (optional, advanced)",
+        "default": "",
+        "scope": "plugin"
+      },
+      {
+        "key": "modelSelection",
+        "type": "json",
+        "title": "Model selection (managed in the panel)",
+        "default": {},
+        "scope": "plugin"
+      }
+    ],
+    "services": [
+      {
+        "id": "provider-host",
+        "label": "pi-desktop-workbuddy provider host"
+      }
+    ]
+  },
+  "changelog": "1.0.7 — fixed net::ERR_CONNECTION_REFUSED, where the service address the host held pointed at a port nobody was listening on. The host reads that address from the manifest before the plugin process starts and caches it on the provider row, so a restart or a provider refresh is needed after the port changes."
+}

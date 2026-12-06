@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi.graph-dock",
+  "name": "Graph Dock",
+  "version": "0.1.4",
+  "description": "Explore project dependencies in a directional graph with folder overview, file focus, search, and Git change context.",
+  "author": "local",
+  "main": "main.js",
+  "i18n": {
+    "en": {
+      "name": "Graph Dock",
+      "description": "Explore project dependencies in a directional graph with folder overview, file focus, search, and Git change context.",
+      "safetyNotes": "Reads source imports and Git working-tree status in the open project. Static dependency hints only; no network requests."
+    }
+  },
+  "ui": {
+    "title": "Graph Dock"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "graphdock.open",
+        "title": "Graph Dock: Show project graph",
+        "keywords": [
+          "graph",
+          "dependencies",
+          "imports",
+          "changes",
+          "diff"
+        ],
+        "category": "Graph"
+      }
+    ],
+    "views": [
+      {
+        "id": "dock",
+        "title": "Graph",
+        "icon": "branch",
+        "entry": "views/index.html",
+        "placement": "workPanel",
+        "scope": "project",
+        "order": 21
+      }
+    ]
+  },
+  "permissions": [
+    "ui.view",
+    "ui.panel"
+  ],
+  "engines": {
+    "piDesktop": ">=0.20.1"
+  },
+  "activationEvents": [
+    "onStartup",
+    "onCommand:graphdock.open"
+  ],
+  "changelog": "0.1.4: Dependency-ranked graph, folder aggregation, direct-neighbor focus, search, zoom/pan, responsive themes, and safe refresh. 0.1.3: Accessible keyboard inspection."
+}

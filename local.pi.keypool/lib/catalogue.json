@@ -1,0 +1,271 @@
+[
+  {
+    "id": "openai",
+    "name": "OpenAI key pool",
+    "vendorKey": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiStyle": "responses",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "gpt-5",
+        "contextWindow": 400000,
+        "maxTokens": 128000
+      },
+      {
+        "id": "gpt-5-mini",
+        "contextWindow": 400000,
+        "maxTokens": 128000
+      },
+      {
+        "id": "gpt-4.1",
+        "contextWindow": 1047576,
+        "maxTokens": 32768
+      },
+      {
+        "id": "gpt-4o",
+        "contextWindow": 128000,
+        "maxTokens": 16384
+      },
+      {
+        "id": "o4-mini",
+        "contextWindow": 200000,
+        "maxTokens": 100000
+      }
+    ]
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic key pool",
+    "vendorKey": "anthropic",
+    "baseUrl": "https://api.anthropic.com",
+    "apiStyle": "anthropic_messages",
+    "category": "Key Pool",
+    "probePath": "/v1/models",
+    "models": [
+      {
+        "id": "claude-sonnet-4-20250514",
+        "contextWindow": 200000,
+        "maxTokens": 64000
+      },
+      {
+        "id": "claude-opus-4-20250514",
+        "contextWindow": 200000,
+        "maxTokens": 32000
+      },
+      {
+        "id": "claude-3-5-haiku-20241022",
+        "contextWindow": 200000,
+        "maxTokens": 8192
+      },
+      {
+        "id": "claude-3-7-sonnet-20250219",
+        "contextWindow": 200000,
+        "maxTokens": 64000
+      }
+    ]
+  },
+  {
+    "id": "google",
+    "name": "Google Gemini key pool",
+    "vendorKey": "google",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "apiStyle": "google_generative_ai",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "gemini-2.5-pro",
+        "contextWindow": 1048576,
+        "maxTokens": 65536
+      },
+      {
+        "id": "gemini-2.5-flash",
+        "contextWindow": 1048576,
+        "maxTokens": 65536
+      },
+      {
+        "id": "gemini-2.0-flash",
+        "contextWindow": 1048576,
+        "maxTokens": 8192
+      },
+      {
+        "id": "gemini-1.5-pro",
+        "contextWindow": 2097152,
+        "maxTokens": 8192
+      }
+    ]
+  },
+  {
+    "id": "openrouter",
+    "name": "OpenRouter key pool",
+    "vendorKey": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "openai/gpt-4o",
+        "contextWindow": 128000,
+        "maxTokens": 16384
+      },
+      {
+        "id": "anthropic/claude-3.7-sonnet",
+        "contextWindow": 200000,
+        "maxTokens": 64000
+      },
+      {
+        "id": "google/gemini-2.5-flash",
+        "contextWindow": 1048576,
+        "maxTokens": 65536
+      },
+      {
+        "id": "meta-llama/llama-3.3-70b-instruct",
+        "contextWindow": 131072,
+        "maxTokens": 16384
+      }
+    ]
+  },
+  {
+    "id": "groq",
+    "name": "Groq key pool",
+    "vendorKey": "groq",
+    "baseUrl": "https://api.groq.com/openai/v1",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "llama-3.3-70b-versatile",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      },
+      {
+        "id": "llama-3.1-8b-instant",
+        "contextWindow": 131072,
+        "maxTokens": 8192
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      }
+    ]
+  },
+  {
+    "id": "xai",
+    "name": "xAI key pool",
+    "vendorKey": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "grok-4",
+        "contextWindow": 256000,
+        "maxTokens": 32768
+      },
+      {
+        "id": "grok-3",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      },
+      {
+        "id": "grok-3-mini",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      }
+    ]
+  },
+  {
+    "id": "mistral",
+    "name": "Mistral key pool",
+    "vendorKey": "mistral",
+    "baseUrl": "https://api.mistral.ai/v1",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "mistral-large-latest",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      },
+      {
+        "id": "mistral-small-latest",
+        "contextWindow": 131072,
+        "maxTokens": 32768
+      },
+      {
+        "id": "codestral-latest",
+        "contextWindow": 256000,
+        "maxTokens": 32768
+      }
+    ]
+  },
+  {
+    "id": "deepseek",
+    "name": "DeepSeek key pool",
+    "vendorKey": "deepseek",
+    "baseUrl": "https://api.deepseek.com",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "deepseek-chat",
+        "contextWindow": 128000,
+        "maxTokens": 8192
+      },
+      {
+        "id": "deepseek-reasoner",
+        "contextWindow": 128000,
+        "maxTokens": 8192
+      }
+    ]
+  },
+  {
+    "id": "nvidia",
+    "name": "NVIDIA NIM key pool",
+    "vendorKey": "nvidia",
+    "baseUrl": "https://integrate.api.nvidia.com/v1",
+    "apiStyle": "chat_completions",
+    "category": "Key Pool",
+    "probePath": "/models",
+    "models": [
+      {
+        "id": "poolside/laguna-xs-2.1",
+        "contextWindow": 262144,
+        "maxTokens": 16384
+      },
+      {
+        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "contextWindow": 256000,
+        "maxTokens": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "contextWindow": 1048576,
+        "maxTokens": 8192
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b",
+        "contextWindow": 1000000,
+        "maxTokens": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "contextWindow": 262144,
+        "maxTokens": 262144
+      },
+      {
+        "id": "nvidia/cosmos-reason2-8b",
+        "contextWindow": 131072,
+        "maxTokens": 16384
+      }
+    ]
+  }
+]

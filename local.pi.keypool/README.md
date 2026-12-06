@@ -1,0 +1,361 @@
+# Key Pool
+
+Rotate several API keys behind one PI-Desktop provider.
+
+Give one provider a pool of keys. Every request draws the next healthy one, so a
+key that hits its rate limit costs you a request rather than a conversation. The
+pool tracks per-key cooldowns, backoff and remaining budget, and the panel shows
+what each key is doing right now.
+
+```
+OpenAI key pool · 3 keys
+  k1  personal    Ready          12 / 500 left
+  k2  team        Cooling down · 41s
+  k3  billing-b   Ready          498 / 500 left
+```
+
+## How rotation is possible at all
+
+PI-Desktop has two ways for a plugin to be a provider:
+
+- `authKind: "api_key"` — the host stores one key and **never gives it to the
+  plugin**, so nothing can be rotated.
+- `authKind: "oauth"` — the host asks the plugin for a credential through
+  `onProviderOAuth`, and asks again whenever the stored credential is within 30
+  seconds of its `expiresAt`.
+
+This plugin uses the second one. Every credential it returns is minted exactly
+one second from expiry, so the host asks the pool for a fresh decision before
+each request, and the pool answers with whichever key it has chosen. That is the
+entire rotation mechanism — no proxy, no patched client, no fake endpoint.
+
+## What it cannot do (read this)
+
+The host performs the inference request. The plugin never sees the status code of
+a real completion, so it **cannot react to a 429 that happens mid-conversation**.
+
+Everything the pool knows about a key's health comes from:
+
+1. **Its own probe** — `GET /models` on the provider's own endpoint, one cheap
+   authenticated request per key. That is how a key is found to be throttled,
+   out of credit or rejected, and how the remaining-budget numbers are read.
+2. **What you tell it** — the panel's bench-clearing and the `keypool_manage`
+   tool let you correct the plugin when you know better.
+
+Probes run on demand (the panel's *Probe* buttons) and automatically for stale
+keys about once a minute, three at a time. A key is only benched when a probe
+says so; a key that was busy during a probe is not.
+
+The rest is not negotiable by design: token counts, spend and per-request cost
+are not tracked, because the plugin is not on the request path and will not
+invent numbers it cannot see.
+
+## Loading it
+
+The package is complete: `manifest.json`, `main.js`, `lib/`, `renderer/`.
+PI-Desktop discovers plugins through its own registry, so a folder placed under
+`~/.pi-desktop/plugins/installed/` is not picked up until the host knows about
+it. Load it the way you load any plugin — from the Plugins page or your usual
+install flow — then reload the app.
+
+Once loaded, four things appear:
+
+- command **Key Pool: Manage API keys** (command palette) — opens the panel
+- a **Key Pools** tab in the right-hand work panel
+- a **Key Pool** category in Settings → AI providers, with one entry per
+  supported upstream
+- agent tools `keypool_status` and `keypool_manage`
+
+## Using it
+
+1. Run **Key Pool: Manage API keys**.
+2. Find your provider's card and add one or more keys. Each key gets a label and
+   an optional weight (only used by the weighted strategy).
+3. Press **Probe** to check them. Healthy keys show their remaining budget.
+4. In Settings → AI providers, connect the matching pool provider
+   ("Connect key pool"). Because the keys already exist, connecting needs no
+   interaction: it just starts handing them out.
+5. Pick a model from that provider as usual.
+
+The pool's key files stay in the plugin's data directory; nothing is copied into
+your provider settings.
+
+## The work-panel dock
+
+The plugin contributes a view called *Key Pools* that opens as a **tab in the
+right-hand work panel** — the same strip that holds Files and the Browser, right
+beside your conversation — and stays one click away. It is a read-out plus quick
+actions, not a second control panel:
+
+- one collapsed row per pool: `2/3 ready · next 41m`, turning amber when a key is
+  benched and red if a pool file cannot be read
+- expand a row for its keys: state badge with a live countdown, budget meter,
+  requests used, last probe message on hover
+- per-key `probe`, `off`/`on` and `clear` (drop a bench) buttons
+- the header tally is ready/total across every pool, and `⤢` opens the full panel
+
+**＋ add keys** in an expanded pool opens a paste dialog: one key, or a whole
+batch separated by commas, semicolons or new lines. The dialog hangs off the page
+rather than off the list, because the list is rebuilt whenever the 3-second poll
+sees a change and a form living inside it would disappear mid-paste. Removing a
+key and choosing a strategy stay in the full panel. Folding state is remembered.
+
+Declaring `placement: "sidebar"` instead would move this view to the left rail,
+where the host renders a plugin view as a full page rather than a dock — worth
+knowing before editing the manifest.
+
+The dock re-reads the pool every 3 seconds (8 while the view is hidden) and only
+rebuilds the DOM when something other than a countdown changed, so an expanded
+pool does not collapse under you.
+
+## Strategies
+
+Set per provider, in the panel or with `keypool_manage`.
+
+| Strategy | Picks |
+| --- | --- |
+| `round_robin` (default) | Each eligible key in turn, wrapping around |
+| `least_recently_used` | The eligible key that has waited longest |
+| `least_used` | The eligible key with the fewest assignments |
+| `weighted` | Random, proportional to each key's weight (1–100) |
+
+A key is **eligible** when it is enabled, not cooling down, and not known to be
+out of budget. When every key is benched the pool still hands one back — the one
+that recovers soonest — and logs that it did so. Refusing would turn a
+recoverable 429 into a hard authentication failure, and a probe can be wrong.
+
+## Cooldowns
+
+Failure class comes from the probe's status code, then exponential backoff
+applies, capped at six hours:
+
+| Class | Trigger | First cooldown |
+| --- | --- | --- |
+| `rate_limit` | 429 | 60 s |
+| `auth` | 401, 403 | 15 min |
+| `quota` | 402, or 429 mentioning `insufficient_quota` | 60 min |
+| `server` | 5xx | 10 s |
+| `network` | no response | 15 s |
+
+A `Retry-After` header wins when it is longer than the local guess, but never
+shortens the floor — otherwise a server answering "retry in 1s" would keep the
+pool in a hot loop. A successful probe clears the cooldown and the backoff level.
+Re-enabling a key clears them too, because that is you overriding the guess.
+
+## Budget headers understood
+
+Requests, tokens and reset windows, in whichever spelling the vendor uses:
+
+- `x-ratelimit-limit-requests`, `x-ratelimit-remaining-requests`,
+  `x-ratelimit-reset-requests` (durations such as `6m0s`)
+- `x-ratelimit-limit-tokens`, `x-ratelimit-remaining-tokens`
+- `anthropic-ratelimit-requests-{limit,remaining,reset}` and the `-tokens-` trio
+- generic `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`,
+  `x-ratelimit-reset` (epoch seconds)
+- `retry-after` (seconds or an HTTP date)
+
+A zero remainder with a known reset time benches the key until then. A zero
+remainder with no reset time is shown but not acted on — it is not actionable.
+
+## Which providers get a pool
+
+**Every provider you configured in PI-Desktop — including custom ones.** The pool
+no longer relies on a fixed list:
+
+1. At load, and whenever you press **Sync** (or call `keypool.sync`), the plugin
+   reads the app's provider table — `~/.pi-desktop/pi.sqlite`, `providers`,
+   **read-only, one SELECT**, and never the `secret_ref` column.
+2. Each usable row becomes a pool: `name + " key pool"`, its `base_url`, its
+   `api_style`, and the model ids you already have persisted for it.
+3. The manifest's provider block is rebuilt from that list, and the host's dev
+   watcher reloads the plugin from the new file. Add a provider in Settings with
+   any base URL and it gets a pool card without touching this source tree.
+
+**The card id never moves.** For an endpoint the catalogue knows, the card keeps
+the endpoint-derived id (`openrouter`, `openai`, …) whichever side of the app the
+provider was configured on. An endpoint it does not know uses `p_` plus the app's
+provider id with punctuation stripped. Renaming a provider therefore never orphans
+the keys in its pool, and neither does adding or removing the app's own provider
+row — an id that moved would strand the keys, the host's provider row and its
+stored OAuth credential all at once.
+
+### Why one vendor can show up twice
+
+The pool *replaces* a provider; it is not a second key slot beside it. So both
+entries stay in Settings, and only one of them rotates:
+
+| Entry | Auth | Keys |
+| --- | --- | --- |
+| `OpenRouter` — the one you added yourself | `api_key_and_base_url` | one; the host keeps it and never shows it to a plugin |
+| `OpenRouter key pool` — this plugin | `oauth` | every key you put in the pool |
+
+The move is: add keys to the pool, then press **Connect key pool**, then disable
+the original provider so the model picker stops offering one endpoint twice.
+The order matters — connecting a pool that holds no keys is refused with that
+same instruction.
+
+The pool's own model list is the union of the models this plugin declares for that
+endpoint and the models bound to the app's row, curated ids first. Mirroring the
+app's row alone is not enough: a native OpenRouter entry carrying a single preview
+model (`stealth/…`) would otherwise replace four usable OpenRouter models with it,
+leaving the pool nothing to choose from.
+
+An install that already had a host provider row created for an older id can show
+that row as an extra card whose **Connect** is refused — the host will not run OAuth
+for a provider the plugin no longer declares, and a plugin cannot delete host rows.
+Remove such a row in Settings; any keys it held are adopted into the card that is
+served. After this change the id no longer moves, so no new ones appear.
+
+`lib/catalogue.json` holds the built-in suggestions used on a fresh install
+(`openai`, `anthropic`, `google`, `openrouter`, `groq`, `xai`, `mistral`,
+`deepseek`, `nvidia`); endpoints and model ids there were taken from the app's own
+`models.dev` catalogue rather than from memory. Rows that cannot back a pool
+(disabled, no endpoint, no models, or owned by this plugin) are skipped rather
+than guessed at.
+
+Keys you added to a pool before the app had a provider on that endpoint are moved
+into the surviving pool on the next sync — the replaced file is deleted only once
+every key is present in the new one, so an interrupted run leaves the originals
+where they were.
+
+The model list on each card is what you can pick from in Settings — the host only
+resolves models a provider declared.
+
+```
+node tools/build-manifest.js          # re-sync + rewrite the manifest now
+```
+
+## Data and security
+
+- Keys live in the plugin's data directory, one JSON file per provider, written
+  with mode `0600` via temp file + rename. On Windows the POSIX mode bits are
+  advisory; the file sits in your user profile like the rest of the plugin data.
+- **This is plaintext at rest.** The plugin cannot reach the OS keychain. If that
+  is not acceptable for your threat model, do not use this plugin for those keys.
+- A key is only ever sent to the endpoint printed on its card. Probes put the
+  credential in a request header, never in the URL, because the host records
+  outbound URLs in its audit log.
+- The panel shows `sk-…` masked to a fixed width, so the mask does not even leak
+  a key's length. No key is ever written to a log line, a transcript or a tool
+  result.
+- The agent tools can read pool state and change enablement/strategy. They
+  **cannot add or reveal a key**: that only happens through the panel, where you
+  are the one typing.
+- Permissions asked for: `provider.register`, `provider.oauth`, `ui.panel`,
+  `agent.tool.register`, `net.fetch`, `net.anyHost`. `net.anyHost` is what lets a
+  pool point at your own gateway or a regional endpoint; a fixed domain list
+  would silently break custom base URLs.
+
+## Agent tools
+
+`keypool_status` (low risk) — per provider: key count, ready/benched split, each
+key's state, cooldown, assignments, remaining budget, last probe status, and
+`connected` — whether PI-Desktop holds a credential for the pool, which is what
+decides if the card can serve at all (`null` when that cannot be read). Pass
+`providerId` to report a single pool.
+
+`keypool_manage` (medium risk) — `status`, `enable`, `disable`, `resetCooldown`,
+`setStrategy`, always for one explicit `providerId`.
+
+## Development
+
+```
+node --test "test/*.test.js"           # every suite
+node --test test/pool.test.js          # engine, batch parsing, header parsing, probe building
+node --test test/integration.test.js   # the real main.js against a stub host
+node --test test/host-contract.test.js # the shapes the shipped host actually sends
+node --test test/manifest.test.js      # manifest conformance the host enforces
+node --test test/sync.test.js          # provider-table sync and the manifest builder
+node --test test/accounts.test.js      # session affinity and the commit rule
+```
+
+All of them are offline: no network, no clock dependence, no real key files.
+
+```
+lib/pool.js        rotation engine — pure functions over a JSON pool
+lib/ratelimit.js   rate-limit header normalisation
+lib/probe.js       probe request building + result classification
+lib/storage.js     synchronous, atomic pool persistence
+lib/presets.js     upstream catalogue (drives the manifest and the probes)
+main.js            host integration: credentials, panel bridge, tools
+renderer/          the full panel
+views/             the sidebar dock (views/index.html + dock.css + dock.js)
+test/              the three suites above
+```
+
+The engine is deliberately separate from the host: `selectKey(pool, now)` takes
+the clock as an argument, which is why the cooldown and backoff rules can be
+tested against fixed timestamps instead of sleep() calls.
+
+## Session affinity and the commit rule
+
+Two rules from prodex's provider routing apply on top of the rotation strategies:
+
+- **A session keeps its key.** When the host identifies the session (`sessionId`,
+  `sessionKey` or `conversationId` on the OAuth hook), the key that served it is
+  remembered per provider — on disk, in the pool file — and reused on later requests
+  while it stays eligible. That keeps a provider's prompt cache warm across turns.
+- **No rotation after commit.** When a request arrives with `committed: true`, the key
+  it started on is reused; if that key has become ineligible the hook refuses instead of
+  switching, because rotating mid-stream would mix two accounts inside one response.
+  A retry starts a fresh request and may land on another key.
+
+Fresh requests still rotate per the provider's strategy. Eligibility gates (disabled,
+cooling down, out of quota) always win: no strategy can select a benched key.
+
+## Controls
+
+Each provider card carries:
+
+- **Add keys** — opens a form that takes one key per line, so a batch of keys can be
+  pasted at once. A label (optional, numbered when several keys arrive together) and a
+  weight ride along with them.
+- **Show keys / Hide keys** — collapses the key list; the choice is remembered per
+  provider across reloads.
+- **Probe all** — probes every key in the pool once.
+
+Every key row also has **Probe**, **Disable/Enable**, **Clear bench** (when benched) and
+**Remove**.
+
+## Key health
+
+Keys are painted with a traffic light, both per row and as a proportional bar above the
+list:
+
+| Colour | Meaning |
+| --- | --- |
+| Green | Working: the key can serve a request right now. |
+| Orange | Cooling down or out of budget: benched by a 429/quota, recovers on its own (the countdown is in the badge). |
+| Red | Dead: the provider rejected the credential (HTTP 401/403) or the key was switched off. Waiting will not help — replace it or re-enable it. |
+
+The dock shows the same colours as dots, with the counts in its tooltip.
+
+## Collapsing
+
+Each card header collapses the pool to one row — name, health dots, ready count —
+and the choice is remembered per provider. A collapsed card still tells you whether
+the pool is healthy.
+
+## Getting keys back out
+
+Three explicit actions. Nothing is revealed by default, and no key is ever logged:
+
+- **Click the fingerprint** (`k1 · sk-…k1`) to show the key for 20 seconds, then it
+  locks itself again.
+- **Copy** puts one key on the clipboard.
+- **Copy all** copies every enabled key of that provider as `label<TAB>key`, one per line.
+
+The main process logs that a reveal or export happened — never the value.
+
+## Editing a key
+
+**Edit** opens a sheet with label, weight, an enabled switch, and an optional
+replacement key. Replacing the credential clears the old cooldown, backoff and
+quota, because all three described the old key.
+
+## Honest numbers
+
+A budget is shown only once a probe or a provider response actually reported one.
+Until then the row says `unknown` and no meter is drawn: absent is never rendered
+as zero. (The old code coerced `null` through `Number()`, which is how an unprobed
+key ended up claiming "0 left".)

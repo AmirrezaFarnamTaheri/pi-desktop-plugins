@@ -1,0 +1,116 @@
+"use strict";
+
+/**
+ * Graph scanner checks, offline: specifier extraction, resolution to project
+ * files, and the working-tree state mapping. A tiny fixture project is written
+ * to a temp folder so the walk and the resolver are exercised for real.
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const { __internals } = require("../main");
+const { specifiersOf, changeState, buildGraph } = __internals;
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "graphdock-"));
+  const write = (rel, body) => {
+    const full = path.join(root, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, body, "utf8");
+  };
+  write("src/app.ts", "import { run } from './run';\nimport x from '../lib/util';\nimport fs from 'node:fs';\n");
+  write("src/run.ts", "import { helper } from '@/lib/util';\nexport const run = () => helper();\n");
+  write("lib/util.ts", "export const helper = () => 1;\n");
+  write("src/deep/index.ts", "import '../../lib/util';\n");
+  write("README.md", "# not source\n");
+  write("node_modules/pkg/index.js", "module.exports = 1;\n");
+  return root;
+}
+
+test("import specifiers are extracted from JS/TS", () => {
+  const specs = specifiersOf(
+    "import a from './a';\nimport { b } from \"../b\";\nconst c = require('./c');\nconst d = await import('./d');\nexport * from './e';\n",
+    ".ts",
+  );
+  assert.deepEqual(specs.sort(), ["./a", "../b", "./c", "./d", "./e"].sort());
+});
+
+test("python relative imports are extracted", () => {
+  const specs = specifiersOf("from .utils import thing\nfrom ..pkg.mod import other\nimport os\n", ".py");
+  assert.deepEqual(specs, [".utils", "..pkg.mod"]);
+});
+
+test("the walk skips vendored and hidden directories, and non-source files", () => {
+  const root = fixture();
+  try {
+    const graph = buildGraph(root);
+    const ids = graph.nodes.map((node) => node.id).sort();
+    assert.deepEqual(ids, ["lib/util.ts", "src/app.ts", "src/deep/index.ts", "src/run.ts"]);
+    assert.equal(graph.nodes.some((node) => node.id.startsWith("node_modules")), false);
+    assert.equal(graph.nodes.some((node) => node.id.endsWith(".md")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("relative, extensionless, index and @/ imports all resolve", () => {
+  const root = fixture();
+  try {
+    const graph = buildGraph(root);
+    const edges = graph.edges.map((edge) => `${edge.from}->${edge.to}`).sort();
+    assert.ok(edges.includes("src/app.ts->src/run.ts"), "extensionless relative");
+    assert.ok(edges.includes("src/app.ts->lib/util.ts"), "../ relative");
+    assert.ok(edges.includes("src/run.ts->lib/util.ts"), "@/ alias");
+    assert.ok(edges.includes("src/deep/index.ts->lib/util.ts"), "parent traversal");
+    assert.equal(edges.some((edge) => edge.includes("node:fs")), false, "built-ins are not nodes");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("package imports are counted, not drawn", () => {
+  const root = fixture();
+  try {
+    const graph = buildGraph(root);
+    assert.ok(graph.external >= 0);
+    assert.equal(
+      graph.edges.some((edge) => edge.to.includes("node_modules")),
+      false,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("node ids are project-relative and groups are top-level folders", () => {
+  const root = fixture();
+  try {
+    const graph = buildGraph(root);
+    for (const node of graph.nodes) {
+      assert.equal(node.id.startsWith(root), false, "no absolute paths in ids");
+      assert.equal(node.id.includes("\\"), false, "ids use forward slashes");
+    }
+    const app = graph.nodes.find((node) => node.id === "src/app.ts");
+    assert.equal(app.group, "src");
+    assert.equal(app.dir, "src");
+    assert.equal(app.ext, "ts");
+    assert.ok(app.loc > 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("git porcelain codes map to one change state", () => {
+  assert.equal(changeState("??"), "untracked");
+  assert.equal(changeState(" M"), "modified");
+  assert.equal(changeState("M "), "modified");
+  assert.equal(changeState("A "), "added");
+  assert.equal(changeState(" D"), "deleted");
+  assert.equal(changeState("R "), "renamed");
+  assert.equal(changeState("UU"), "conflict");
+  assert.equal(changeState("  "), null);
+});

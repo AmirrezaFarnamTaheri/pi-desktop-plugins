@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:;" />
+    <title>Key Pool</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="titleblock">
+        <h1>Key Pool</h1>
+        <p id="subtitle" class="subtitle">Rotate several API keys behind one provider.</p>
+      </div>
+      <div class="topbar-actions">
+        <button id="probeAllBtn" class="btn" type="button">Probe all keys</button>
+        <button id="syncBtn" class="btn" type="button" title="Re-read the providers configured in PI-Desktop">Sync</button>
+        <button id="refreshBtn" class="btn btn-quiet" type="button" title="Refresh">Refresh</button>
+        <button id="keysBtn" class="btn btn-quiet" type="button" title="Show or hide the API keys">Keys: shown</button>
+        <button id="themeBtn" class="btn btn-quiet" type="button" title="Theme">Theme: Auto</button>
+      </div>
+    </header>
+
+    <p id="statusLine" class="statusline" role="status" hidden></p>
+
+    <main id="providers" class="providers" aria-live="polite" aria-busy="false"></main>
+
+    <footer class="footer">
+      <p class="note">
+        Keys are stored in this plugin's data directory as plain text and are sent only to the
+        provider endpoint shown on each card. The host never hands the pool's keys to any model.
+      </p>
+      <p id="syncLine" class="note note-dim"></p>
+      <p id="dataDirLine" class="note note-dim"></p>
+    </footer>
+
+    <template id="providerTemplate">
+      <section class="card">
+        <button class="card-toggle" type="button" aria-expanded="true">
+          <span class="chevron" aria-hidden="true"></span>
+          <span class="card-title">
+            <span class="provider-name"></span>
+            <span class="provider-endpoint"></span>
+          </span>
+          <span class="card-health" title="Green: can serve now. Orange: benched. Red: dead.">
+            <i class="dot" data-health="ok"></i>
+            <i class="dot" data-health="cooldown"></i>
+            <i class="dot" data-health="dead"></i>
+          </span>
+          <span class="card-ready"></span>
+        </button>
+
+        <div class="card-body" hidden>
+          <div class="card-controls">
+            <label class="field field-inline">
+              <span>Strategy</span>
+              <select class="strategy-select"></select>
+            </label>
+            <button class="btn btn-small probe-provider" type="button" title="Probe every key in this pool">Probe</button>
+            <button class="btn btn-small copy-all" type="button" title="Copy every enabled key: one per line, label then key">Copy all</button>
+            <button class="btn btn-small btn-primary add-key-open" type="button" aria-expanded="false">Add keys</button>
+            <span class="health-legend" hidden></span>
+          </div>
+
+          <div class="keys-region">
+            <div class="table-wrap">
+              <table class="keys">
+                <thead>
+                  <tr>
+                    <th scope="col">Key</th>
+                    <th scope="col">Health</th>
+                    <th scope="col">Assigned</th>
+                    <th scope="col">Remaining budget</th>
+                    <th scope="col">Last probe</th>
+                    <th scope="col"><span class="sr-only">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody class="keys-body"></tbody>
+              </table>
+            </div>
+            <p class="empty" hidden>No keys yet. Use Add keys.</p>
+          </div>
+
+          <form class="add-form" hidden>
+            <div class="add-head">
+              <h3>Add keys</h3>
+              <p>Paste as many as you like — one per line, or comma separated.</p>
+            </div>
+            <label class="field field-wide">
+              <span>API keys</span>
+              <textarea class="input secrets-input" rows="3" spellcheck="false" autocomplete="off" placeholder="sk-…, sk-…, sk-… — or one per line"></textarea>
+            </label>
+            <div class="add-row">
+              <label class="field">
+                <span>Label (optional)</span>
+                <input class="input label-input" type="text" maxlength="80" placeholder="e.g. personal, team, billing" autocomplete="off" />
+              </label>
+              <label class="field field-narrow">
+                <span>Weight</span>
+                <input class="input weight-input" type="number" min="1" max="100" step="1" value="1" />
+              </label>
+              <button class="btn btn-primary add-submit" type="submit">Add</button>
+              <button class="btn btn-quiet add-cancel" type="button">Cancel</button>
+            </div>
+            <p class="form-error" role="alert" hidden></p>
+          </form>
+
+          <div class="key-edit" hidden>
+            <div class="add-head">
+              <h3>Edit key</h3>
+              <p class="edit-target"></p>
+            </div>
+            <div class="add-row">
+              <label class="field">
+                <span>Label</span>
+                <input class="input edit-label" type="text" maxlength="80" autocomplete="off" />
+              </label>
+              <label class="field field-narrow">
+                <span>Weight</span>
+                <input class="input edit-weight" type="number" min="1" max="100" step="1" value="1" />
+              </label>
+            </div>
+            <label class="field field-wide">
+              <span>Replace key (optional)</span>
+              <input class="input edit-secret" type="password" autocomplete="off" spellcheck="false" placeholder="leave empty to keep the current key" />
+            </label>
+            <div class="add-row">
+              <label class="field field-inline">
+                <input class="edit-enabled" type="checkbox" />
+                <span>Enabled</span>
+              </label>
+              <button class="btn btn-primary edit-save" type="button">Save</button>
+              <button class="btn btn-quiet edit-cancel" type="button">Cancel</button>
+            </div>
+            <p class="form-error edit-error" role="alert" hidden></p>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <template id="keyRowTemplate">
+      <tr class="key-row">
+        <th scope="row" class="col-key">
+          <span class="key-label"></span>
+          <span class="key-value"></span>
+        </th>
+        <td class="col-state"><span class="badge"><span class="dot" aria-hidden="true"></span><span class="badge-text"></span></span></td>
+        <td class="col-assigned"></td>
+        <td class="col-quota">
+          <span class="quota-text"></span>
+          <span class="quota-bar"><i></i></span>
+        </td>
+        <td class="col-probe"></td>
+        <td class="col-actions">
+          <div class="row-actions"></div>
+        </td>
+      </tr>
+    </template>
+
+    <script src="panel.js"></script>
+  </body>
+</html>

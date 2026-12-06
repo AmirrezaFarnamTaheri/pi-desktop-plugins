@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "id": "cn.star.user-profile",
+  "name": "User Profile",
+  "version": "0.1.7",
+  "description": "Hermes-style USER.md / MEMORY.md profile: bounded local facts injected each turn.",
+  "author": "TheFlareStar",
+  "license": "MIT",
+  "i18n": {
+    "en": {
+      "name": "User Profile",
+      "description": "Hermes-style USER.md / MEMORY.md profile: bounded local facts injected each turn.",
+      "safetyNotes": "Requests agent.extension (unsandboxed sidecar, same trust as the agent). Writes only ~/.pi/agent/user-profile/USER.md, MEMORY.md, and config.json. Does not call a remote memory API, does not write skills, and does not wrap MCP knowledge-graph memory."
+    }
+  },
+  "main": "main.js",
+  "contributes": {
+    "agentExtensions": [
+      "src/extension.js"
+    ],
+    "commands": [
+      {
+        "id": "user-profile.status",
+        "title": "User Profile: Status",
+        "keywords": [
+          "memory",
+          "profile",
+          "user"
+        ]
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Enable user profile",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "userProfileEnabled",
+        "title": "Inject and write USER.md",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "memoryEnabled",
+        "title": "Inject and write MEMORY.md",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "userCharLimit",
+        "title": "USER.md character limit",
+        "type": "number",
+        "default": 1375
+      },
+      {
+        "key": "memoryCharLimit",
+        "title": "MEMORY.md character limit",
+        "type": "number",
+        "default": 2200
+      },
+      {
+        "key": "nudgeInterval",
+        "title": "Nudge after N tool calls (0 = off)",
+        "type": "number",
+        "default": 10
+      },
+      {
+        "key": "memoryScope",
+        "title": "MEMORY.md scope (project path unused in v0.1.0)",
+        "type": "select",
+        "default": "global",
+        "enum": [
+          {
+            "label": "Global (~/.pi/agent/user-profile)",
+            "value": "global"
+          },
+          {
+            "label": "Project (.pi/user-profile) — not wired yet",
+            "value": "project"
+          }
+        ]
+      },
+      {
+        "key": "writeApproval",
+        "title": "Write approval",
+        "type": "select",
+        "default": "notify",
+        "enum": [
+          {
+            "label": "Silent",
+            "value": "off"
+          },
+          {
+            "label": "Toast on write (v0.1.0: setting only)",
+            "value": "notify"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": [
+    "agent.extension",
+    "notify"
+  ],
+  "engines": {
+    "piDesktop": ">=0.14.0"
+  },
+  "activationEvents": [
+    "onStartup"
+  ],
+  "safetyNotes": "Needs agent.extension (the sidecar shares the agent's trust level). Writes only USER.md, MEMORY.md and config.json under ~/.pi/agent/user-profile/. No remote memory API, no skills, no MCP knowledge graph."
+}

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "enabledSkills": {},
+  "directInjections": {
+    "writing-ste80": false
+  },
+  "projectBindings": {},
+  "sessionBindings": {}
+}
