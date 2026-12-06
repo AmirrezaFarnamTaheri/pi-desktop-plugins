@@ -508,9 +508,8 @@ function createPluginPi(record) {
       },
     },
     shell: {
-      async openExternal(url) {
-        record.lastActions.push({ type: 'openExternal', url, at: Date.now() });
-        pushToast(record, `External URL requested: ${url}`, 'info');
+      async openExternal() {
+        throw new Error('Opening an external URL requires a browser-side user gesture in workbench mode');
       },
     },
     events: {
@@ -749,10 +748,12 @@ app.get('/api/events', (req, res) => {
   const onToast = (entry) => send('toast', entry);
   const onNavigate = (nav) => send('navigate', nav);
   const onSession = (event) => send('session', event);
+  const onAppearance = (event) => send('appearance', event);
 
   hostEvents.on('toast', onToast);
   hostEvents.on('navigate', onNavigate);
   hostEvents.on('session', onSession);
+  hostEvents.on('appearance', onAppearance);
   const heartbeat = setInterval(() => res.write(': ping\n\n'), 25_000);
   heartbeat.unref?.();
 
@@ -761,6 +762,7 @@ app.get('/api/events', (req, res) => {
     hostEvents.off('toast', onToast);
     hostEvents.off('navigate', onNavigate);
     hostEvents.off('session', onSession);
+    hostEvents.off('appearance', onAppearance);
   });
 });
 
@@ -786,6 +788,7 @@ app.post('/api/appearance', (req, res) => {
   for (const rec of plugins.values()) {
     if (rec.loaded) void dispatchPluginEvent(rec, 'appearance:changed', payload);
   }
+  hostEvents.emit('appearance', payload);
   res.json(payload);
 });
 
@@ -987,10 +990,8 @@ app.post('/api/plugins/:id/invoke', async (req, res) => {
       case 'plugin.setSettings':
         return res.json(updatePluginSettings(record, payload));
       case 'clipboard.writeText':
-        return res.json({ ok: true });
       case 'shell.openExternal':
-        pushToast(record, `Open URL: ${payload?.url || ''}`, 'info');
-        return res.json({ ok: true });
+        return res.status(501).json({ ok: false, error: 'Requires the browser-side bridge and a permitted user gesture' });
       case 'ui.showToast':
         pushToast(record, payload?.message || '', payload?.level || 'info');
         return res.json({ ok: true });
@@ -1061,7 +1062,7 @@ app.use('/plugins/:id', async (req, res, next) => {
 });
 
 const httpServer = app.listen(PORT, HOST, () => {
-  console.log(`PI-Desktop Plugins Workbench listening on http://${HOST}:${PORT}`);
+  console.log(`PI-Desktop Plugins Workbench listening on http://${HOST}:${httpServer.address().port}`);
   console.log(`Discovered ${plugins.size} plugins in ${WORKSPACE_ROOT}`);
 });
 

@@ -31,7 +31,7 @@
   }
 
   window.addEventListener('message', function (ev) {
-    if (ev.source !== window.parent) return;
+    if (ev.source !== window.parent || ev.origin !== window.location.origin) return;
     var data = ev.data;
     if (!data || data.__piHostEvent !== true) return;
     if (data.event === 'appearance:changed' && data.payload) {
@@ -45,20 +45,36 @@
     invoke: async function (channel, payload) {
       if (channel === 'clipboard.writeText') {
         var text = payload && payload.text != null ? String(payload.text) : '';
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          throw new Error('Clipboard unavailable in this browser context');
+        }
         try {
-          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            await navigator.clipboard.writeText(text);
-            return { ok: true };
-          }
-        } catch {}
-        window.parent.postMessage({ __piToast: true, message: 'Copied to workbench clipboard buffer', level: 'info' }, '*');
+          await navigator.clipboard.writeText(text);
+        } catch (error) {
+          throw new Error('Clipboard write failed: ' + (error.message || String(error)));
+        }
         return { ok: true };
       }
 
       if (channel === 'shell.openExternal') {
-        var url = payload && payload.url ? String(payload.url) : '';
-        window.parent.postMessage({ __piToast: true, message: 'External link: ' + url, level: 'info' }, '*');
-        return { ok: true };
+        var url;
+        try { url = new URL(String(payload && payload.url || '')); }
+        catch { throw new Error('Invalid external URL'); }
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+          throw new Error('Only HTTP(S) external URLs without credentials are supported');
+        }
+        // Open a blank tab during the user gesture, detach its opener before
+        // navigating, and fail explicitly if the browser blocks the popup.
+        var popup = window.open('about:blank', '_blank');
+        if (!popup) throw new Error('External link popup was blocked by the browser');
+        try {
+          popup.opener = null;
+          popup.location.replace(url.href);
+          return { ok: true };
+        } catch (error) {
+          try { popup.close(); } catch {}
+          throw new Error('External URL could not be opened: ' + (error.message || String(error)));
+        }
       }
 
       var res = await fetch('/api/plugins/' + encodeURIComponent(pluginId) + '/invoke', {
