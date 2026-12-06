@@ -186,3 +186,22 @@ test('shared appearance subscribers receive locale and theme changes without tre
   assert.equal(seen[1].raw.pluginThemeCss, 'def');
   assert.equal(seen[2].locale, 'zh-CN');
 });
+
+
+test('modified workbench and plugin renderer scripts parse without syntax errors', () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  for (const relative of [
+    'public/index.html',
+    'local.pi.graph-dock/views/index.html',
+    'io.github.czp0312.subscription-quota/views/quota.html',
+  ]) {
+    const html = fs.readFileSync(path.join(root, relative), 'utf8');
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      if (!/\bsrc\s*=/.test(match[1])) new vm.Script(match[2], { filename: relative });
+    }
+  }
+  for (const relative of ['io.github.muzimu217.usage-dashboard/renderer/panel.js', 'shared/appearance.js', 'public/__pi-bridge.js']) {
+    new vm.Script(fs.readFileSync(path.join(root, relative), 'utf8'), { filename: relative });
+  }
+});
