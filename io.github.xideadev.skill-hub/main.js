@@ -3,16 +3,48 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { execSync } = require("node:child_process");
 const store = require("./src/skill-store.js");
+const learningStore = require("./src/learning-store.js");
+const prompts = require("./src/review-prompt.js");
+const apply = require("./src/review-apply.js");
 
-const DATA_DIR = path.join(__dirname, "data");
-const CONFIG_FILE = path.join(DATA_DIR, "config.json");
+const PLUGIN_VERSION = "0.2.0";
+const FALLBACK_DATA_DIR = path.join(__dirname, "data");
 const DB_FILE = path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
 
+let pollTimer;
+let running = false;
+
+function getHostPi() {
+  if (typeof pi !== "undefined" && pi) return pi;
+  if (typeof globalThis !== "undefined" && globalThis.pi) return globalThis.pi;
+  return null;
+}
+
+function resolveDataDir() {
+  const p = getHostPi();
+  if (p && p.plugin && typeof p.plugin.getDataPath === "function") {
+    try {
+      const hostDir = p.plugin.getDataPath();
+      if (hostDir && typeof hostDir === "string") return hostDir;
+    } catch {}
+  }
+  return FALLBACK_DATA_DIR;
+}
+
 function loadConfig() {
-  store.ensureDir(DATA_DIR);
-  if (!fs.existsSync(CONFIG_FILE)) {
+  const dataDir = resolveDataDir();
+  const configFile = path.join(dataDir, "config.json");
+  store.ensureDir(dataDir);
+  if (!fs.existsSync(configFile)) {
+    const legacyFile = path.join(FALLBACK_DATA_DIR, "config.json");
+    if (configFile !== legacyFile && fs.existsSync(legacyFile)) {
+      try {
+        const legacy = JSON.parse(fs.readFileSync(legacyFile, "utf8"));
+        store.atomicWrite(configFile, JSON.stringify(legacy, null, 2));
+        return legacy;
+      } catch {}
+    }
     const initial = {
       schemaVersion: 1,
       enabledSkills: {},
@@ -20,25 +52,179 @@ function loadConfig() {
       projectBindings: {},
       sessionBindings: {}
     };
-    store.atomicWrite(CONFIG_FILE, JSON.stringify(initial, null, 2));
+    store.atomicWrite(configFile, JSON.stringify(initial, null, 2));
     return initial;
   }
   try {
-    return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+    return JSON.parse(fs.readFileSync(configFile, "utf8"));
   } catch {
     return { enabledSkills: {}, directInjections: {}, projectBindings: {}, sessionBindings: {} };
   }
 }
 
 function saveConfig(cfg) {
-  store.ensureDir(DATA_DIR);
-  store.atomicWrite(CONFIG_FILE, JSON.stringify(cfg, null, 2));
+  const dataDir = resolveDataDir();
+  store.ensureDir(dataDir);
+  store.atomicWrite(path.join(dataDir, "config.json"), JSON.stringify(cfg, null, 2));
 }
 
-function getHostPi() {
-  if (typeof pi !== "undefined" && pi) return pi;
-  if (typeof globalThis !== "undefined" && globalThis.pi) return globalThis.pi;
-  return null;
+function globalLearningRoot() {
+  return learningStore.learnedRoot({ scope: "global" });
+}
+
+function rootForJob(job) {
+  const cfg = learningStore.loadConfig(globalLearningRoot());
+  return learningStore.learnedRoot(cfg, job && job.workspace);
+}
+
+async function syncLearningConfigFromSettings() {
+  const p = getHostPi();
+  const settings = (p && p.plugin && typeof p.plugin.getSettings === "function"
+    ? await p.plugin.getSettings()
+    : {}) || {};
+  const root = globalLearningRoot();
+  learningStore.ensureDir(root);
+  learningStore.saveConfig(root, {
+    enabled: settings.learningEnabled !== false,
+    reviewEnabled: settings.reviewEnabled !== false,
+    reviewAfterToolCalls: Number(settings.reviewAfterToolCalls || 10),
+    maxSkills: learningStore.normalizeMaxSkills(settings.maxSkills),
+    scope: settings.learningScope === "project" ? "project" : "global",
+    writeApproval: settings.writeApproval || "notify",
+    modelKey: String(settings.modelKey || ""),
+  });
+}
+
+async function resolveModelKey(configured) {
+  const p = getHostPi();
+  if (configured && String(configured).includes("/")) return String(configured);
+  const models = p && p.models && typeof p.models.list === "function" ? await p.models.list() : [];
+  if (!Array.isArray(models) || !models.length) throw new Error("no authenticated model for review");
+  const grok = models.find((m) => /grok/i.test(String(m.key || m.id || m.modelId || "")));
+  return (grok && grok.key) || models[0].key;
+}
+
+function writeLastReview(root, summary) {
+  try {
+    learningStore.atomicWrite(
+      path.join(learningStore.metaDir(root), "last-review.json"),
+      `${JSON.stringify({ pluginVersion: PLUGIN_VERSION, ...summary }, null, 2)}\n`,
+    );
+  } catch {}
+}
+
+async function completeReview(modelKey, userContent) {
+  const p = getHostPi();
+  const completion = await p.agent.complete({
+    modelKey,
+    system: prompts.REVIEW_SYSTEM,
+    messages: [{ role: "user", content: userContent }],
+  });
+  return apply.completionText(completion);
+}
+
+async function processJob(file) {
+  const p = getHostPi();
+  const raw = fs.readFileSync(file, "utf8");
+  const job = JSON.parse(raw);
+  const root = rootForJob(job);
+  const cfg = learningStore.loadEffectiveConfig(root);
+  if (!cfg.enabled || !cfg.reviewEnabled) {
+    fs.renameSync(file, file.replace(/\.json$/, ".skip.json"));
+    return;
+  }
+  const modelKey = await resolveModelKey(cfg.modelKey);
+  const user = prompts.packReviewUser({ ...job, maxSkills: cfg.maxSkills });
+  let text;
+  try {
+    text = await completeReview(modelKey, user);
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (!/timed out|timeout/i.test(msg)) throw err;
+    text = await completeReview(modelKey, apply.shrinkReviewUser(user, 40000));
+  }
+  let parsed;
+  try {
+    parsed = apply.extractJson(text);
+  } catch {
+    text = await completeReview(
+      modelKey,
+      apply.shrinkReviewUser(`${user}\n\nPrevious output was not JSON. Return ONLY the JSON object.`, 40000),
+    );
+    parsed = apply.extractJson(text);
+  }
+  const normalized = apply.normalizeReview(parsed);
+  const applied = normalized.ops.length
+    ? learningStore.applyOps(root, normalized.ops, "agent", { maxSkills: cfg.maxSkills })
+    : [];
+  const summary = {
+    id: job.id,
+    decision: normalized.decision,
+    reason: normalized.reason,
+    applied,
+    modelKey,
+    pluginVersion: PLUGIN_VERSION,
+    at: new Date().toISOString(),
+  };
+  learningStore.atomicWrite(file.replace(/\.json$/, ".done.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  writeLastReview(root, summary);
+  try {
+    fs.unlinkSync(file);
+  } catch {}
+
+  const wrote = applied.filter((r) => r.result && r.result.ok);
+  const failed = applied.filter((r) => r.error);
+  if (cfg.writeApproval !== "off" && p && p.ui && typeof p.ui.showToast === "function") {
+    if (wrote.length) {
+      await p.ui.showToast(`Learned skill: ${wrote.map((r) => r.result.name).join(", ")}`);
+    } else if (failed.length) {
+      await p.ui.showToast(`Skill review failed: ${failed[0].error}`, "warn");
+    }
+  }
+}
+
+async function pollQueue() {
+  if (running) return { drained: 0 };
+  running = true;
+  let drained = 0;
+  try {
+    const p = getHostPi();
+    const cfg = learningStore.loadConfig(globalLearningRoot());
+    const roots = new Set([globalLearningRoot()]);
+    if (cfg.scope === "project" && p && p.workspace && typeof p.workspace.get === "function") {
+      try {
+        const ws = await p.workspace.get();
+        if (ws && ws.path) roots.add(learningStore.learnedRoot(cfg, ws.path));
+      } catch {}
+    }
+    for (const root of roots) {
+      const qdir = learningStore.queueDir(root);
+      if (!fs.existsSync(qdir)) continue;
+      const jobs = fs
+        .readdirSync(qdir)
+        .filter((f) => f.endsWith(".json") && !f.includes(".done") && !f.includes(".err") && !f.includes(".skip"))
+        .sort();
+      for (const name of jobs) {
+        const file = path.join(qdir, name);
+        try {
+          await processJob(file);
+          drained += 1;
+        } catch (err) {
+          const msg = String(err && err.message ? err.message : err);
+          try {
+            learningStore.atomicWrite(
+              file.replace(/\.json$/, ".err.json"),
+              `${JSON.stringify({ error: msg, at: new Date().toISOString() }, null, 2)}\n`,
+            );
+            fs.unlinkSync(file);
+          } catch {}
+        }
+      }
+    }
+  } finally {
+    running = false;
+  }
+  return { drained };
 }
 
 /**
@@ -49,7 +235,6 @@ async function resolveWorkspacePath(payloadWorkspace) {
     return payloadWorkspace;
   }
 
-  // 1. Prefer the official API.
   const p = getHostPi();
   if (p && p.workspace && typeof p.workspace.get === "function") {
     try {
@@ -60,19 +245,21 @@ async function resolveWorkspacePath(payloadWorkspace) {
     } catch {}
   }
 
-  // 2. Query the host local database for the most recently active project path.
   if (fs.existsSync(DB_FILE)) {
     try {
-      const out = execSync(`sqlite3 "${DB_FILE}" "SELECT path FROM projects ORDER BY rowid DESC LIMIT 1;" 2>/dev/null`)
-        .toString()
-        .trim();
-      if (out && fs.existsSync(out)) {
-        return out;
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(DB_FILE, { readOnly: true });
+      try {
+        const row = db.prepare("SELECT path FROM projects ORDER BY rowid DESC LIMIT 1").get();
+        if (row && typeof row.path === "string" && fs.existsSync(row.path)) {
+          return row.path;
+        }
+      } finally {
+        db.close();
       }
     } catch {}
   }
 
-  // 3. Fallback.
   return process.cwd();
 }
 
@@ -86,21 +273,44 @@ async function onPanelInvoke(channel, payload = {}) {
   switch (channel) {
     case "skills.list": {
       const globalSkills = store.scanAllGlobalSkills();
-      const projectSkills = currentWorkspace 
+      const projectSkills = currentWorkspace
         ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project")
         : [];
-      
-      const all = [...globalSkills, ...projectSkills];
-      const skills = all.map(s => ({
-        ...s,
-        enabled: cfg.enabledSkills[s.id] !== false,
-        injectionType: cfg.directInjections[s.id] ? "direct" : "index"
-      }));
+
+      const gRoot = globalLearningRoot();
+      const gUsage = learningStore.loadUsage(gRoot);
+      const pRoot = currentWorkspace ? store.getProjectSkillsDir(currentWorkspace) : null;
+      const pUsage = pRoot ? learningStore.loadUsage(pRoot) : {};
+
+      const mergedMap = new Map();
+      for (const s of globalSkills) mergedMap.set(s.id, s);
+      for (const s of projectSkills) mergedMap.set(s.id, s);
+      const all = [...mergedMap.values()];
+      const skills = all.map(s => {
+        const usageEntry = s.scope === "project" ? pUsage[s.id] : gUsage[s.id];
+        const isLearned = Boolean(
+          (usageEntry && !usageEntry.archived_at) ||
+          /self-study/i.test(String(s.content || ""))
+        );
+        return {
+          ...s,
+          enabled: cfg.enabledSkills[s.id] !== false,
+          injectionType: cfg.directInjections[s.id] ? "direct" : "index",
+          learned: isLearned,
+          createdBy: usageEntry?.created_by || null,
+          patchCount: usageEntry?.patch_count || 0,
+        };
+      });
 
       return {
         ok: true,
         skills,
         config: cfg,
+        learningConfig: learningStore.loadEffectiveConfig(
+          learningStore.loadConfig(gRoot).scope === "project" && currentWorkspace
+            ? learningStore.learnedRoot({ scope: "project" }, currentWorkspace)
+            : gRoot,
+        ),
         globalDir: store.getPrimaryGlobalDir(),
         projectDir: store.getProjectSkillsDir(currentWorkspace),
         currentWorkspace
@@ -131,12 +341,11 @@ async function onPanelInvoke(channel, payload = {}) {
       delete cfg.directInjections[payload.id];
       saveConfig(cfg);
       return { ok };
-      return { ok };
     }
 
     case "skills.organize": {
       const globalSkills = store.scanAllGlobalSkills();
-      const projectSkills = currentWorkspace 
+      const projectSkills = currentWorkspace
         ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project")
         : [];
       const all = [...globalSkills, ...projectSkills];
@@ -179,6 +388,28 @@ async function onPanelInvoke(channel, payload = {}) {
 
       return { ok: true, updatedCount, total: all.length };
     }
+
+    case "learning.list": {
+      const gRoot = globalLearningRoot();
+      const globalCfg = learningStore.loadConfig(gRoot);
+      const root = globalCfg.scope === "project" && currentWorkspace
+        ? learningStore.learnedRoot(globalCfg, currentWorkspace)
+        : gRoot;
+      const lcfg = learningStore.loadEffectiveConfig(root);
+      return { ok: true, skills: learningStore.listSkills(root), config: lcfg, root };
+    }
+
+    case "learning.reviewNow": {
+      const res = await pollQueue();
+      return { ok: true, ...res };
+    }
+
+    case "learning.restore": {
+      const gRoot = globalLearningRoot();
+      const restored = learningStore.restoreSkill(gRoot, payload.name);
+      return { ok: true, ...restored };
+    }
+
     default:
       return { ok: false, error: `unknown channel ${channel}` };
   }
@@ -186,6 +417,11 @@ async function onPanelInvoke(channel, payload = {}) {
 
 async function onLoad(ctx) {
   loadConfig();
+  await syncLearningConfigFromSettings();
+  try {
+    learningStore.migrateNestedLearned(globalLearningRoot());
+  } catch {}
+
   const p = getHostPi() || (ctx && ctx.commands ? ctx : null);
 
   if (p && p.commands && typeof p.commands.register === "function") {
@@ -193,22 +429,63 @@ async function onLoad(ctx) {
       await p.commands.register({
         id: "skill-hub.open",
         title: "Skill Hub: Open the skill workspace",
-        keywords: ["skill", "hub"],
+        keywords: ["skill", "hub", "learn"],
         run: async () => {
           if (p.ui && typeof p.ui.openPanel === "function") {
             await p.ui.openPanel("renderer/index.html");
           }
         }
       });
+      await p.commands.register({
+        id: "skill-hub.review-now",
+        title: "Skill Hub: Drain skill learning review queue",
+        keywords: ["skill", "review", "learn"],
+        run: async () => {
+          const res = await pollQueue();
+          if (p.ui && typeof p.ui.showToast === "function") {
+            await p.ui.showToast(`Skill review queue drained (${res.drained} processed)`);
+          }
+        }
+      });
     } catch {}
+  }
+
+  if (p && p.events && typeof p.events.on === "function") {
+    p.events.on("plugin:settingsChanged", () => {
+      void syncLearningConfigFromSettings();
+    });
+  }
+
+  if (p && p.services && typeof p.services.register === "function") {
+    await p.services.register({
+      id: "skill-reviewer",
+      start: () => {
+        void pollQueue();
+        pollTimer = setInterval(() => {
+          void pollQueue();
+        }, 3000);
+      },
+      stop: () => {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      },
+    });
   }
 }
 
 async function onUnload() {
+  clearInterval(pollTimer);
+  pollTimer = undefined;
   const p = getHostPi();
+  if (p && p.services && typeof p.services.unregister === "function") {
+    try {
+      await p.services.unregister("skill-reviewer");
+    } catch {}
+  }
   if (p && p.commands && typeof p.commands.unregister === "function") {
     try {
       await p.commands.unregister("skill-hub.open");
+      await p.commands.unregister("skill-hub.review-now");
     } catch {}
   }
 }

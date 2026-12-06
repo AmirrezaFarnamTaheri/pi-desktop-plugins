@@ -3,6 +3,7 @@
   "id": "local.pi-trajectory",
   "name": "Trajectory",
   "version": "0.2.0",
+  "license": "MIT",
   "description": "Projects the current PI-Desktop session as a time-ordered ledger: paged event log, tool concurrency timeline and inspector. Read-only, local, replay only.",
   "i18n": {
     "en": {

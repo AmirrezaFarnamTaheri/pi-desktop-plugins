@@ -543,6 +543,14 @@
         >
           Normalize
         </button>
+        <button
+          type="button"
+          class="btn btn-quiet"
+          id="reviewQueueBtn"
+          title="Drain background skill learning review queue"
+        >
+          Review
+        </button>
         <button type="button" class="icon-btn" id="refreshBtn" title="Reload the skill list" aria-label="Reload the skill list">
           ↻
         </button>
@@ -573,6 +581,9 @@
         </button>
         <button type="button" class="segment" role="tab" id="tab-project" aria-selected="false" data-tab="project">
           Project <span data-count>0</span>
+        </button>
+        <button type="button" class="segment" role="tab" id="tab-learned" aria-selected="false" data-tab="learned">
+          Learned <span data-count>0</span>
         </button>
       </div>
     </div>
@@ -714,6 +725,7 @@
       let toastTimer = null;
 
       function countBy(scope) {
+        if (scope === 'learned') return state.skills.filter((skill) => skill.learned).length;
         return state.skills.filter((skill) => skill.scope === scope).length;
       }
 
@@ -722,6 +734,7 @@
         return state.skills.filter((skill) => {
           if (state.tab === 'global' && skill.scope !== 'global') return false;
           if (state.tab === 'project' && skill.scope !== 'project') return false;
+          if (state.tab === 'learned' && !skill.learned) return false;
           if (!query) return true;
           const haystack = [skill.name, skill.desc, ...(skill.triggers || [])]
             .filter(Boolean)
@@ -739,8 +752,13 @@
       /* --------------------------------------------------------------- render */
 
       function renderSegments() {
-        const counts = { all: state.skills.length, global: countBy('global'), project: countBy('project') };
-        for (const tab of ['all', 'global', 'project']) {
+        const counts = {
+          all: state.skills.length,
+          global: countBy('global'),
+          project: countBy('project'),
+          learned: countBy('learned'),
+        };
+        for (const tab of ['all', 'global', 'project', 'learned']) {
           const button = el(`tab-${tab}`);
           button.setAttribute('aria-selected', state.tab === tab ? 'true' : 'false');
           button.querySelector('[data-count]').textContent = counts[tab];
@@ -783,6 +801,12 @@
           always.className = 'chip always-on';
           always.textContent = 'Always on';
           chips.append(always);
+        }
+        if (skill.learned) {
+          const learned = document.createElement('span');
+          learned.className = 'chip';
+          learned.textContent = 'self-study';
+          chips.append(learned);
         }
         for (const trigger of skill.triggers || []) {
           const chip = document.createElement('span');
@@ -1017,10 +1041,27 @@
         }
       }
 
+      async function drainReviewQueue() {
+        const button = el('reviewQueueBtn');
+        button.disabled = true;
+        try {
+          const res = await invoke('learning.reviewNow');
+          await loadSkills({ quiet: true });
+          const drained = res && typeof res.drained === 'number' ? res.drained : 0;
+          toast(`Review queue drained (${drained} job${drained === 1 ? '' : 's'})`);
+        } catch (error) {
+          console.error('learning.reviewNow failed', error);
+          toast('Could not drain review queue');
+        } finally {
+          button.disabled = false;
+        }
+      }
+
       /* --------------------------------------------------------------- events */
 
       el('newSkillBtn').addEventListener('click', () => openEditor('new'));
       el('normalizeBtn').addEventListener('click', normalizeDescriptions);
+      el('reviewQueueBtn').addEventListener('click', drainReviewQueue);
       el('refreshBtn').addEventListener('click', () => loadSkills());
       el('saveBtn').addEventListener('click', saveSkill);
       el('cancelBtn').addEventListener('click', () => closeEditor());
@@ -1035,7 +1076,7 @@
         }
       });
 
-      for (const tab of ['all', 'global', 'project']) {
+      for (const tab of ['all', 'global', 'project', 'learned']) {
         el(`tab-${tab}`).addEventListener('click', () => {
           state.tab = tab;
           render();

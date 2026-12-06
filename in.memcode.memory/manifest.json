@@ -3,6 +3,7 @@
   "id": "in.memcode.memory",
   "name": "Memcode Memory",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Give PI-Desktop agents explicit tools to save, search, and retrieve the signed-in user's Memcode memories.",
   "changelog": "Initial release with credential verification, durable memory ingest, semantic search, and grounded retrieval tools.",
   "safetyNotes": "Makes bounded requests only to memory.memcode.in. Reads MEMCODE_API_KEY from the PI-Desktop process environment and never stores or returns it. Saving memory is persistent and requires PI-Desktop's high-risk tool approval.",

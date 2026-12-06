@@ -3,6 +3,7 @@
   "id": "local.pi.graph-dock",
   "name": "Graph Dock",
   "version": "0.1.4",
+  "license": "MIT",
   "description": "Explore project dependencies in a directional graph with folder overview, file focus, search, and Git change context.",
   "author": "local",
   "main": "main.js",

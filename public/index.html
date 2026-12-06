@@ -1,0 +1,919 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PI-Desktop Plugins Workbench</title>
+  <meta name="description" content="Interactive host workbench and runtime shim for all 19 PI-Desktop plugins in this repository." />
+  <meta property="og:title" content="PI-Desktop Plugins Workbench" />
+  <meta property="og:description" content="Interactive host workbench and runtime shim for all 19 PI-Desktop plugins in this repository." />
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --sidebar: #ffffff;
+      --panel: #ffffff;
+      --fg: #17191c;
+      --muted: #5c6370;
+      --border: #e1e4ea;
+      --hover: #f0f2f6;
+      --accent: #2563eb;
+      --accent-soft: #e8f0fe;
+      --accent-fg: #ffffff;
+      --code-bg: #f1f3f6;
+      --ok-fg: #15803d;
+      --ok-bg: #dcfce7;
+      --warn-fg: #b45309;
+      --warn-bg: #fef3c7;
+      --err-fg: #b91c1c;
+      --err-bg: #fee2e2;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111317;
+      --sidebar: #16191e;
+      --panel: #1a1e24;
+      --fg: #e7eaf0;
+      --muted: #9aa3b2;
+      --border: #2a303a;
+      --hover: #222731;
+      --accent: #5b8ef7;
+      --accent-soft: #1e2c48;
+      --accent-fg: #0c1220;
+      --code-bg: #12151b;
+      --ok-fg: #86efac;
+      --ok-bg: #133521;
+      --warn-fg: #fcd34d;
+      --warn-bg: #3b2a0c;
+      --err-fg: #fca5a5;
+      --err-bg: #3b1313;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    .app { display: flex; height: 100vh; overflow: hidden; }
+    .sidebar { width: 290px; flex-shrink: 0; background: var(--sidebar); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+    .brand { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+    .brand p { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
+    .audit-nav-btn { border: 1px solid var(--border); background: var(--panel); padding: 5px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 550; white-space: nowrap; }
+    .audit-nav-btn:hover { background: var(--hover); }
+    .audit-nav-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+    .search-box { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .search-box input { width: 100%; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12.5px; }
+    .plugin-list { flex: 1; overflow-y: auto; padding: 8px; }
+    .group-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 10px 8px 4px; }
+    .plugin-item { width: 100%; text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 7px; display: flex; flex-direction: column; gap: 2px; margin-bottom: 2px; }
+    .plugin-item:hover { background: var(--hover); }
+    .plugin-item.active { background: var(--accent-soft); color: var(--accent); }
+    .plugin-item-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .plugin-item strong { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .plugin-item .ver { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+    .plugin-item .sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sidebar-foot { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
+    .sidebar-foot select, .sidebar-foot button { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-size: 12px; }
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+    .topbar { min-height: 52px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .topbar-left h2 { margin: 0; font-size: 15px; font-weight: 650; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); color: var(--muted); }
+    .badge.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: transparent; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; }
+    .badge.err { background: var(--err-bg); color: var(--err-fg); border-color: transparent; }
+    .topbar-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .tab-btn { border: 1px solid var(--border); background: transparent; padding: 5px 10px; border-radius: 6px; font-size: 12px; }
+    .tab-btn:hover { background: var(--hover); }
+    .tab-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 550; }
+    .stage { flex: 1; min-height: 0; position: relative; background: var(--bg); display: flex; flex-direction: column; }
+    .stage iframe { flex: 1; width: 100%; height: 100%; border: 0; display: block; background: var(--panel); }
+    .service-banner { padding: 8px 16px; background: var(--warn-bg); color: var(--warn-fg); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; }
+    .inspector { flex: 1; height: 100%; overflow-y: auto; padding: 20px 24px; max-width: 1040px; width: 100%; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    .card h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+    .card p { margin: 4px 0 10px; color: var(--muted); }
+    .grid-meta { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 6px 12px; font-size: 12.5px; }
+    .grid-meta dt { color: var(--muted); }
+    .grid-meta dd { margin: 0; overflow-wrap: anywhere; }
+    .btn { border: 1px solid var(--border); background: var(--panel); padding: 5px 10px; border-radius: 6px; font-size: 12px; }
+    .btn:hover { background: var(--hover); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+    .tool-row { border-top: 1px solid var(--border); padding: 10px 0; }
+    .tool-row:first-of-type { border-top: 0; padding-top: 0; }
+    .tool-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
+    pre, code { font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+    pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 7px; padding: 10px 12px; overflow: auto; max-height: 360px; white-space: pre-wrap; word-break: break-word; }
+    textarea.args-input { width: 100%; min-height: 64px; font: 12px/1.5 ui-monospace, Consolas, monospace; border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: var(--bg); margin: 6px 0; }
+    .setting-row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(200px, 1.3fr); gap: 8px 14px; align-items: center; border-top: 1px solid var(--border); padding: 9px 0; }
+    .setting-row:first-of-type { border-top: 0; padding-top: 0; }
+    .setting-row label { font-weight: 500; font-size: 12.5px; }
+    .setting-key { display: block; font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; }
+    .setting-input { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12.5px; }
+    .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .stat-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .stat-box .num { font-size: 20px; font-weight: 700; }
+    .stat-box .lbl { font-size: 11.5px; color: var(--muted); }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
+    .plugin-chip { border: 1px solid var(--border); background: var(--bg); padding: 3px 8px; border-radius: 5px; font-size: 11.5px; }
+    .plugin-chip:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    table.matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.matrix th, table.matrix td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    table.matrix th { font-weight: 600; color: var(--muted); font-size: 11.5px; }
+    table.matrix tr:hover td { background: var(--hover); cursor: pointer; }
+    .toast-host { position: fixed; bottom: 16px; right: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 360px; pointer-events: none; }
+    .toast { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.16); font-size: 12.5px; pointer-events: auto; }
+    .toast.warn { border-left-color: #d97706; }
+    .toast.error { border-left-color: #dc2626; }
+    .skill-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    @media (max-width: 780px) {
+      .app { flex-direction: column; }
+      .sidebar { width: 100%; height: 220px; border-right: 0; border-bottom: 1px solid var(--border); }
+      .setting-row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div>
+          <h1>PI-Desktop Plugins</h1>
+          <p id="summaryText">Loading plugins…</p>
+        </div>
+        <button id="auditNavBtn" class="audit-nav-btn" type="button">Audit</button>
+      </div>
+      <div class="search-box">
+        <input id="filterInput" type="search" placeholder="Filter plugins…" />
+      </div>
+      <div class="plugin-list" id="pluginList"></div>
+      <div class="sidebar-foot">
+        <button id="themeBtn" type="button" title="Toggle Light/Dark theme">Theme: Light</button>
+        <select id="localeSelect" aria-label="Language">
+          <option value="en">English</option>
+          <option value="zh-CN">简体中文</option>
+        </select>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="activeTitle">Select a plugin</h2>
+          <span class="badge" id="activeId"></span>
+        </div>
+        <div class="topbar-tabs" id="viewTabs"></div>
+      </header>
+      <section class="stage" id="stage"></section>
+    </main>
+  </div>
+  <div class="toast-host" id="toasts"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var state = {
+        plugins: [],
+        activeId: null,
+        activeTab: null, // view id, 'inspector', or 'audit'
+        mode: 'plugin', // 'plugin' | 'audit'
+        filter: '',
+        auditReport: null,
+        appearance: { theme: 'light', base: 'light', locale: 'en' },
+      };
+
+      var $ = function (id) { return document.getElementById(id); };
+
+      function showToast(msg, level) {
+        if (!msg) return;
+        var host = $('toasts');
+        var el = document.createElement('div');
+        el.className = 'toast' + (level ? ' ' + level : '');
+        el.textContent = msg;
+        host.appendChild(el);
+        setTimeout(function () { el.remove(); }, 4200);
+      }
+
+      window.addEventListener('message', function (ev) {
+        if (ev.data && ev.data.__piToast) {
+          showToast(ev.data.message, ev.data.level);
+        }
+      });
+
+      function applyTheme() {
+        document.documentElement.dataset.theme = state.appearance.theme;
+        $('themeBtn').textContent = 'Theme: ' + (state.appearance.theme === 'dark' ? 'Dark' : 'Light');
+        $('localeSelect').value = state.appearance.locale;
+        var frame = $('stage').querySelector('iframe');
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage({
+            __piHostEvent: true,
+            event: 'appearance:changed',
+            payload: state.appearance,
+          }, '*');
+        }
+      }
+
+      function defaultArgsFromSchema(schema) {
+        if (!schema || typeof schema !== 'object' || !schema.properties) return {};
+        var required = Array.isArray(schema.required) ? schema.required : [];
+        var out = {};
+        Object.keys(schema.properties).forEach(function (key) {
+          var prop = schema.properties[key] || {};
+          if (!required.includes(key) && Object.keys(schema.properties).length > 3) return;
+          if (Object.prototype.hasOwnProperty.call(prop, 'default')) {
+            out[key] = prop.default;
+          } else if (Array.isArray(prop.enum) && prop.enum.length) {
+            out[key] = prop.enum[0];
+          } else if (prop.type === 'boolean') {
+            out[key] = false;
+          } else if (prop.type === 'integer' || prop.type === 'number') {
+            out[key] = typeof prop.minimum === 'number' ? prop.minimum : 5;
+          } else if (prop.type === 'array') {
+            out[key] = [];
+          } else if (prop.type === 'object') {
+            out[key] = {};
+          } else if (key === 'path' || key === 'target' || key === 'file') {
+            out[key] = 'README.md';
+          } else if (key === 'query' || key === 'text') {
+            out[key] = 'pi-desktop plugins workbench';
+          } else if (key === 'url') {
+            out[key] = 'https://example.com';
+          } else {
+            out[key] = '';
+          }
+        });
+        return out;
+      }
+
+      function replacePluginRecord(updated) {
+        if (!updated || !updated.id) return;
+        var idx = state.plugins.findIndex(function (x) { return x.id === updated.id; });
+        if (idx >= 0) state.plugins[idx] = updated;
+      }
+
+      async function fetchPlugins() {
+        var res = await fetch('/api/plugins');
+        var data = await res.json();
+        state.plugins = data.plugins || [];
+        state.appearance = data.appearance || state.appearance;
+        applyTheme();
+        var uiCount = state.plugins.filter(function (p) { return p.views.length > 0; }).length;
+        $('summaryText').textContent = state.plugins.length + ' plugins · ' + uiCount + ' UIs';
+        $('filterInput').placeholder = 'Filter ' + state.plugins.length + ' plugins…';
+        renderList();
+        if (state.mode === 'audit') {
+          renderMain();
+          return;
+        }
+        if (!state.activeId && state.plugins.length) {
+          var preferred = state.plugins.find(function (p) { return p.id === 'local.pi-canvas'; })
+            || state.plugins.find(function (p) { return p.views.length > 0; })
+            || state.plugins[0];
+          selectPlugin(preferred.id);
+        } else {
+          renderMain();
+        }
+      }
+
+      function renderList() {
+        var q = state.filter.trim().toLowerCase();
+        var list = $('pluginList');
+        list.innerHTML = '';
+        $('auditNavBtn').className = 'audit-nav-btn' + (state.mode === 'audit' ? ' active' : '');
+
+        var filtered = state.plugins.filter(function (p) {
+          if (!q) return true;
+          return (p.name + ' ' + p.id + ' ' + p.description).toLowerCase().includes(q);
+        });
+
+        var withUi = filtered.filter(function (p) { return p.views.length > 0; });
+        var headless = filtered.filter(function (p) { return p.views.length === 0; });
+
+        function addGroup(title, items) {
+          if (!items.length) return;
+          var label = document.createElement('div');
+          label.className = 'group-label';
+          label.textContent = title + ' (' + items.length + ')';
+          list.appendChild(label);
+          items.forEach(function (p) {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'plugin-item' + (state.mode === 'plugin' && p.id === state.activeId ? ' active' : '');
+            btn.innerHTML =
+              '<div class="plugin-item-row"><strong></strong><span class="ver"></span></div>' +
+              '<span class="sub"></span>';
+            btn.querySelector('strong').textContent = p.name;
+            btn.querySelector('.ver').textContent = 'v' + p.version;
+            btn.querySelector('.sub').textContent = p.id;
+            btn.onclick = function () { selectPlugin(p.id); };
+            list.appendChild(btn);
+          });
+        }
+
+        addGroup('Interactive Panels', withUi);
+        addGroup('Tools & Skills', headless);
+      }
+
+      async function selectPlugin(id) {
+        state.mode = 'plugin';
+        state.activeId = id;
+        var p = state.plugins.find(function (item) { return item.id === id; });
+        if (!p) return;
+        state.activeTab = p.views.length ? p.views[0].id : 'inspector';
+        renderList();
+        renderMain();
+        try {
+          var res = await fetch('/api/plugins/' + encodeURIComponent(id) + '/load', { method: 'POST' });
+          var data = await res.json();
+          if (data.plugin) {
+            replacePluginRecord(data.plugin);
+            if (state.mode === 'plugin' && state.activeId === id) {
+              renderMain();
+            }
+          }
+        } catch {}
+      }
+
+      async function openAuditView() {
+        state.mode = 'audit';
+        renderList();
+        renderMain();
+        try {
+          var res = await fetch('/api/audit');
+          state.auditReport = await res.json();
+          if (state.mode === 'audit') renderMain();
+        } catch (err) {
+          showToast('Failed to load audit report: ' + err.message, 'error');
+        }
+      }
+
+      async function toggleService(pluginId, serviceId, action) {
+        try {
+          var res = await fetch('/api/plugins/' + encodeURIComponent(pluginId) + '/service', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ serviceId: serviceId, action: action }),
+          });
+          var data = await res.json();
+          if (data.plugin) replacePluginRecord(data.plugin);
+          showToast(data.ok ? (action === 'start' ? 'Started ' : 'Stopped ') + serviceId : (data.error || 'Service failed'), data.ok ? 'info' : 'error');
+          renderMain();
+        } catch (err) {
+          showToast('Service action failed: ' + err.message, 'error');
+        }
+      }
+
+      function renderMain() {
+        var stage = $('stage');
+        stage.innerHTML = '';
+        var tabs = $('viewTabs');
+        tabs.innerHTML = '';
+
+        if (state.mode === 'audit') {
+          $('activeTitle').textContent = 'Ecosystem Audit & Overlaps';
+          $('activeId').textContent = state.auditReport ? (state.auditReport.pluginCount + ' plugins') : 'Scanning…';
+          var refreshBtn = document.createElement('button');
+          refreshBtn.type = 'button';
+          refreshBtn.className = 'tab-btn';
+          refreshBtn.textContent = 'Refresh Audit';
+          refreshBtn.onclick = openAuditView;
+          tabs.appendChild(refreshBtn);
+          renderAuditView(stage);
+          return;
+        }
+
+        var p = state.plugins.find(function (item) { return item.id === state.activeId; });
+        if (!p) return;
+        $('activeTitle').textContent = p.name;
+        $('activeId').textContent = p.id + ' · v' + p.version;
+
+        p.views.forEach(function (v) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'tab-btn' + (state.activeTab === v.id ? ' active' : '');
+          b.textContent = v.title || v.id;
+          b.onclick = function () {
+            state.activeTab = v.id;
+            renderMain();
+          };
+          tabs.appendChild(b);
+        });
+
+        var inspBtn = document.createElement('button');
+        inspBtn.type = 'button';
+        inspBtn.className = 'tab-btn' + (state.activeTab === 'inspector' ? ' active' : '');
+        inspBtn.textContent = 'Manifest, Settings & Tools';
+        inspBtn.onclick = function () {
+          state.activeTab = 'inspector';
+          renderMain();
+        };
+        tabs.appendChild(inspBtn);
+
+        if (state.activeTab !== 'inspector') {
+          var view = p.views.find(function (v) { return v.id === state.activeTab; }) || p.views[0];
+          if (view) {
+            var stoppedSvcs = (p.services || []).filter(function (s) { return s.registered && !s.running; });
+            if (stoppedSvcs.length) {
+              var banner = document.createElement('div');
+              banner.className = 'service-banner';
+              var msgSpan = document.createElement('span');
+              msgSpan.textContent = 'Background service "' + stoppedSvcs[0].id + '" is stopped. Start it for full live panel functionality.';
+              var startBtn = document.createElement('button');
+              startBtn.type = 'button';
+              startBtn.className = 'btn btn-primary';
+              startBtn.textContent = 'Start ' + stoppedSvcs[0].id;
+              startBtn.onclick = function () { toggleService(p.id, stoppedSvcs[0].id, 'start'); };
+              banner.appendChild(msgSpan);
+              banner.appendChild(startBtn);
+              stage.appendChild(banner);
+            }
+            var iframe = document.createElement('iframe');
+            iframe.title = p.name + ' — ' + view.title;
+            iframe.src = '/plugins/' + encodeURIComponent(p.id) + '/' + view.path.replace(/^\/+/, '');
+            stage.appendChild(iframe);
+            return;
+          }
+        }
+
+        renderInspector(stage, p);
+      }
+
+      function renderAuditView(container) {
+        var wrap = document.createElement('div');
+        wrap.className = 'inspector';
+        var report = state.auditReport;
+        if (!report) {
+          var loadingCard = document.createElement('div');
+          loadingCard.className = 'card';
+          loadingCard.innerHTML = '<h3>Running Ecosystem Audit…</h3><p>Inspecting manifests, shared modules, overlaps, and safety checks.</p>';
+          wrap.appendChild(loadingCard);
+          container.appendChild(wrap);
+          return;
+        }
+
+        var inSyncCount = (report.sharedModules || []).filter(function (m) { return m.allInSync; }).length;
+        var advCount = (report.plugins || []).filter(function (p) { return p.warnings && p.warnings.length > 0; }).length;
+        var testCount = (report.plugins || []).filter(function (p) { return p.hasTests; }).length;
+
+        var summaryGrid = document.createElement('div');
+        summaryGrid.className = 'summary-grid';
+        [
+          [String(report.pluginCount), 'Discovered Plugins (' + report.uiPluginCount + ' UIs)'],
+          [inSyncCount + ' / ' + (report.sharedModules || []).length, 'Shared Canonical Modules In Sync'],
+          [String((report.overlaps || []).length), 'Functional Overlap Groups'],
+          [String(testCount), 'Plugins With Automated Tests'],
+          [String(advCount), 'Plugins With Metadata Advisories'],
+        ].forEach(function (pair) {
+          var box = document.createElement('div');
+          box.className = 'stat-box';
+          var n = document.createElement('div'); n.className = 'num'; n.textContent = pair[0];
+          var l = document.createElement('div'); l.className = 'lbl'; l.textContent = pair[1];
+          box.appendChild(n); box.appendChild(l);
+          summaryGrid.appendChild(box);
+        });
+        wrap.appendChild(summaryGrid);
+
+        // Shared Canonical Modules card
+        var sharedCard = document.createElement('div');
+        sharedCard.className = 'card';
+        sharedCard.innerHTML = '<h3>Shared Canonical Modules (/shared)</h3><p>Duplicated runtime helpers tracked across plugins while keeping each plugin directory self-contained.</p>';
+        (report.sharedModules || []).forEach(function (m) {
+          var row = document.createElement('div');
+          row.className = 'tool-row';
+          var head = document.createElement('div');
+          head.className = 'tool-head';
+          var title = document.createElement('strong');
+          title.textContent = m.canonical;
+          var badge = document.createElement('span');
+          badge.className = 'badge ' + (m.allInSync ? 'ok' : 'err');
+          badge.textContent = m.allInSync ? 'All Copies In Sync' : 'Drift Detected';
+          head.appendChild(title);
+          head.appendChild(badge);
+          row.appendChild(head);
+
+          var targets = document.createElement('div');
+          targets.className = 'chip-row';
+          m.targets.forEach(function (t) {
+            var span = document.createElement('span');
+            span.className = 'badge ' + (t.inSync ? 'ok' : 'err');
+            span.textContent = t.path;
+            targets.appendChild(span);
+          });
+          row.appendChild(targets);
+          sharedCard.appendChild(row);
+        });
+        wrap.appendChild(sharedCard);
+
+        // Functional Overlaps card
+        var overlapCard = document.createElement('div');
+        overlapCard.className = 'card';
+        overlapCard.innerHTML = '<h3>Functional Overlaps & Unification Map</h3><p>Click any plugin badge to jump directly to its panel and settings.</p>';
+        (report.overlaps || []).forEach(function (g) {
+          var row = document.createElement('div');
+          row.className = 'tool-row';
+          var h = document.createElement('strong');
+          h.textContent = g.title;
+          var chips = document.createElement('div');
+          chips.className = 'chip-row';
+          g.plugins.forEach(function (pid) {
+            var chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'plugin-chip';
+            chip.textContent = pid;
+            chip.onclick = function () { selectPlugin(pid); };
+            chips.appendChild(chip);
+          });
+          var sum = document.createElement('p');
+          sum.textContent = g.summary;
+          var rec = document.createElement('p');
+          rec.textContent = 'Recommendation: ' + g.recommendation;
+          row.appendChild(h);
+          row.appendChild(chips);
+          row.appendChild(sum);
+          row.appendChild(rec);
+          overlapCard.appendChild(row);
+        });
+        wrap.appendChild(overlapCard);
+
+        // Plugin Matrix card
+        var matrixCard = document.createElement('div');
+        matrixCard.className = 'card';
+        matrixCard.innerHTML = '<h3>Plugin Health Matrix</h3>';
+        var table = document.createElement('table');
+        table.className = 'matrix';
+        table.innerHTML = '<thead><tr><th>Plugin</th><th>Ver</th><th>UI</th><th>Tests</th><th>License</th><th>i18n</th><th>Advisories</th></tr></thead><tbody></tbody>';
+        var tbody = table.querySelector('tbody');
+        (report.plugins || []).forEach(function (item) {
+          var tr = document.createElement('tr');
+          tr.onclick = function () { selectPlugin(item.id); };
+          var cells = [
+            item.name + ' (' + item.id + ')',
+            item.version,
+            item.hasUi ? 'UI' : 'Headless',
+            item.hasTests ? 'Yes' : '—',
+            item.hasLicense ? 'Yes' : 'Missing',
+            (item.hasI18nEn ? 'en' : '—') + (item.hasI18nZh ? '/zh' : ''),
+            (item.warnings && item.warnings.length) ? item.warnings.join('; ') : 'Clean',
+          ];
+          cells.forEach(function (txt, idx) {
+            var td = document.createElement('td');
+            if (idx === 6 && txt !== 'Clean') td.style.color = 'var(--warn-fg)';
+            td.textContent = txt;
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        matrixCard.appendChild(table);
+        wrap.appendChild(matrixCard);
+
+        container.appendChild(wrap);
+      }
+
+      function renderInspector(container, p) {
+        var wrap = document.createElement('div');
+        wrap.className = 'inspector';
+
+        var overview = document.createElement('div');
+        overview.className = 'card';
+        overview.innerHTML = '<h3>Overview</h3><p></p><dl class="grid-meta"></dl>';
+        overview.querySelector('p').textContent = p.description || 'No description';
+        var dl = overview.querySelector('dl');
+        [
+          ['Plugin ID', p.id],
+          ['Version', p.version],
+          ['Author', p.author],
+          ['Permissions', (p.permissions || []).join(', ') || 'none'],
+          ['Status', p.loadError ? 'Load error: ' + p.loadError : (p.loaded ? 'Loaded' : 'Pending')],
+        ].forEach(function (pair) {
+          var dt = document.createElement('dt'); dt.textContent = pair[0];
+          var dd = document.createElement('dd'); dd.textContent = pair[1];
+          dl.appendChild(dt); dl.appendChild(dd);
+        });
+        wrap.appendChild(overview);
+
+        // Background Services
+        if (p.services && p.services.length) {
+          var svcCard = document.createElement('div');
+          svcCard.className = 'card';
+          svcCard.innerHTML = '<h3>Background Services (' + p.services.length + ')</h3>';
+          p.services.forEach(function (s) {
+            var row = document.createElement('div');
+            row.className = 'tool-row';
+            var head = document.createElement('div');
+            head.className = 'tool-head';
+
+            var left = document.createElement('div');
+            left.style.display = 'flex';
+            left.style.alignItems = 'center';
+            left.style.gap = '8px';
+            var lbl = document.createElement('strong');
+            lbl.textContent = s.label || s.id;
+            var statusBadge = document.createElement('span');
+            statusBadge.className = 'badge ' + (s.running ? 'ok' : (s.error ? 'err' : 'warn'));
+            statusBadge.textContent = s.running ? 'Running' : (s.error ? 'Error' : 'Stopped');
+            left.appendChild(lbl);
+            left.appendChild(statusBadge);
+
+            var btns = document.createElement('div');
+            btns.style.display = 'flex';
+            btns.style.gap = '6px';
+            var startBtn = document.createElement('button');
+            startBtn.type = 'button';
+            startBtn.className = 'btn btn-primary';
+            startBtn.textContent = 'Start';
+            startBtn.disabled = s.running;
+            startBtn.onclick = function () { toggleService(p.id, s.id, 'start'); };
+
+            var stopBtn = document.createElement('button');
+            stopBtn.type = 'button';
+            stopBtn.className = 'btn';
+            stopBtn.textContent = 'Stop';
+            stopBtn.disabled = !s.running;
+            stopBtn.onclick = function () { toggleService(p.id, s.id, 'stop'); };
+
+            btns.appendChild(startBtn);
+            btns.appendChild(stopBtn);
+            head.appendChild(left);
+            head.appendChild(btns);
+            row.appendChild(head);
+            if (s.error) {
+              var errP = document.createElement('p');
+              errP.style.color = 'var(--err-fg)';
+              errP.textContent = s.error;
+              row.appendChild(errP);
+            }
+            svcCard.appendChild(row);
+          });
+          wrap.appendChild(svcCard);
+        }
+
+        // Settings Editor
+        if (p.settingsSchema && p.settingsSchema.length) {
+          var setCard = document.createElement('div');
+          setCard.className = 'card';
+          setCard.innerHTML = '<div class="tool-head"><h3>Plugin Settings (' + p.settingsSchema.length + ')</h3><button type="button" class="btn btn-primary" id="saveSettingsBtn">Save Settings</button></div>';
+          var inputs = [];
+          p.settingsSchema.forEach(function (schema) {
+            var row = document.createElement('div');
+            row.className = 'setting-row';
+            var left = document.createElement('div');
+            var label = document.createElement('label');
+            label.textContent = schema.title || schema.key;
+            var keySpan = document.createElement('span');
+            keySpan.className = 'setting-key';
+            keySpan.textContent = schema.key + ' (' + (schema.type || 'string') + ')';
+            left.appendChild(label);
+            left.appendChild(keySpan);
+
+            var currentVal = (p.settings && Object.prototype.hasOwnProperty.call(p.settings, schema.key))
+              ? p.settings[schema.key]
+              : schema.default;
+
+            var ctrl;
+            if (schema.type === 'boolean') {
+              ctrl = document.createElement('input');
+              ctrl.type = 'checkbox';
+              ctrl.checked = Boolean(currentVal);
+              ctrl.style.width = '18px';
+              ctrl.style.height = '18px';
+            } else if (schema.type === 'select' && Array.isArray(schema.enum)) {
+              ctrl = document.createElement('select');
+              ctrl.className = 'setting-input';
+              schema.enum.forEach(function (opt) {
+                var o = document.createElement('option');
+                var val = typeof opt === 'object' ? opt.value : opt;
+                var lblText = typeof opt === 'object' ? opt.label : String(opt);
+                o.value = val;
+                o.textContent = lblText;
+                if (String(currentVal) === String(val)) o.selected = true;
+                ctrl.appendChild(o);
+              });
+            } else if (schema.type === 'json') {
+              ctrl = document.createElement('textarea');
+              ctrl.className = 'args-input';
+              ctrl.value = typeof currentVal === 'string' ? currentVal : JSON.stringify(currentVal ?? {}, null, 2);
+            } else if (schema.type === 'number') {
+              ctrl = document.createElement('input');
+              ctrl.type = 'number';
+              ctrl.className = 'setting-input';
+              ctrl.value = currentVal ?? '';
+            } else {
+              ctrl = document.createElement('input');
+              ctrl.type = 'text';
+              ctrl.className = 'setting-input';
+              ctrl.value = currentVal == null ? '' : String(currentVal);
+            }
+
+            inputs.push({ schema: schema, ctrl: ctrl });
+            row.appendChild(left);
+            row.appendChild(ctrl);
+            setCard.appendChild(row);
+          });
+
+          setCard.querySelector('#saveSettingsBtn').onclick = async function () {
+            var next = {};
+            try {
+              inputs.forEach(function (entry) {
+                var k = entry.schema.key;
+                var t = entry.schema.type;
+                if (t === 'boolean') {
+                  next[k] = entry.ctrl.checked;
+                } else if (t === 'number') {
+                  var n = Number(entry.ctrl.value);
+                  next[k] = Number.isFinite(n) ? n : entry.schema.default;
+                } else if (t === 'json') {
+                  next[k] = entry.ctrl.value.trim() ? JSON.parse(entry.ctrl.value) : {};
+                } else {
+                  next[k] = entry.ctrl.value;
+                }
+              });
+            } catch (err) {
+              showToast('Invalid JSON in settings: ' + err.message, 'error');
+              return;
+            }
+            var res = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/settings', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(next),
+            });
+            var data = await res.json();
+            if (data.plugin) replacePluginRecord(data.plugin);
+            showToast(data.ok ? 'Settings saved for ' + p.name : (data.error || 'Failed to save'), data.ok ? 'info' : 'error');
+          };
+          wrap.appendChild(setCard);
+        }
+
+        // Agent Extension Simulator
+        if (p.agentExtensions && p.agentExtensions.length) {
+          var extCard = document.createElement('div');
+          extCard.className = 'card';
+          extCard.innerHTML = '<div class="tool-head"><h3>Agent Extensions (' + p.agentExtensions.length + ')</h3><button type="button" class="btn btn-primary" id="simExtBtn">Simulate before_agent_start</button></div><p></p>';
+          extCard.querySelector('p').textContent = 'Files: ' + p.agentExtensions.join(', ');
+          var promptInput = document.createElement('textarea');
+          promptInput.className = 'args-input';
+          promptInput.value = 'You are a coding agent working in the PI-Desktop workspace.';
+          var extOut = document.createElement('pre');
+          extOut.hidden = true;
+          extCard.querySelector('#simExtBtn').onclick = async function () {
+            var res = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/extension-test', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ systemPrompt: promptInput.value }),
+            });
+            var data = await res.json();
+            extOut.hidden = false;
+            extOut.textContent = JSON.stringify(data, null, 2);
+          };
+          extCard.appendChild(promptInput);
+          extCard.appendChild(extOut);
+          wrap.appendChild(extCard);
+        }
+
+        if (p.commands.length) {
+          var cmdCard = document.createElement('div');
+          cmdCard.className = 'card';
+          cmdCard.innerHTML = '<h3>Commands (' + p.commands.length + ')</h3>';
+          p.commands.forEach(function (c) {
+            var row = document.createElement('div');
+            row.className = 'tool-row';
+            var head = document.createElement('div');
+            head.className = 'tool-head';
+            var label = document.createElement('strong');
+            label.textContent = c.title + ' (' + c.id + ')';
+            var runBtn = document.createElement('button');
+            runBtn.type = 'button';
+            runBtn.className = 'btn';
+            runBtn.textContent = 'Run Command';
+            runBtn.onclick = async function () {
+              var res = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ commandId: c.id }),
+              });
+              var out = await res.json();
+              showToast(out.ok ? 'Ran ' + c.id : (out.error || 'Failed'), out.ok ? 'info' : 'error');
+            };
+            head.appendChild(label);
+            head.appendChild(runBtn);
+            row.appendChild(head);
+            cmdCard.appendChild(row);
+          });
+          wrap.appendChild(cmdCard);
+        }
+
+        if (p.tools.length) {
+          var toolsCard = document.createElement('div');
+          toolsCard.className = 'card';
+          toolsCard.innerHTML = '<h3>Agent Tools (' + p.tools.length + ')</h3>';
+          p.tools.forEach(function (t) {
+            var row = document.createElement('div');
+            row.className = 'tool-row';
+            var head = document.createElement('div');
+            head.className = 'tool-head';
+            var title = document.createElement('strong');
+            title.textContent = t.name + ' [' + t.risk + ']';
+            var runBtn = document.createElement('button');
+            runBtn.type = 'button';
+            runBtn.className = 'btn btn-primary';
+            runBtn.textContent = 'Execute Tool';
+            head.appendChild(title);
+            head.appendChild(runBtn);
+
+            var desc = document.createElement('p');
+            desc.textContent = t.description;
+
+            var input = document.createElement('textarea');
+            input.className = 'args-input';
+            input.value = JSON.stringify(defaultArgsFromSchema(t.schema), null, 2);
+
+            var output = document.createElement('pre');
+            output.hidden = true;
+
+            runBtn.onclick = async function () {
+              var parsed = {};
+              try { parsed = JSON.parse(input.value || '{}'); } catch (e) {
+                output.hidden = false;
+                output.textContent = 'Invalid JSON args: ' + e.message;
+                return;
+              }
+              var res = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/tool', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: t.name, args: parsed }),
+              });
+              var data = await res.json();
+              output.hidden = false;
+              output.textContent = JSON.stringify(data, null, 2);
+            };
+
+            row.appendChild(head);
+            row.appendChild(desc);
+            row.appendChild(input);
+            row.appendChild(output);
+            toolsCard.appendChild(row);
+          });
+          wrap.appendChild(toolsCard);
+        }
+
+        if (p.skills.length) {
+          var skillCard = document.createElement('div');
+          skillCard.className = 'card';
+          skillCard.innerHTML = '<h3>Skills (' + p.skills.length + ')</h3><div class="skill-tabs"></div><pre>Select a skill to inspect.</pre>';
+          var sTabs = skillCard.querySelector('.skill-tabs');
+          var sPre = skillCard.querySelector('pre');
+          p.skills.forEach(function (skillPath, idx) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn';
+            b.textContent = skillPath.split('/').pop();
+            b.onclick = async function () {
+              sPre.textContent = 'Loading…';
+              var r = await fetch('/api/plugins/' + encodeURIComponent(p.id) + '/skill?path=' + encodeURIComponent(skillPath));
+              var d = await r.json();
+              sPre.textContent = d.ok ? d.content : d.error;
+            };
+            sTabs.appendChild(b);
+            if (idx === 0) b.click();
+          });
+          wrap.appendChild(skillCard);
+        }
+
+        container.appendChild(wrap);
+      }
+
+      $('auditNavBtn').addEventListener('click', openAuditView);
+
+      $('filterInput').addEventListener('input', function (e) {
+        state.filter = e.target.value;
+        renderList();
+      });
+
+      $('themeBtn').addEventListener('click', async function () {
+        var next = state.appearance.theme === 'dark' ? 'light' : 'dark';
+        var res = await fetch('/api/appearance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ theme: next }),
+        });
+        state.appearance = await res.json();
+        applyTheme();
+      });
+
+      $('localeSelect').addEventListener('change', async function (e) {
+        var res = await fetch('/api/appearance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ locale: e.target.value }),
+        });
+        state.appearance = await res.json();
+        await fetchPlugins();
+      });
+
+      fetchPlugins().catch(function (err) {
+        showToast('Failed to load plugins: ' + err.message, 'error');
+      });
+    })();
+  </script>
+</body>
+</html>

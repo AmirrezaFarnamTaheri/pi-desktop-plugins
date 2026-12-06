@@ -3,38 +3,267 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const store = require("./skill-store.js");
+const learningStore = require("./learning-store.js");
+const prompts = require("./review-prompt.js");
+const compose = require("./prompt-compose.js");
 
+const PLUGIN_ID = "io.github.xideadev.skill-hub";
+const PLUGIN_VERSION = "0.2.0";
 const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
 
+let Type;
+try {
+  ({ Type } = require("typebox"));
+} catch {
+  Type = null;
+}
+
 function readConfigSafe() {
-  try {
-    if (fs.existsSync(CONFIG_PATH)) {
-      return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
-    }
-  } catch {}
+  const candidates = [
+    process.env.PI_SKILL_HUB_DATA_DIR ? path.join(process.env.PI_SKILL_HUB_DATA_DIR, "config.json") : null,
+    CONFIG_PATH,
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        return JSON.parse(fs.readFileSync(p, "utf8"));
+      }
+    } catch {}
+  }
   return { enabledSkills: {}, directInjections: {}, projectBindings: {}, sessionBindings: {} };
 }
 
+function stringParam(description, optional) {
+  if (Type) {
+    const t = Type.String({ description });
+    return optional ? Type.Optional(t) : t;
+  }
+  return { type: "string", description };
+}
+
+function buildParameters() {
+  if (Type) {
+    return Type.Object({
+      action: stringParam("create | patch | write_file | delete"),
+      name: stringParam("lowercase-hyphenated skill name"),
+      content: stringParam("Full SKILL.md for create, or support-file body", true),
+      old_string: stringParam("Exact unique substring to replace (patch)", true),
+      new_string: stringParam("Replacement (patch)", true),
+      file_path: stringParam("references|templates|scripts/<file> for write_file", true),
+    });
+  }
+  return {
+    type: "object",
+    properties: {
+      action: { type: "string", description: "create | patch | write_file | delete" },
+      name: { type: "string", description: "lowercase-hyphenated skill name" },
+      content: { type: "string", description: "Full SKILL.md for create, or support-file body" },
+      old_string: { type: "string", description: "Exact unique substring to replace (patch)" },
+      new_string: { type: "string", description: "Replacement (patch)" },
+      file_path: { type: "string", description: "references|templates|scripts/<file>" },
+    },
+    required: ["action", "name"],
+  };
+}
+
+const turn = {
+  toolCalls: 0,
+  usedSkillManage: false,
+  readNames: new Set(),
+  seenToolIds: new Set(),
+  trace: [],
+  cwd: undefined,
+};
+
+let lastReviewAt = 0;
+
+function resetTurn(ctx) {
+  turn.toolCalls = 0;
+  turn.usedSkillManage = false;
+  turn.readNames = new Set();
+  turn.seenToolIds = new Set();
+  turn.trace = [];
+  if (ctx && ctx.cwd) turn.cwd = ctx.cwd;
+}
+
+function noteTool(event) {
+  const id = String((event && (event.toolCallId || event.id)) || "");
+  const name = String((event && (event.toolName || event.name)) || "");
+  const key = id || `${name}:${turn.toolCalls}`;
+  if (turn.seenToolIds.has(key)) return;
+  turn.seenToolIds.add(key);
+  turn.toolCalls += 1;
+  if (name === "skill_manage") turn.usedSkillManage = true;
+  const input = event && (event.input !== undefined ? event.input : event.args || event.arguments);
+  const filePath = String((input && (input.path || input.file_path || input.filePath)) || "");
+  if (String(name).toLowerCase() === "read" && /SKILL\.md$/i.test(filePath)) {
+    const parts = filePath.split("\\").join("/").split("/");
+    const idx = parts.lastIndexOf("skills");
+    if (idx >= 0 && parts[idx + 1] && parts[idx + 2] === "SKILL.md" && !parts[idx + 1].startsWith(".")) {
+      turn.readNames.add(parts[idx + 1]);
+    }
+  }
+  turn.trace.push({
+    role: "tool",
+    toolName: name || undefined,
+    content: `${name} ${JSON.stringify(input || {}).slice(0, 800)}`.slice(0, 1500),
+  });
+}
+
+function logEnqueue(root, message) {
+  try {
+    learningStore.ensureDir(learningStore.metaDir(root));
+    fs.appendFileSync(path.join(learningStore.metaDir(root), "enqueue.log"), `${new Date().toISOString()} ${message}\n`, "utf8");
+  } catch {
+    /* ignore */
+  }
+}
+
+function currentLearningRoot(cwd) {
+  const globalRoot = learningStore.learnedRoot({ scope: "global" });
+  const cfg = learningStore.loadConfig(globalRoot);
+  return learningStore.learnedRoot(cfg, cwd || turn.cwd);
+}
+
+function textResult(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify({ pluginVersion: PLUGIN_VERSION, ...payload }, null, 2) }],
+    details: {},
+  };
+}
+
+function errorResult(message) {
+  return textResult({ ok: false, error: message });
+}
+
+function skillsPathIn(text) {
+  return /(?:^|[\\/])\.agents[\\/]+skills(?:[\\/]|$)/i.test(String(text || ""));
+}
+
+function isBlockedSkillsWrite(toolName, input) {
+  const n = String(toolName || "").toLowerCase();
+  if (n === "skill_manage" || n === "read" || n === "grep" || n === "glob") return false;
+  const blob = typeof input === "string" ? input : JSON.stringify(input || {});
+  if (!skillsPathIn(blob)) return false;
+  if (n === "bash" || n === "shell") {
+    return /(>>?|out-file|set-content|add-content|new-item|mkdir|ni\s|echo\s)/i.test(blob);
+  }
+  if (n === "write" || n === "edit" || n === "strreplace") return true;
+  return /SKILL\.md/i.test(blob);
+}
+
 /**
- * Sidecar Agent Extension
- * Core role: intercept before_agent_start to build a precise skill index and inject resident skills
+ * Unified Sidecar Agent Extension:
+ * 1. Injects active Skill Hub index + mandatory skills on before_agent_start
+ * 2. Registers `skill_manage` tool, `/learn` command, and `.agents/skills` write guard
+ * 3. Queues non-trivial finished turns for background skill-learning review
  */
 function skillHubExtension(pi) {
+  try {
+    learningStore.migrateNestedLearned(learningStore.learnedRoot({ scope: "global" }));
+  } catch {
+    /* ignore */
+  }
+  try {
+    const lcfg = learningStore.loadConfig(learningStore.learnedRoot({ scope: "global" }));
+    compose.writeFragment(PLUGIN_ID, lcfg.enabled ? prompts.NUDGE : "");
+  } catch (err) {
+    compose.log(`init-fail ${err && err.message ? err.message : err}`);
+  }
+
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "skill_manage",
+      label: "Skill manage",
+      description:
+        "Create or patch a SKILL.md under ~/.agents/skills/<name>/ (visible in Skill Hub). create MUST include When to Use, Procedure with verbatim commands, Pitfalls, and Verification — thin summaries are rejected. Prefer patch after reading the existing file.",
+      parameters: buildParameters(),
+      async execute(_id, params) {
+        try {
+          const root = currentLearningRoot();
+          learningStore.ensureDir(root);
+          const lcfg = learningStore.loadEffectiveConfig(root);
+          if (!lcfg.enabled) return errorResult("learning loop is disabled in plugin settings");
+          const action = String(params?.action || "");
+          const name = String(params?.name || "");
+          if (action === "patch" && !turn.readNames.has(name)) {
+            return errorResult(
+              `read-before-write: read the learned SKILL.md for "${name}" in this turn, then retry patch`,
+            );
+          }
+          let result;
+          if (action === "create") {
+            result = learningStore.createSkill(root, {
+              name,
+              content: String(params.content || ""),
+              createdBy: "agent",
+              maxSkills: lcfg.maxSkills,
+            });
+          } else if (action === "patch") {
+            result = learningStore.patchSkill(root, {
+              name,
+              oldString: String(params.old_string || ""),
+              newString: String(params.new_string || ""),
+            });
+          } else if (action === "write_file") {
+            result = learningStore.writeSupportFile(root, {
+              name,
+              filePath: String(params.file_path || ""),
+              content: String(params.content || ""),
+            });
+          } else if (action === "delete") {
+            result = learningStore.archiveSkill(root, name);
+          } else {
+            return errorResult(`unknown action "${action}"`);
+          }
+          turn.usedSkillManage = true;
+          return textResult(result);
+        } catch (err) {
+          return errorResult(String(err && err.message ? err.message : err));
+        }
+      },
+    });
+  }
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("learn", {
+      description: "Distill a reusable learned skill from a path, URL, or this conversation",
+      async handler(args, ctx) {
+        const prompt = prompts.buildLearnPrompt(args);
+        try {
+          if (typeof pi.sendUserMessage === "function") {
+            await pi.sendUserMessage(prompt);
+          }
+          if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+            ctx.ui.notify("Queued /learn — gather sources, then call skill_manage.");
+          }
+        } catch (err) {
+          if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+            ctx.ui.notify(`/learn failed: ${String(err && err.message ? err.message : err)}`);
+          }
+        }
+      },
+    });
+  }
+
   pi.on("before_agent_start", (payload, ctx) => {
+    resetTurn(ctx);
     try {
       const cfg = readConfigSafe();
       const workspace = (ctx && ctx.cwd) || process.cwd();
       const sessionId = (ctx && ctx.sessionId) || "default";
-
       const globalSkills = store.scanAllGlobalSkills();
       const projectSkills = store.scanSkillsInDir(store.getProjectSkillsDir(workspace), "project");
-      const allSkills = [...globalSkills, ...projectSkills];
+      const mergedMap = new Map();
+      for (const s of globalSkills) mergedMap.set(s.id, s);
+      for (const s of projectSkills) mergedMap.set(s.id, s);
+      const allSkills = [...mergedMap.values()];
 
-      // Filter active skills by session binding, project binding and the global switch
       const activeSkills = allSkills.filter(s => {
-        if (cfg.sessionBindings[sessionId] && cfg.sessionBindings[sessionId].includes(s.id)) return true;
-        if (cfg.projectBindings[workspace] && cfg.projectBindings[workspace].includes(s.id)) return true;
-        return cfg.enabledSkills[s.id] !== false;
+        if (cfg.enabledSkills && cfg.enabledSkills[s.id] === false) return false;
+        if (cfg.sessionBindings?.[sessionId] && cfg.sessionBindings[sessionId].includes(s.id)) return true;
+        if (cfg.projectBindings?.[workspace] && cfg.projectBindings[workspace].includes(s.id)) return true;
+        return true;
       });
 
       if (!activeSkills.length) return undefined;
@@ -43,7 +272,7 @@ function skillHubExtension(pi) {
       const indexList = [];
 
       for (const skill of activeSkills) {
-        if (cfg.directInjections[skill.id]) {
+        if (cfg.directInjections && cfg.directInjections[skill.id]) {
           directInjections.push(`\n\n--- [Skill: ${skill.name}] ---\n${skill.content}\n`);
         } else {
           indexList.push(`- \`${skill.name}\` — ${skill.desc}`);
@@ -64,12 +293,14 @@ function skillHubExtension(pi) {
       if (typeof payload?.systemPrompt === "string") {
         currentPrompt = payload.systemPrompt;
       } else if (payload?.systemPrompt?.content) {
-        currentPrompt = typeof payload.systemPrompt.content === "string" 
-          ? payload.systemPrompt.content 
+        currentPrompt = typeof payload.systemPrompt.content === "string"
+          ? payload.systemPrompt.content
           : JSON.stringify(payload.systemPrompt.content);
       }
 
-      if (currentPrompt && currentPrompt.includes("# Available Skills (Skill Hub)")) {
+      const hasIndex = currentPrompt.includes("# Available Skills (Skill Hub)");
+      const hasDirect = currentPrompt.includes("# Active Mandatory Skills");
+      if ((indexList.length === 0 || hasIndex) && (directInjections.length === 0 || hasDirect)) {
         return undefined;
       }
 
@@ -78,6 +309,111 @@ function skillHubExtension(pi) {
       };
     } catch {
       return undefined;
+    }
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    if (turn.toolCalls === 0) resetTurn(ctx);
+    else if (ctx && ctx.cwd) turn.cwd = ctx.cwd;
+  });
+
+  pi.on("tool_call", (event) => {
+    const input = event && (event.input !== undefined ? event.input : event.args);
+    if (isBlockedSkillsWrite(event && event.toolName, input)) {
+      return {
+        block: true,
+        reason:
+          "Do not Write/Edit/Bash into ~/.agents/skills. Create or patch skills only with skill_manage. Thin drafts are rejected by that tool.",
+      };
+    }
+    noteTool(event);
+    return undefined;
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    noteTool(event);
+  });
+
+  pi.on("agent_end", (event, ctx) => {
+    try {
+      if (ctx && ctx.cwd) turn.cwd = ctx.cwd;
+      const root = currentLearningRoot(turn.cwd);
+      const lcfg = learningStore.loadEffectiveConfig(root);
+      if (!lcfg.enabled || !lcfg.reviewEnabled) {
+        logEnqueue(root, `skip disabled tools=${turn.toolCalls}`);
+        return;
+      }
+      if (turn.usedSkillManage) {
+        logEnqueue(root, `skip skill_manage-already tools=${turn.toolCalls}`);
+        return;
+      }
+      const minCalls = Number(lcfg.reviewAfterToolCalls || 10);
+      if (turn.toolCalls < minCalls) {
+        logEnqueue(root, `skip too-few tools=${turn.toolCalls} min=${minCalls}`);
+        return;
+      }
+      const now = Date.now();
+      if (now - lastReviewAt < Number(lcfg.minReviewIntervalSec || 120) * 1000) {
+        logEnqueue(root, `skip cooldown tools=${turn.toolCalls}`);
+        return;
+      }
+
+      const qdir = learningStore.queueDir(root);
+      learningStore.ensureDir(qdir);
+      const existing = fs
+        .readdirSync(qdir)
+        .filter((f) => f.endsWith(".json") && !f.includes(".done") && !f.includes(".err") && !f.includes(".lock") && !f.includes(".skip"));
+      const maxQueue = Number(lcfg.maxQueue || 2);
+      if (existing.length >= maxQueue) {
+        existing.sort();
+        for (const extra of existing.slice(0, existing.length - maxQueue + 1)) {
+          try {
+            fs.unlinkSync(path.join(qdir, extra));
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      const sourceMessages =
+        event && Array.isArray(event.messages) && event.messages.length ? event.messages : turn.trace;
+      const packed = learningStore.packMessages(sourceMessages);
+      if ((!packed.messages || packed.messages.length < 2) && turn.trace.length) {
+        const traced = learningStore.packMessages(turn.trace);
+        if (traced.messages.length > packed.messages.length) {
+          packed.messages = traced.messages;
+          packed.chars = traced.chars;
+          packed.truncated = traced.truncated;
+        }
+      }
+      const picked = learningStore.selectReviewBodies(root, JSON.stringify(packed.messages));
+      const id = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      const job = {
+        v: 1,
+        id,
+        pluginVersion: PLUGIN_VERSION,
+        workspace: turn.cwd || null,
+        toolCallCount: turn.toolCalls,
+        createdAt: new Date().toISOString(),
+        maxSkills: lcfg.maxSkills,
+        learnedCatalog: picked.catalog.map((s) => ({ name: s.name, description: s.description })),
+        skillBodies: picked.skillBodies,
+        ...packed,
+      };
+      learningStore.atomicWrite(path.join(qdir, `${id}.json`), `${JSON.stringify(job)}\n`);
+      learningStore.atomicWrite(
+        path.join(learningStore.metaDir(root), "last-enqueue.json"),
+        `${JSON.stringify({ id, pluginVersion: PLUGIN_VERSION, toolCallCount: turn.toolCalls, at: job.createdAt, bodies: picked.skillBodies.map((s) => s.name) }, null, 2)}\n`,
+      );
+      lastReviewAt = now;
+      logEnqueue(root, `enqueued ${id} tools=${turn.toolCalls} msgs=${packed.messages.length} bodies=${picked.skillBodies.length}`);
+    } catch (err) {
+      try {
+        const root = currentLearningRoot(turn.cwd);
+        logEnqueue(root, `enqueue-fail ${err && err.message ? err.message : err}`);
+      } catch {
+        /* ignore */
+      }
     }
   });
 }

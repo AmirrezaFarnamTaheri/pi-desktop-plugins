@@ -21,6 +21,7 @@
     ]
   },
   "description": "Shows PI-Desktop usage as a 365-day heatmap, a model-share donut and daily trends, read through the official usage contract.",
+  "license": "MIT",
   "engines": {
     "piDesktop": ">=0.14.3"
   },

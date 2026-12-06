@@ -3,6 +3,7 @@
   "id": "pi.workspace-file-guard",
   "name": "Workspace File Guard",
   "version": "0.2.7",
+  "license": "MIT",
   "description": "Stops the model from writing tests, logs, caches and temporary files to the system drive, Desktop or Downloads. Junk stays in the project's Temp or scratch directory.",
   "i18n": {
     "en": {

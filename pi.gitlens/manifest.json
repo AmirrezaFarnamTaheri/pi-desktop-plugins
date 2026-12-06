@@ -3,6 +3,7 @@
   "id": "pi.gitlens",
   "name": "Git Lens",
   "version": "0.2.7",
+  "license": "MIT",
   "description": "GitLens-inspired local Git management for PI-Desktop: status, history, diff, blame, branches, commits and stashes. Docks in the right work panel (no separate window). Human UI only — no agent tools.",
   "i18n": {
     "en": {

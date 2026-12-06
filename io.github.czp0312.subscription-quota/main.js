@@ -754,6 +754,7 @@ async function collectOpenAiCodex(settings, _vendor, provided) {
       const windows = openAiWindows(response.data ?? {});
       const who = openAiProfile(credential.token);
       const identity = who.name ?? credential.email ?? who.email;
+      const plan = response.data?.plan_type ?? response.data?.planType ?? response.data?.plan ?? null;
       return {
         id: vendor,
         provider: vendor,
@@ -993,12 +994,12 @@ function errorAccount(vendor, error) {
 
 async function buildSnapshot({ force = false } = {}) {
   const now = Date.now();
-  if (!force && cache && now - cache.at < CACHE_TTL_MS) {
+  const snapshotEpoch = cacheEpoch;
+  const settings = await getSettings();
+  if (!force && cache && cache.snapshot?.demo === settings.demoMode && now - cache.at < CACHE_TTL_MS) {
     return { ...cache.snapshot, accounts: recommendAccounts(cache.snapshot.accounts, now), cached: true };
   }
 
-  const snapshotEpoch = cacheEpoch;
-  const settings = await getSettings();
   const accounts = [];
 
   if (settings.demoMode) {

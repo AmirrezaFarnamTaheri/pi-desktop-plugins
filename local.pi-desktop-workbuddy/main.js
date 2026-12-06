@@ -1392,6 +1392,9 @@ async function onPanelInvoke(channel, payload) {
     case "xd.doctor":
       return await doctor();
 
+    case "xd.status":
+      return await statusDocument({ allowNetwork: false });
+
     default:
       throw panelError("unsupported panel channel: " + String(channel), "UNSUPPORTED");
   }

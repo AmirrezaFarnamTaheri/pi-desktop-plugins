@@ -260,24 +260,30 @@ function saveSkill(payload, currentWorkspace) {
  * Delete (archive) a skill
  */
 function deleteSkill(id, scope, currentWorkspace) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+    throw new Error("Invalid skill id");
+  }
+
   const targetRoot = scope === "project" 
     ? getProjectSkillsDir(currentWorkspace)
     : getPrimaryGlobalDir();
     
   if (!targetRoot) return false;
+  const resolvedRoot = path.resolve(targetRoot);
   
   // 1. Check the directory form
-  const skillDir = path.join(targetRoot, id);
-  if (fs.existsSync(skillDir) && fs.statSync(skillDir).isDirectory()) {
-    const archiveDir = path.join(targetRoot, `.archived-${id}-${Date.now()}`);
+  const skillDir = path.resolve(resolvedRoot, cleanId);
+  if (skillDir.startsWith(resolvedRoot + path.sep) && fs.existsSync(skillDir) && fs.statSync(skillDir).isDirectory()) {
+    const archiveDir = path.join(resolvedRoot, `.archived-${cleanId}-${Date.now()}`);
     fs.renameSync(skillDir, archiveDir);
     return true;
   }
 
   // 2. Check the single-file form
-  const skillFile = path.join(targetRoot, `${id}.md`);
-  if (fs.existsSync(skillFile)) {
-    const archiveFile = path.join(targetRoot, `.archived-${id}-${Date.now()}.md`);
+  const skillFile = path.resolve(resolvedRoot, `${cleanId}.md`);
+  if (skillFile.startsWith(resolvedRoot + path.sep) && fs.existsSync(skillFile)) {
+    const archiveFile = path.join(resolvedRoot, `.archived-${cleanId}-${Date.now()}.md`);
     fs.renameSync(skillFile, archiveFile);
     return true;
   }

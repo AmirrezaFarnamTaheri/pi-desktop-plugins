@@ -1,26 +1,62 @@
 {
-  "activationEvents": [
-    "onStartup",
-    "onCommand:skill-hub.open"
-  ],
-  "author": "xidea",
+  "schemaVersion": 1,
+  "id": "io.github.xideadev.skill-hub",
+  "name": "Skill Hub",
+  "version": "0.2.0",
+  "description": "Unified workspace for browsing, editing, toggling, and automatically learning PI-Desktop agent skills from finished turns.",
+  "author": "xidea & TheFlareStar",
+  "license": "MIT",
+  "i18n": {
+    "en": {
+      "name": "Skill Hub",
+      "description": "Unified workspace for browsing, editing, toggling, and automatically learning PI-Desktop agent skills from finished turns.",
+      "safetyNotes": "Manages skill files strictly under ~/.agents/skills and <project>/.agents/skills. Enforces skill ID validation, read-before-write patching, and non-destructive archiving. Background learning uses agent.complete with tools disabled."
+    },
+    "zh-CN": {
+      "name": "Skill Hub 技能中心",
+      "description": "统一管理用户与项目级 Agent 技能（浏览、编辑、开关、常驻注入），并在长对话结束后自动提炼与评审可复用技能。",
+      "safetyNotes": "仅访问用户与工作区技能目录（~/.agents/skills 与 .agents/skills）。写入与删除严格校验 ID 并在同级目录内归档，后台评审通过禁用工具的单轮模型完成，不外传密钥或凭据。"
+    }
+  },
+  "main": "main.js",
   "contributes": {
     "agentExtensions": [
       "src/extension.js"
     ],
+    "skills": [
+      "skills/skill-learning.md"
+    ],
     "commands": [
       {
         "id": "skill-hub.open",
+        "title": "Skill Hub: Open skill workspace",
         "keywords": [
           "skill",
           "hub",
           "learn"
-        ],
-        "title": "Skill Hub: Open skill workspace"
+        ]
+      },
+      {
+        "id": "skill-hub.review-now",
+        "title": "Skill Hub: Drain skill learning review queue",
+        "keywords": [
+          "skill",
+          "review",
+          "learn"
+        ]
+      }
+    ],
+    "services": [
+      {
+        "id": "skill-reviewer",
+        "label": "Skill learning background review worker"
       }
     ],
     "settings": [
       {
+        "key": "defaultScope",
+        "title": "Default scope for new skills",
+        "type": "select",
         "default": "project",
         "enum": [
           {
@@ -31,37 +67,81 @@
             "label": "Project only (.agents/skills)",
             "value": "project"
           }
-        ],
-        "key": "defaultScope",
-        "title": "Default scope for new skills",
-        "type": "select"
+        ]
+      },
+      {
+        "key": "learningEnabled",
+        "title": "Enable skill learning loop (/learn & skill_manage)",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reviewEnabled",
+        "title": "Background review after long turns",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reviewAfterToolCalls",
+        "title": "Min tool calls before review",
+        "type": "number",
+        "default": 10
+      },
+      {
+        "key": "maxSkills",
+        "title": "Max learned skills (0 = unlimited)",
+        "type": "number",
+        "default": 80
+      },
+      {
+        "key": "learningScope",
+        "title": "Skill learning write scope",
+        "type": "select",
+        "default": "global",
+        "enum": [
+          {
+            "label": "Global (~/.agents/skills)",
+            "value": "global"
+          },
+          {
+            "label": "Project (.agents/skills)",
+            "value": "project"
+          }
+        ]
+      },
+      {
+        "key": "writeApproval",
+        "title": "Learned skill notifications",
+        "type": "select",
+        "default": "notify",
+        "enum": [
+          {
+            "label": "Silent",
+            "value": "off"
+          },
+          {
+            "label": "Toast on write",
+            "value": "notify"
+          }
+        ]
+      },
+      {
+        "key": "modelKey",
+        "title": "Review model (providerId/modelId, empty = first available)",
+        "type": "string",
+        "default": ""
       }
     ],
     "views": [
       {
-        "entry": "renderer/index.html",
-        "icon": "book",
         "id": "skill-hub",
-        "order": 12,
-        "title": "Skill Hub"
+        "title": "Skill Hub",
+        "icon": "book",
+        "entry": "renderer/index.html",
+        "order": 12
       }
     ]
   },
-  "description": "Browse, search, enable and inject the agent skills installed for this user and for the current project.",
-  "engines": {
-    "piDesktop": ">=0.14.0"
-  },
-  "i18n": {
-    "en": {
-      "name": "Skill Hub",
-      "description": "Browse, search, enable and inject the agent skills installed for this user and for the current project.",
-      "safetyNotes": "Only accesses skill directories in user and workspace scopes to manage skill definitions. No remote network calls or telemetry."
-    }
-  },
-  "id": "io.github.xideadev.skill-hub",
-  "license": "MIT",
-  "main": "main.js",
-  "name": "Skill Hub",
   "permissions": [
     "ui.view",
     "ui.panel",
@@ -69,15 +149,22 @@
     "agent.extension",
     "agent.complete",
     "agent.prompt.inject",
+    "background.service",
+    "notify",
     "desktop.control"
   ],
-  "safetyNotes": "Only accesses skill directories in user and workspace scopes to manage skill definitions. No remote network calls or telemetry.",
-  "schemaVersion": 1,
   "ui": {
-    "height": 760,
     "panel": "renderer/index.html",
     "title": "Skill Hub",
-    "width": 440
+    "width": 440,
+    "height": 760
   },
-  "version": "0.1.0"
+  "engines": {
+    "piDesktop": ">=0.14.0"
+  },
+  "activationEvents": [
+    "onStartup",
+    "onCommand:skill-hub.open"
+  ],
+  "safetyNotes": "Manages skill definitions strictly under ~/.agents/skills and <project>/.agents/skills. Background review invokes agent.complete without tools and never exfiltrates secrets."
 }

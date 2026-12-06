@@ -1,0 +1,5 @@
+{
+  "name": "PI-Desktop Plugins Workbench",
+  "description": "Interactive host workbench and runtime shim for all 19 PI-Desktop plugins in this repository.",
+  "requestFramePermissions": []
+}
