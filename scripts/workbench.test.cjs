@@ -109,3 +109,61 @@ test('extension dry runs isolate module state, HOME, and workspace fixtures betw
     assert.throws(() => runExtensionSimulation(extension, { fixtures: { '../escape': 'no' } }), { code: 'EACCES' });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+
+test('completion adapter reports no fake models and rejects unconfigured or mismatched model calls', async () => {
+  const { createCompletionAdapter } = require('../shared/workbench-adapters.cjs');
+  const disabled = createCompletionAdapter({});
+  assert.deepEqual(disabled.models(), []);
+  await assert.rejects(() => disabled.complete({}), /Configure/);
+  const insecure = createCompletionAdapter({ PI_WORKBENCH_LLM_URL: 'http://remote.test/api', PI_WORKBENCH_LLM_MODEL: 'test' });
+  assert.equal(insecure.enabled, false);
+  const configured = createCompletionAdapter({ PI_WORKBENCH_LLM_URL: 'http://localhost:9000/v1/chat/completions', PI_WORKBENCH_LLM_MODEL: 'test' });
+  await assert.rejects(() => configured.complete({ modelKey: 'other/model' }), /not configured/);
+});
+
+test('completion adapter uses only configured endpoint and returns real response text and usage', async () => {
+  const { createCompletionAdapter } = require('../shared/workbench-adapters.cjs');
+  const adapter = createCompletionAdapter({
+    PI_WORKBENCH_LLM_URL: 'http://localhost:9000/v1/chat/completions', PI_WORKBENCH_LLM_MODEL: 'test', PI_WORKBENCH_LLM_API_KEY: 'test-token',
+  }, async (url, opts) => {
+    assert.equal(url, 'http://localhost:9000/v1/chat/completions');
+    assert.equal(opts.headers.Authorization, 'Bearer test-token');
+    assert.equal(opts.redirect, 'error');
+    assert.deepEqual(JSON.parse(opts.body).messages, [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }]);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'response' } }], usage: { prompt_tokens: 4, completion_tokens: 2 } }) };
+  });
+  const result = await adapter.complete({ modelKey: 'workbench/test', system: 'system', messages: [{ role: 'user', content: 'hello' }] });
+  assert.equal(result.text, 'response');
+  assert.equal(result.usage.inputTokens, 4);
+  assert.equal(result.usage.outputTokens, 2);
+});
+
+test('prompt delivery waits for real model output and serializes same-session prompts', async () => {
+  const { createCompletionAdapter, createSessionPromptQueue } = require('../shared/workbench-adapters.cjs');
+  const { createSessionStore } = require('../shared/workbench-sessions.cjs');
+  const store = createSessionStore([{ sessionId: 'one', createdAt: 1, updatedAt: 1 }], {});
+  let call = 0;
+  const completion = createCompletionAdapter({
+    PI_WORKBENCH_LLM_URL: 'http://localhost:9000/completion', PI_WORKBENCH_LLM_MODEL: 'test',
+  }, async (_, request) => {
+    const index = ++call;
+    const history = JSON.parse(request.body).messages;
+    assert.equal(history.length, index === 1 ? 1 : 3);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'reply ' + index } }] }) };
+  });
+  const prompt = createSessionPromptQueue({ store, completion });
+  await Promise.all([prompt({ sessionId: 'one', content: 'first' }), prompt({ sessionId: 'one', content: 'second' })]);
+  assert.deepEqual(store.listMessages({ sessionId: 'one' }).items.map((m) => m.content), ['first', 'reply 1', 'second', 'reply 2']);
+  const noModel = createSessionPromptQueue({ store, completion: createCompletionAdapter({}) });
+  await assert.rejects(() => noModel({ sessionId: 'one', content: 'not sent' }), /No workbench completion/);
+  assert.equal(store.listMessages({ sessionId: 'one' }).items.length, 4);
+});
+
+test('browser adapter rejects disabled operations, forbidden protocols and non-allowlisted CDP', async () => {
+  const { createBrowserAdapter } = require('../shared/workbench-adapters.cjs');
+  const browser = createBrowserAdapter();
+  await assert.rejects(() => browser.navigate({ url: 'https://example.com' }), /disabled/);
+  await assert.rejects(() => browser.navigate({ url: 'file:///etc/passwd' }), /Only HTTP/);
+  await assert.rejects(() => browser.cdp({ method: 'Browser.getCookies' }), /Unsupported CDP/);
+});

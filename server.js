@@ -10,6 +10,7 @@ const { auditEcosystem } = require('./scripts/audit-plugins.cjs');
 const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbench-runtime.cjs');
 const { createSessionStore } = require('./shared/workbench-sessions.cjs');
 const { runExtensionSimulation } = require('./shared/workbench-extension-simulator.cjs');
+const { createCompletionAdapter, createBrowserAdapter, createSessionPromptQueue } = require('./shared/workbench-adapters.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
@@ -145,6 +146,7 @@ function buildSampleTurns() {
       const startedAt = endedAt - (6000 + ((day + j) % 4) * 3500);
       turns.push({
         turnId: `turn-sample-${day}-${j}`,
+        sample: true,
         sessionId: sess.sessionId,
         sessionTitle: sess.title,
         projectId: 'pi-desktop-plugins',
@@ -165,6 +167,21 @@ function buildSampleTurns() {
 
 const SAMPLE_TURNS = buildSampleTurns();
 const sessionStore = createSessionStore(SAMPLE_SESSIONS, SAMPLE_MESSAGES);
+const completionAdapter = createCompletionAdapter();
+const browserAdapter = createBrowserAdapter({ enabled: process.env.PI_WORKBENCH_BROWSER === '1' });
+const promptSession = createSessionPromptQueue({
+  store: sessionStore, completion: completionAdapter,
+  async onTurn(turn) {
+    const session = sessionStore.get(turn.sessionId);
+    SAMPLE_TURNS.unshift({
+      turnId: turn.assistant.id, sessionId: turn.sessionId, sessionTitle: session.title,
+      projectId: session.projectId, providerId: 'workbench', modelId: completionAdapter.models()[0]?.id,
+      startedAt: turn.startedAt, endedAt: turn.endedAt, ...turn.usage, sample: false,
+    });
+    await publishSessionEvent('session:turnEnded', { sessionId: turn.sessionId, turnId: turn.assistant.id });
+  },
+});
+
 
 // AsyncLocalStorage gives each plugin its own isolated `globalThis.pi` even across async calls
 const piStorage = new AsyncLocalStorage();
@@ -470,12 +487,9 @@ function createPluginPi(record) {
       async unregisterTool(name) {
         record.tools.delete(name);
       },
-      async complete() {
-        return {
-          text: '',
-          ok: false,
-          error: 'Agent completion is disabled in standalone workbench mode.',
-        };
+      async complete(request) {
+        if (!record.manifest.permissions?.includes('agent.complete')) throw new Error('Plugin lacks agent.complete permission');
+        return completionAdapter.complete(request);
       },
     },
     ui: {
@@ -556,13 +570,7 @@ function createPluginPi(record) {
       },
     },
     models: {
-      async list() {
-        return [
-          { key: 'google/gemini-2.5-pro', id: 'gemini-2.5-pro', provider: 'google', name: 'Gemini 2.5 Pro' },
-          { key: 'anthropic/claude-3-7-sonnet', id: 'claude-3-7-sonnet', provider: 'anthropic', name: 'Claude 3.7 Sonnet' },
-          { key: 'openai/gpt-4.1', id: 'gpt-4.1', provider: 'openai', name: 'GPT-4.1' },
-        ];
-      },
+      async list() { return completionAdapter.models(); },
     },
     session: {
       async list() { return sessionStore.list(); },
@@ -585,35 +593,32 @@ function createPluginPi(record) {
       },
     },
     bus: {
-      publish(topic, payload) {
+      async publish(topic, payload) {
         record.bus.emit(topic, payload);
       },
     },
     browser: {
-      async navigate() {
-        return { ok: false, error: 'Browser automation requires PI-Desktop host.' };
+      async navigate(request) {
+        if (!record.manifest.permissions?.includes('browser.cdp')) throw new Error('Plugin lacks browser.cdp permission');
+        return browserAdapter.navigate(request);
       },
-      async cdp() {
-        return { ok: false, error: 'CDP requires PI-Desktop host.' };
+      async cdp(request) {
+        if (!record.manifest.permissions?.includes('browser.cdp')) throw new Error('Plugin lacks browser.cdp permission');
+        return browserAdapter.cdp(request);
       },
     },
     desktop: {
       async listOperations() {
-        return [
-          { id: 'agent/prompt', description: 'Send prompt text to a bound host session' },
-        ];
+        return completionAdapter.enabled && record.manifest.permissions?.includes('desktop.control')
+          ? [{ id: 'agent/prompt', description: 'Send a real model prompt to a workbench demo session (not native PI-Desktop)' }] : [];
       },
       async invoke(req = {}) {
-        const op = String(req?.operation || '');
-        const args = Array.isArray(req?.args) ? req.args : [];
-        if (op === 'agent/prompt') {
-          const payload = args[0] || {};
-          record.lastActions.push({ type: 'desktop.invoke', operation: op, payload, at: Date.now() });
-          const snippet = String(payload.content || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-          pushToast(record, `Sent to session ${String(payload.sessionId || '').slice(-8)}: ${snippet}`, 'info');
-          return { ok: true, accepted: true };
-        }
-        throw new Error(`Unsupported desktop operation: ${op}`);
+        if (!record.manifest.permissions?.includes('desktop.control')) throw new Error('Plugin lacks desktop.control permission');
+        if (req.operation !== 'agent/prompt') throw new Error('Unsupported desktop operation: ' + req.operation);
+        const result = await promptSession(req.args?.[0]);
+        record.lastActions.push({ type: 'desktop.invoke', operation: req.operation, sessionId: result.sessionId, at: Date.now() });
+        pushToast(record, 'Workbench model response received for session ' + result.sessionId, 'info');
+        return result;
       },
     },
   };
@@ -829,6 +834,7 @@ app.get('/api/plugins', (_req, res) => {
     workspace: WORKSPACE_ROOT,
     sessions: sessionStore.list(),
     activeSessionId: sessionStore.getActive()?.sessionId || null,
+    capabilities: { mode: 'workbench-demo', completion: completionAdapter.enabled, browser: browserAdapter.enabled, nativeDesktop: false },
     appearance: { theme: hostState.theme, base: hostState.theme, locale: hostState.locale },
     plugins: list,
     toasts: hostState.toasts,
@@ -1054,7 +1060,13 @@ app.use('/plugins/:id', async (req, res, next) => {
   res.sendFile(filePath);
 });
 
-app.listen(PORT, HOST, () => {
+const httpServer = app.listen(PORT, HOST, () => {
   console.log(`PI-Desktop Plugins Workbench listening on http://${HOST}:${PORT}`);
   console.log(`Discovered ${plugins.size} plugins in ${WORKSPACE_ROOT}`);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    void browserAdapter.close().finally(() => { httpServer.close(); process.exit(0); });
+  });
+}
