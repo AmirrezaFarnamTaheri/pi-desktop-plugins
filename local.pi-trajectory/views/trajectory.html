@@ -1,0 +1,279 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="pi-plugin-chrome" content="v2" />
+    <title>Trajectory</title>
+    <script src="./messages.js" defer></script>
+    <script src="./trajectory.js" defer></script>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #131313;
+        --surface: #1b1b1b;
+        --surface-2: #212121;
+        --fg: #f3f3f3;
+        --muted: color-mix(in oklab, #ffffff 52%, transparent);
+        --border: color-mix(in oklab, #ffffff 11%, transparent);
+        --accent: #7fd88f;
+        --user: #79b8ff;
+        --assistant: #c8a2ff;
+        --tool: #f5a742;
+      }
+      :root[data-base="light"] {
+        color-scheme: light;
+        --bg: #ffffff;
+        --surface: #f7f7f7;
+        --surface-2: #f0f0f0;
+        --fg: #1a1c1f;
+        --muted: color-mix(in oklab, #1a1c1f 55%, transparent);
+        --border: color-mix(in oklab, #1a1c1f 12%, transparent);
+        --accent: #1f7a3d;
+        --user: #1f6feb;
+        --assistant: #8250df;
+        --tool: #bc4c00;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        /* 0px docked in the work panel, 46px inside a panel window. */
+        padding: var(--pi-plugin-titlebar-height, 0px) 0 0;
+        font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+        overflow: hidden;
+      }
+      #app {
+        height: calc(100dvh - var(--pi-plugin-titlebar-height, 0px));
+        display: grid;
+        /* No session picker: this view shows ONE conversation. */
+        grid-template-columns: minmax(0, 1fr) 330px;
+        grid-template-rows: auto minmax(0, 1fr);
+        grid-template-areas: "head head" "main inspector";
+      }
+      #app.narrow {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr) minmax(0, 240px);
+        grid-template-areas: "head" "main" "inspector";
+      }
+
+      header {
+        grid-area: head;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 14px;
+        align-items: baseline;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+      }
+      header h1 { margin: 0; font-size: 14px; font-weight: 560; letter-spacing: -0.01em; }
+      header .facts { color: var(--muted); font-size: 12px; }
+      header .spacer { flex: 1; }
+      header button, .toolbar button {
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 4px 9px;
+        background: var(--surface-2);
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+      header button:focus-visible, .toolbar button:focus-visible, .row:focus-visible, .lane-block:focus-visible {
+        outline: 2px solid color-mix(in oklab, var(--accent) 60%, transparent);
+        outline-offset: 1px;
+      }
+
+      /* The picker is gone: one conversation per view, no cross-session list. */
+      .session-identity { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+      .session-identity .name { font-size: 13px; font-weight: 540; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .session-identity .meta { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+      #main {
+        grid-area: main;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+      }
+
+      .toolbar {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+      }
+      .toolbar input[type="search"] {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 4px 9px;
+        background: var(--surface);
+        color: inherit;
+        font: inherit;
+      }
+      .toolbar .count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+      .pager { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+      .pager[hidden] { display: none; }
+      .pager button { border: 1px solid var(--border); border-radius: 7px; padding: 3px 9px; background: var(--surface-2); color: inherit; font: inherit; cursor: pointer; }
+      .pager button:disabled { opacity: 0.4; cursor: default; }
+      .pager button:focus-visible { outline: 2px solid color-mix(in oklab, var(--accent) 60%, transparent); outline-offset: 1px; }
+      .pager .pager-label { color: var(--muted); font-size: 12px; margin: 0 4px; white-space: nowrap; }
+      #timeline {
+        padding: 8px 12px 10px;
+        border-bottom: 1px solid var(--border);
+      }
+      #timeline:empty { display: none; }
+      .lane {
+        position: relative;
+        height: 16px;
+        margin: 3px 0;
+        border-radius: 4px;
+        background: color-mix(in oklab, var(--fg) 6%, transparent);
+      }
+      .lane-label {
+        position: absolute;
+        left: 0;
+        top: 1px;
+        width: 56px;
+        font-size: 10px;
+        color: var(--muted);
+        pointer-events: none;
+        z-index: 1;
+        padding-left: 3px;
+      }
+      .lane-track { position: absolute; left: 58px; right: 0; top: 0; bottom: 0; }
+      .lane-block {
+        position: absolute;
+        top: 3px;
+        height: 10px;
+        min-width: 2px;
+        border: 0;
+        padding: 0;
+        border-radius: 2px;
+        cursor: pointer;
+        opacity: 0.55;
+      }
+      .lane-block:hover { opacity: 1; }
+      .lane-block[aria-current="true"] { opacity: 1; box-shadow: 0 0 0 1.5px var(--fg); }
+      /* Tool lane: one stacked track per concurrency lane. */
+      .lane-tool-parallel { height: auto; padding: 3px 0; display: flex; flex-direction: column; gap: 2px; }
+      .lane-tool-parallel .lane-label { position: static; width: 56px; display: block; padding-left: 3px; }
+      .lane-tool-parallel .lane-track-tool { position: relative; left: 58px; right: 6px; height: 10px; width: auto; margin-right: 58px; }
+      .lane-block-span { top: 0; height: 10px; border-radius: 3px; }
+      .lane-user .lane-block { background: var(--user); }
+      .lane-assistant .lane-block { background: var(--assistant); }
+      .lane-tool .lane-block { background: var(--tool); }
+      .lane-block-group { outline: 1px solid color-mix(in oklab, var(--tool) 70%, transparent); outline-offset: -1px; }
+      .group-detail { border-bottom: 1px solid var(--border); background: var(--surface); max-height: 220px; overflow: auto; padding: 6px 12px 8px; }
+      .group-detail[hidden] { display: none; }
+      .group-detail-head { display: flex; align-items: baseline; gap: 10px; padding-bottom: 6px; position: sticky; top: 0; background: var(--surface); }
+      .group-detail-title { font-size: 12px; font-weight: 560; }
+      .group-detail-meta { font-size: 11px; color: var(--muted); flex: 1; }
+      .group-detail-head button { border: 1px solid var(--border); border-radius: 7px; padding: 2px 8px; background: var(--surface-2); color: inherit; font: inherit; font-size: 11px; cursor: pointer; }
+      .group-detail-item { display: grid; grid-template-columns: 42px 1fr 78px 128px; gap: 8px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 3px 6px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+      .group-detail-item:hover { background: var(--surface-2); }
+      .group-detail-item[aria-current="true"] { background: color-mix(in oklab, var(--accent) 16%, transparent); }
+      .group-detail-item .gd-index, .group-detail-item .gd-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .group-detail-item .gd-dur { color: var(--tool); font-variant-numeric: tabular-nums; }
+      #timeline-note { font-size: 11px; color: var(--muted); padding-top: 4px; }
+
+      #rows { position: relative; overflow: auto; flex: 1; min-height: 0; }
+      #rows-spacer { position: relative; width: 100%; }
+      .row {
+        position: absolute;
+        left: 0;
+        right: 0;
+        height: 30px;
+        display: grid;
+        grid-template-columns: 52px 78px 92px minmax(0, 1fr);
+        gap: 8px;
+        align-items: center;
+        padding: 0 12px;
+        border: 0;
+        border-bottom: 1px solid color-mix(in oklab, var(--fg) 6%, transparent);
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .row:hover { background: var(--surface-2); }
+      .row[aria-current="true"] { background: color-mix(in oklab, var(--accent) 14%, transparent); }
+      .row .cell { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .row .idx, .row .time { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .row .kind {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      .kind-user { color: var(--user); }
+      .kind-assistant { color: var(--assistant); }
+      .kind-tool { color: var(--tool); }
+      .kind-system { color: var(--muted); }
+      .kind-compacted { color: var(--tool); font-style: italic; }
+      #inspector details { border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; margin-top: 6px; }
+      #inspector details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+      #inspector details pre { max-height: 240px; margin-top: 6px; }
+
+      #inspector {
+        grid-area: inspector;
+        border-left: 1px solid var(--border);
+        overflow: auto;
+        min-height: 0;
+        padding: 0 12px 14px;
+      }
+      #app.narrow #inspector { border-left: 0; border-top: 1px solid var(--border); }
+      #inspector h2 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); font-weight: 520; text-transform: uppercase; letter-spacing: 0.04em; }
+      #inspector .kv { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 2px 8px; font-size: 12px; }
+      #inspector .kv dt { color: var(--muted); }
+      #inspector .kv dd { margin: 0; overflow-wrap: anywhere; }
+      #inspector pre {
+        margin: 0;
+        padding: 8px;
+        border-radius: 8px;
+        background: var(--surface-2);
+        font: 12px/1.45 ui-monospace, "Cascadia Code", Consolas, monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 320px;
+        overflow: auto;
+      }
+      .empty { color: var(--muted); font-size: 12px; padding: 10px 12px; }
+      .note { color: var(--tool); font-size: 12px; padding: 4px 12px; }
+      .status-error { color: #ff7b72; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <h1 id="title"></h1>
+        <span class="facts" id="facts"></span>
+        <div id="session-identity" class="session-identity"></div>
+        <span class="spacer"></span>
+      </header>
+
+      <main id="main">
+        <div class="toolbar">
+          <input type="search" id="filter" />
+          <span class="count" id="count"></span>
+        </div>
+        <div id="pager" class="pager" hidden></div>
+        <div id="timeline"></div>
+        <div id="group-detail" class="group-detail" hidden></div>
+        <div id="rows"><div id="rows-spacer"></div></div>
+        <div class="empty" id="main-status"></div>
+        <div id="notes"></div>
+      </main>
+
+      <aside id="inspector">
+        <div class="empty"></div>
+      </aside>
+    </div>
+
+  </body>
+</html>

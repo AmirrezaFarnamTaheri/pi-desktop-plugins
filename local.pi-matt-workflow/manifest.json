@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi-matt-workflow",
+  "name": "PI Matt Workflow",
+  "version": "1.1.1",
+  "description": "Puts the Matt Pocock engineering skills into PI-Desktop: plan, implement, test, review. No memory, diagrams or MCP.",
+  "i18n": {
+    "en": {
+      "name": "PI Matt Workflow",
+      "description": "Matt Pocock engineering skills for PI-Desktop: plan, implement, test, review. No memory, media, or MCP is bundled.",
+      "safetyNotes": "Instruction documents only. Does not write files, start MCP, or register tools. Upstream skills are MIT from mattpocock/skills."
+    }
+  },
+  "author": "YahooYuan666",
+  "license": "MIT",
+  "main": "main.js",
+  "contributes": {
+    "skills": [
+      "skills/pi-matt-workflow.md",
+      "skills/upstream/engineering/ask-matt/ask-matt.md",
+      "skills/upstream/engineering/code-review/code-review.md",
+      "skills/upstream/engineering/codebase-design/codebase-design.md",
+      "skills/upstream/engineering/diagnosing-bugs/diagnosing-bugs.md",
+      "skills/upstream/engineering/domain-modeling/domain-modeling.md",
+      "skills/upstream/engineering/grill-with-docs/grill-with-docs.md",
+      "skills/upstream/engineering/implement/implement.md",
+      "skills/upstream/engineering/improve-codebase-architecture/improve-codebase-architecture.md",
+      "skills/upstream/engineering/prototype/prototype.md",
+      "skills/upstream/engineering/research/research.md",
+      "skills/upstream/engineering/resolving-merge-conflicts/resolving-merge-conflicts.md",
+      "skills/upstream/engineering/setup-matt-pocock-skills/setup-matt-pocock-skills.md",
+      "skills/upstream/engineering/tdd/tdd.md",
+      "skills/upstream/engineering/to-spec/to-spec.md",
+      "skills/upstream/engineering/to-tickets/to-tickets.md",
+      "skills/upstream/engineering/triage/triage.md",
+      "skills/upstream/engineering/wayfinder/wayfinder.md",
+      "skills/upstream/engineering/wizard/wizard.md",
+      "skills/upstream/productivity/grill-me/grill-me.md",
+      "skills/upstream/productivity/grilling/grilling.md",
+      "skills/upstream/productivity/handoff/handoff.md",
+      "skills/upstream/productivity/teach/teach.md",
+      "skills/upstream/productivity/to-questionnaire/to-questionnaire.md",
+      "skills/upstream/productivity/wait-what/wait-what.md",
+      "skills/upstream/productivity/writing-for-agents/writing-for-agents.md"
+    ]
+  },
+  "permissions": [
+    "agent.prompt.inject"
+  ],
+  "engines": {
+    "piDesktop": ">=0.2.0"
+  },
+  "categories": [
+    "productivity"
+  ],
+  "changelog": "1.1.1: the entry skill name became kebab-case (pi-matt-workflow). 1.1.0: added the bilingual marketplace description. 1.0.2: 26 unique skill entries, no SKILL.md.",
+  "safetyNotes": "Injects skill text only. Writes no files, starts no MCP server and registers no tools. The upstream skills come from mattpocock/skills (MIT).",
+  "activationEvents": [
+    "onStartup"
+  ]
+}

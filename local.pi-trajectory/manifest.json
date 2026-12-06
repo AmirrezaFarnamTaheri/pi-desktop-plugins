@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi-trajectory",
+  "name": "Trajectory",
+  "version": "0.2.0",
+  "description": "Projects the current PI-Desktop session as a time-ordered ledger: paged event log, tool concurrency timeline and inspector. Read-only, local, replay only.",
+  "i18n": {
+    "en": {
+      "name": "Trajectory",
+      "description": "Projects the PI-Desktop session you are viewing into a timing-aware ledger: a paged record table, a tool-concurrency timeline and an inspector. Read-only, local, replay-only.",
+      "safetyNotes": "Read-only. session.read.all reads session titles and history; usage.read reads per-turn counters; fs.read reads the session JSONL under the app data directory to recover per-message timing, tool durations, compaction rows and prompt snapshots that the session API does not project. Nothing is written, no agent is controlled, and there is no network access."
+    }
+  },
+  "author": "port of ktappdev/pi-Trajectory",
+  "homepage": "https://github.com/ktappdev/pi-Trajectory",
+  "repository": "https://github.com/ktappdev/pi-Trajectory",
+  "main": "main.js",
+  "contributes": {
+    "views": [
+      {
+        "id": "trajectory",
+        "title": "Trajectory",
+        "icon": "list-checks",
+        "entry": "views/trajectory.html",
+        "order": 45
+      }
+    ],
+    "commands": [
+      {
+        "id": "trajectory.openView",
+        "title": "Trajectory: Open in the right panel",
+        "keywords": [
+          "trajectory",
+          "session",
+          "timeline"
+        ],
+        "category": "Trajectory"
+      }
+    ],
+    "settings": [
+      {
+        "key": "pageSize",
+        "title": "Page size",
+        "description": "Records per page (50–500); the timeline covers only the current page.",
+        "type": "number",
+        "default": 250
+      },
+      {
+        "key": "maxMessages",
+        "title": "Max messages",
+        "description": "Max messages read per session (100–10000); exceeding it truncates and shows a note at the top.",
+        "type": "number",
+        "default": 5000
+      }
+    ]
+  },
+  "permissions": [
+    "ui.view",
+    "session.read.all",
+    "usage.read",
+    "fs.read"
+  ],
+  "engines": {
+    "piDesktop": ">=0.17.0"
+  },
+  "activationEvents": [
+    "onStartup"
+  ],
+  "fs": {
+    "read": {
+      "root": "workspace",
+      "scope": [
+        "**/*.jsonl"
+      ]
+    }
+  },
+  "safetyNotes": "Read-only. session.read.all reads session titles and history, usage.read reads per-turn counters and fs.read reads the session JSONL under the app data directory, to recover per-event timings, tool durations, compaction records and prompt snapshots the session API does not expose. It writes no files, controls no running agent and makes no network requests."
+}
