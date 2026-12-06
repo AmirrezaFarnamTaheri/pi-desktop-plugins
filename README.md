@@ -21,3 +21,7 @@ Run `npm install --no-save playwright` and `npx playwright install chromium`, th
 Inspector simulations execute hook callbacks, not tools, in separate processes with disposable HOME and working directories. For stateful gate tests, pass the optional `calls` sequence and `fixtures` map (relative paths to text). Fixtures are capped, and processes time out. They do not automatically read production state or write back simulated reviews. This is **process/state isolation, not a hostile-code OS sandbox**.
 
 Run `npm test` for plugin suites and shared-module drift checks. Run `npm run sync:shared` after changing canonical shared implementations.
+
+### Integration verification
+
+Install Playwright with `npm install --no-save playwright@1.56.1` and `npx playwright install chromium`, then run `npm run test:integration`. It exercises actual HTTP transport against a local test endpoint, Chromium CDP against a local form, server restart and settings persistence, Trajectory session switching, and Graph Dock appearance in Chromium. It never uses a real provider key or native desktop account. CI publishes screenshots as `workbench-ui-evidence` when available. This is browser-workbench acceptance, not native PI-Desktop acceptance.
