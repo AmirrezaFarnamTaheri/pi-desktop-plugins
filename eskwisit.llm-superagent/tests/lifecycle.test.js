@@ -200,3 +200,19 @@ describe("manifest, personas, prompts", () => {
     assert.equal(t.TASK_TYPES.proof.role, undefined);
   });
 });
+
+
+describe("workbench persona isolation", () => {
+  it("uses plugin data instead of the native agent directory and cleans up on unload", async () => {
+    const { dirs, pi, main } = setup();
+    pi.app = { runtime: "workbench" };
+    await main.onLoad();
+    try {
+      assert.ok(fs.existsSync(path.join(dirs.data, "subagents", "superagent-writer.md")));
+      assert.ok(!fs.existsSync(path.join(dirs.home, ".agents", "subagents")));
+    } finally {
+      await main.onUnload();
+    }
+    assert.ok(!fs.existsSync(path.join(dirs.data, "subagents", "superagent-writer.md")));
+  });
+});
