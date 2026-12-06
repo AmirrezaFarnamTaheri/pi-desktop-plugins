@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "id": "pi.workspace-file-guard",
+  "name": "Workspace File Guard",
+  "version": "0.2.7",
+  "description": "Stops the model from writing tests, logs, caches and temporary files to the system drive, Desktop or Downloads. Junk stays in the project's Temp or scratch directory.",
+  "i18n": {
+    "en": {
+      "name": "Keep junk off C:",
+      "description": "Keep test, log, cache, and temp files out of the system drive, Desktop, and Downloads. Junk stays in the current project's Temp or scratch.",
+      "safetyNotes": "Behavioral confinement, not a disk lock. The plugin only classifies paths and injects agent rules. It does not change ACLs or use the network."
+    }
+  },
+  "author": "xingleiwu",
+  "main": "main.js",
+  "contributes": {
+    "skills": [
+      "skills/workspace-file-guard.md"
+    ],
+    "agentTools": [
+      {
+        "name": "project_root",
+        "description": "Resolve the open PI-Desktop workspace, PI scratch directory, and recommended Temp layout. Fails if no workspace is open and root is omitted.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "root": {
+              "type": "string",
+              "description": "Optional project root override; use only for a root explicitly selected by the user. The tool cannot verify that selection."
+            }
+          }
+        }
+      },
+      {
+        "name": "check_path",
+        "description": "Classify whether a write path is allowed. Read allowed, not ok. Relative paths are resolved against the workspace, not the plugin process cwd. allowed=false must be redirected into the workspace or PI scratch.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path that would be written"
+            },
+            "root": {
+              "type": "string",
+              "description": "Optional project root override; use only for a root explicitly selected by the user. The tool cannot verify that selection."
+            },
+            "explicit": {
+              "type": "boolean",
+              "description": "Set true only when the user clearly named this destination"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      {
+        "name": "temp_env",
+        "description": "Return TMP/TEMP/cache environment assignments that keep tool junk inside the project Temp and PI scratch.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "root": {
+              "type": "string",
+              "description": "Optional project root override; use only for a root explicitly selected by the user. The tool cannot verify that selection."
+            },
+            "shell": {
+              "type": "string",
+              "enum": [
+                "powershell",
+                "cmd",
+                "bash",
+                "json"
+              ],
+              "description": "Script dialect for the env assignments. Defaults to PowerShell on Windows and bash elsewhere."
+            }
+          }
+        }
+      },
+      {
+        "name": "tmp_layout",
+        "description": "Return the recommended $project/Temp/{tests,scripts,cache,out} layout without creating files.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "root": {
+              "type": "string",
+              "description": "Optional project root override; use only for a root explicitly selected by the user. The tool cannot verify that selection."
+            }
+          }
+        }
+      }
+    ]
+  },
+  "permissions": [
+    "agent.prompt.inject",
+    "agent.tool.register"
+  ],
+  "engines": {
+    "piDesktop": ">=0.2.0"
+  },
+  "categories": [
+    "productivity"
+  ],
+  "changelog": "0.2.7: renamed in the marketplace; project junk now goes to $project/Temp/; a Temp dump directory is refused as a project root. 0.2.6: clearer marketplace name. 0.2.5: quotes generated bash and PowerShell commands.",
+  "safetyNotes": "A behavioural constraint, not a disk lock: the plugin classifies paths and injects agent rules. It changes no ACLs and makes no network requests.",
+  "activationEvents": [
+    "onStartup"
+  ]
+}
