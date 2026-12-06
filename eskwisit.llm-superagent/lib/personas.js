@@ -9,8 +9,8 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
   let personaStatus = "not installed yet";
   // ---------- personas (~/.agents/subagents, through node:fs) ----------
   const personaSource = () => sourceDir;
-  const personaTarget = () => getPi()?.app?.runtime === "workbench"
-    ? path.join(getPi().plugin.getDataPath(), "subagents")
+  const personaTarget = async () => getPi()?.app?.runtime === "workbench"
+    ? path.join(await getPi().plugin.getDataPath(), "subagents")
     : path.join(os.homedir(), ".agents", "subagents");
 
   const THINKING_LINE = /^thinkingLevel:[ \t]*(\S+)[ \t]*$/m;
@@ -61,8 +61,8 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
     return out;
   }
 
-  function installPersonas(exclude = DEFAULT_EXCLUDE_THINKING, fallbacks = {}) {
-    const dst = personaTarget();
+  async function installPersonas(exclude = DEFAULT_EXCLUDE_THINKING, fallbacks = {}) {
+    const dst = await personaTarget();
     const wanted = new Set(AGENTS.map((a) => `${a}.md`));
     fs.mkdirSync(dst, { recursive: true });
     const changed = [];
@@ -106,24 +106,25 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
   }
 
   /** Install the personas with the thinking levels the settings allow, and record the outcome. */
-  function syncPersonas(exclude, fallbacks) {
+  async function syncPersonas(exclude, fallbacks) {
     try {
-      const changed = installPersonas(exclude, fallbacks);
+      const changed = await installPersonas(exclude, fallbacks);
       if (changed.length) personaStatus = `installed or updated: ${changed.join(", ")}`;
       else if (!/^installed/.test(personaStatus)) personaStatus = "installed and up to date";
     } catch (e) {
-      personaStatus = `could not install to ${personaTarget()}: ${e && e.message}`;
+      personaStatus = `could not install worker personas: ${e && e.message}`;
     }
   }
 
   /** Remove the personas this plugin installed, unless the user edited them (a thinking level we wrote does not count). */
-  function removePersonas() {
+  async function removePersonas() {
+    const dst = await personaTarget();
     for (const a of AGENTS) {
       const name = `${a}.md`;
       try {
-        const installed = fs.readFileSync(path.join(personaTarget(), name), "utf8");
+        const installed = fs.readFileSync(path.join(dst, name), "utf8");
         if (withoutThinking(installed) === withoutThinking(fs.readFileSync(path.join(personaSource(), name), "utf8"))) {
-          fs.rmSync(path.join(personaTarget(), name), { force: true });
+          fs.rmSync(path.join(dst, name), { force: true });
         }
       } catch {
         // already gone, or never installed

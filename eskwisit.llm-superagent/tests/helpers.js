@@ -131,11 +131,14 @@ function get(dirs, rel) {
 
 /** Point HOME at the sandbox for the duration of a test; returns the restore function. */
 function withHome(home) {
-  const prev = process.env.HOME;
-  process.env.HOME = home;
+  const keys = ["HOME", "USERPROFILE"];
+  const previous = keys.map((key) => process.env[key]);
+  for (const key of keys) process.env[key] = home;
   return () => {
-    if (prev === undefined) delete process.env.HOME;
-    else process.env.HOME = prev;
+    keys.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
   };
 }
 

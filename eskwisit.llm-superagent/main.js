@@ -44,6 +44,8 @@ const {
   THINKING,
   DEFAULT_EXCLUDE_THINKING,
   TASK_TYPES,
+  AGENTS,
+  MARKER,
   ACCEPT_TYPES,
   writes,
   str,
@@ -53,6 +55,8 @@ const {
   fail,
   matchesAny,
   parseCatalog,
+  inferProfile,
+  familyOf,
   profileOf,
   profileLine,
   normalizeRequirements,
@@ -1880,7 +1884,7 @@ async function superConfig(args) {
   const cfg = await settings();
   const catalog = await loadCatalog();
   // the installed worker definitions carry the thinking level and the fallback models; keep them in line with the settings
-  syncPersonas(cfg.excludeThinking, personaFallbacks(catalog.entries, cfg));
+  await syncPersonas(cfg.excludeThinking, personaFallbacks(catalog.entries, cfg));
   const ctx = routingContext(catalog.entries, cfg);
   return withState(async (state, _cfg, out) => {
     if (action === "set") {
@@ -2653,7 +2657,7 @@ async function personaInputs() {
  */
 async function installPersonasAtLoad() {
   const { exclude, fallbacks } = await personaInputs();
-  syncPersonas(exclude, fallbacks);
+  await syncPersonas(exclude, fallbacks);
 }
 
 /** Refresh the personas on the first gateway call of this load (catalog and settings are surely readable by then). */
@@ -2662,7 +2666,7 @@ async function ensurePersonas() {
   if (personasReady) return;
   personasReady = true;
   const { exclude, fallbacks } = await personaInputs();
-  syncPersonas(exclude, fallbacks);
+  await syncPersonas(exclude, fallbacks);
 }
 
 /** The operation key of each team tool inside the gateway's arguments: `superagent({ intake: {…} })`. */
@@ -2732,7 +2736,7 @@ async function onUnload() {
     }
   }
   try {
-    removePersonas();
+    await removePersonas();
   } catch {
     // best effort
   }
