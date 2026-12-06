@@ -7,6 +7,7 @@
 
 const { execFile, execFileSync } = require('node:child_process');
 const path = require('node:path');
+const fs = require('node:fs');
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -138,10 +139,33 @@ function parseStatusPorcelain(output) {
   return result;
 }
 
+const conflict=code=>/^(DD|AU|UD|UA|DU|AA|UU)$/.test(code)||code.includes('U');
+function changeState(code){if(conflict(code))return 'conflict';if(code==='??')return 'untracked';if(code.includes('D'))return 'deleted';if(code.includes('R'))return 'renamed';if(code.includes('A')||code.includes('C'))return 'added';if(code.includes('M')||code.includes('T'))return 'modified';return null;}
+
+function workspaceChanges(workspace,opts={}){
+ const changes=Object.create(null);
+ try{
+  // Ask Git for the workspace prefix rather than comparing junction/symlink
+  // spellings returned by two different filesystem implementations.
+  const realWorkspace=fs.realpathSync.native(workspace);
+  const prefix=runGitSync(realWorkspace,['rev-parse','--show-prefix'],opts).replace(/\r?\n$/,'');
+  const status=parseStatusPorcelain(runGitSync(realWorkspace,['status','--porcelain=v1','-z','-uall'],opts));
+  for(const entry of status.entries){
+   const relative=entry.path.slice(prefix.length);
+   if(!entry.path.startsWith(prefix)||!relative||!isSafeRelativePath(relative))continue;
+   const state=changeState(entry.x+entry.y);
+   if(state)changes[relative]=state;
+  }
+  return {repo:true,changes};
+ }catch(error){return {repo:false,changes,errorCode:/not a git repository/i.test(error.message || '') ? null : error.code||'GIT_FAILED'};}
+}
+
 module.exports = {
   runGit,
   runGitSync,
   isSafeRelativePath,
   isSafeRef,
   parseStatusPorcelain,
+  workspaceChanges,
+  changeState,
 };

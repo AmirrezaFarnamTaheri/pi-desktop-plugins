@@ -5,12 +5,20 @@ const path = require('node:path');
 
 const SHARED_TARGETS = [
   {
+    name: 'git-runner.js',
+    canonical: 'shared/git-runner.js',
+    copies: ['pi.gitlens/git-runner.cjs', 'local.pi.graph-dock/shared/git.cjs'],
+  },
+  {
     name: 'appearance.js',
     canonical: 'shared/appearance.js',
     copies: [
       'io.github.xideadev.skill-hub/renderer/appearance.js',
       'pi.gitlens/renderer/appearance.js',
       'pi.thinkrail/renderer/appearance.js',
+      'io.github.muzimu217.usage-dashboard/renderer/appearance.js',
+      'io.github.czp0312.subscription-quota/views/appearance.js',
+      'local.pi.graph-dock/views/appearance.js',
     ],
   },
   {
@@ -20,6 +28,9 @@ const SHARED_TARGETS = [
       'io.github.xideadev.skill-hub/renderer/appearance-boot.js',
       'pi.gitlens/renderer/appearance-boot.js',
       'pi.thinkrail/renderer/appearance-boot.js',
+      'io.github.muzimu217.usage-dashboard/renderer/appearance-boot.js',
+      'io.github.czp0312.subscription-quota/views/appearance-boot.js',
+      'local.pi.graph-dock/views/appearance-boot.js',
     ],
   },
   {
@@ -56,7 +67,7 @@ const OVERLAP_GROUPS = [
     title: 'Git Status & Codebase Inspection',
     plugins: ['pi.gitlens', 'local.pi.graph-dock'],
     summary:
-      'Both execute git status --porcelain=v1 via execFile("git", ["-C", ...]) with identical safety flags matching shared/git-runner.js. gitlens focuses on history/diff/branches/blame; graph-dock renders dependency graphs and change impact.',
+      'Both use the synchronized canonical Git runner and NUL-delimited status parser. gitlens focuses on history/diff/branches/blame; graph-dock renders dependency graphs and change impact.',
     recommendation:
       'Both are safe to run side-by-side; safety invariants align with shared/git-runner.js.',
   },

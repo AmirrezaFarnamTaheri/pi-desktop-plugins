@@ -32,15 +32,19 @@
 
   var state = {
     base: null,
-    locale: null,
-    raw: null,
+    hostBase: explicitBase(boot?.cached) || documentTheme() || null,
+    locale: normalizeLocale(boot?.cached?.locale || window.navigator?.language || document.documentElement.lang),
+    raw: boot?.cached || null,
     themeOverride: null,
     started: false,
   };
   var themeListeners = [];
   var localeListeners = [];
+  var appearanceListeners = [];
   var pollTimer = null;
   var lastFingerprint = "";
+  var pushRevision = 0;
+  var readRevision = 0;
 
   function writeCache(entry) {
     try {
@@ -86,7 +90,7 @@
       explicitBase(entry) || entry.base,
       entry.theme,
       entry.locale,
-      css ? String(css).length : 0,
+      css ? String(css) : '',
       entry.pluginTheme && entry.pluginTheme.id,
     ].join("|");
   }
@@ -105,13 +109,10 @@
   function apply(entry) {
     var resolved = entry || {};
     var incoming = explicitBase(resolved);
-    var base =
-      state.themeOverride ||
-      incoming ||
-      state.base ||
-      documentTheme();
+    if (incoming) state.hostBase = incoming;
+    var base = state.themeOverride || state.hostBase || documentTheme();
     if (base !== "light" && base !== "dark") base = null;
-    var locale = normalizeLocale(resolved.locale);
+    var locale = normalizeLocale(resolved.locale || state.locale);
     var css = pluginThemeCss(resolved);
     var themeChanged = base && base !== state.base;
     var localeChanged = locale !== state.locale;
@@ -123,8 +124,8 @@
 
     if (boot) {
       var applied = boot.applyAppearance({
-        base: state.themeOverride || incoming || state.base,
-        locale: resolved.locale,
+        base: base,
+        locale: locale,
         pluginThemeCss: state.themeOverride === null && css ? css : null,
       });
       if (applied.base === "light" || applied.base === "dark") state.base = applied.base;
@@ -135,16 +136,13 @@
       document.documentElement.lang = locale;
     }
 
-    if (state.base === "light" || state.base === "dark") {
-      writeCache({
-        base: state.base,
-        locale: state.locale,
-        pluginThemeCss: state.themeOverride === null && css ? css : undefined,
-      });
+    if (state.hostBase === "light" || state.hostBase === "dark") {
+      writeCache({ base: state.hostBase, locale: state.locale, pluginThemeCss: css || undefined });
     }
 
     if (themeChanged) notify(themeListeners, state.base);
     if (localeChanged) notify(localeListeners, state.locale);
+    notify(appearanceListeners, { base: state.base, locale: state.locale, raw: state.raw });
     return state;
   }
 
@@ -160,6 +158,7 @@
         if (locale !== state.locale) {
           state.locale = locale;
           notify(localeListeners, locale);
+          notify(appearanceListeners, { base: state.base, locale: state.locale, raw: appearance });
         }
       }
       return;
@@ -172,7 +171,11 @@
   function pull(bridge) {
     if (!bridge || typeof bridge.invoke !== "function") return;
     if (typeof document !== "undefined" && document.hidden) return;
-    bridge.invoke("app.getAppearance").then(ingest).catch(function () {
+    var revision = pushRevision;
+    var read = ++readRevision;
+    bridge.invoke("app.getAppearance").then(function (appearance) {
+      if (revision === pushRevision && read === readRevision) ingest(appearance);
+    }).catch(function () {
       // Missing channel: keep the last app theme. Do not snap to the OS.
     });
   }
@@ -198,7 +201,7 @@
 
     if (typeof bridge.on === "function") {
       try {
-        bridge.on("appearance:changed", ingest);
+        bridge.on("appearance:changed", function (appearance) { pushRevision += 1; ingest(appearance); });
       } catch (error) {
         /* subscription is best-effort */
       }
@@ -224,6 +227,10 @@
     },
     onLocaleChange: function (fn) {
       localeListeners.push(fn);
+    },
+    onAppearanceChange: function (fn) {
+      appearanceListeners.push(fn);
+      return function () { appearanceListeners = appearanceListeners.filter(function (item) { return item !== fn; }); };
     },
     setThemeOverride: setThemeOverride,
     __state: state,

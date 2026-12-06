@@ -313,6 +313,9 @@ async function autoProbeTick() {
 
 function appProviderDbPath() {
   // Overridable so tests never read the real provider table.
+  if (globalThis.pi?.app?.runtime === "workbench") {
+    return path.join(globalThis.pi.plugin.getDataPath(), "pi.sqlite");
+  }
   return process.env.PI_KEYPOOL_PROVIDER_DB || path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
 }
 

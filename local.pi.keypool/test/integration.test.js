@@ -162,9 +162,11 @@ test("a second key can be added and the pool reports both", async () => {
 test("login returns the first key as an access token with a short lifetime", async () => {
   const before = Date.now();
   const credential = await plugin.onProviderOAuth({ operation: "login", providerId: "openai" });
+  const after = Date.now();
   assert.equal(credential.accessToken, "sk-live-aaaaaaaaaaaaaaaaaaaa");
   assert.ok(credential.refreshToken, "the host needs a refresh token to refresh at all");
-  assert.ok(credential.expiresAt - before <= 1_100, "the credential must look expiring to rotate per request");
+  assert.ok(credential.expiresAt >= before + 1_000 && credential.expiresAt <= after + 1_000,
+    "the credential must expire 1 second after creation, independent of login I/O latency");
   assert.match(credential.accountLabel, /2\/2 keys ready/);
 });
 

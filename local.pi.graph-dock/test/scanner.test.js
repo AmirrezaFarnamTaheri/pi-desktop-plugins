@@ -114,3 +114,13 @@ test("git porcelain codes map to one change state", () => {
   assert.equal(changeState("UU"), "conflict");
   assert.equal(changeState("  "), null);
 });
+
+
+test("Graph Dock uses the shared host appearance and has Chinese localization for core view labels", () => {
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../views/index.html"), "utf8");
+  assert.match(html, /appearance-boot\.js/);
+  assert.match(html, /__appearance\.onLocaleChange/);
+  assert.match(html, /:root\[data-theme="dark"\]/);
+  assert.match(html, /"Project overview":"项目总览"/);
+  assert.match(html, /data-i18n="Working tree"/);
+});

@@ -232,7 +232,7 @@ async function stashListFor(root) {
 
 async function toolStatus(args) {
   const { root, workspace } = await getRepoContext();
-  const gitArgs = ["status", "--porcelain=v1", "-b", "--untracked-files=all"];
+  const gitArgs = ["status", "--porcelain=v1", "-z", "-b", "--untracked-files=all"];
   const rel = args?.path ? requireRepoPath(args.path) : null;
   if (rel) gitArgs.push("--", rel);
   const status = parseStatusPorcelain(await runGit(root, gitArgs));
@@ -533,12 +533,13 @@ async function onPanelInvoke(channel, payload) {
   const args = payload || {};
   switch (channel) {
     case "git.state": {
-      const context = await getRepoContext().catch(() => null);
+      const workspace = await pi.workspace.get();
+      const root = workspace?.path ? await resolveRepoRoot(workspace.path).catch(() => null) : null;
       return {
         ok: true,
         state: panelState,
-        workspace: context ? { path: context.workspace.path, name: context.workspace.name } : null,
-        repoRoot: context ? context.root : null,
+        workspace: workspace?.path ? { path: workspace.path, name: workspace.name } : null,
+        repoRoot: root,
         appearance: await readAppearance(),
       };
     }

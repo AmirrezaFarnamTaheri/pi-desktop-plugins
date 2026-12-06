@@ -24,7 +24,7 @@
  * the user is looking at.
  */
 
-const { readSessionDetails, readStamp } = require("./lib/jsonl.js");
+const { readSessionDetails, parseSessionDetails, readStamp } = require("./lib/jsonl.js");
 const DEFAULT_MAX_MESSAGES = 5000;
 const DEFAULT_PAGE_SIZE = 250;
 const MAX_USAGE_TURNS = 500;
@@ -163,7 +163,7 @@ async function dispatch(channel, payload) {
   if (channel === "traj.stamp") {
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
     if (sessionId === "") throw new Error("traj.stamp requires a non-empty sessionId");
-    return { sessionId, stamp: readStamp(sessionId) };
+    return { sessionId, stamp: typeof pi.session?.getLogStamp === 'function' ? await pi.session.getLogStamp({ sessionId }) : readStamp(sessionId) };
   }
   throw new Error(`unknown channel: ${String(channel)}`);
 }
@@ -229,9 +229,16 @@ async function loadSnapshot(payload) {
   // Per-message duration, per-message usage, per-tool duration, compaction rows
   // and prompt anatomy only exist in the session JSONL. Missing file is not an
   // error: the view simply falls back to the per-turn host numbers.
-  let details;
+  let details, stamp;
   try {
-    details = readSessionDetails(sessionId);
+    if (typeof pi.session?.getLog === 'function') {
+      const log = await pi.session.getLog({ sessionId });
+      details = parseSessionDetails(log.entries);
+      stamp = log.stamp;
+    } else {
+      details = readSessionDetails(sessionId);
+      stamp = readStamp(sessionId);
+    }
   } catch (error) {
     notes.push({ code: "fileUnreadable", params: { message: messageOf(error) } });
     details = undefined;
@@ -248,6 +255,7 @@ async function loadSnapshot(payload) {
     pageSize,
     notes,
     details,
+    stamp,
   });
 }
 
@@ -269,7 +277,7 @@ function project(meta, messages, turns, extra = {}) {
     const messageId = String(message.id ?? `${index}`);
     const detail = byId.get(messageId);
     const createdAt = detail === undefined ? message.createdAt : message.createdAt ?? undefined;
-    const timestamp = Date.parse(createdAt);
+    const timestamp = typeof createdAt === 'number' ? createdAt : Date.parse(createdAt);
     const role = String(message.role ?? detail?.role ?? "unknown");
     const tool = message.tool;
     const turn = findTurn(sortedTurns, timestamp);
@@ -432,7 +440,7 @@ function project(meta, messages, turns, extra = {}) {
     truncated: extra.moreMessages === true,
     pageSize: Number(extra.pageSize) > 0 ? Number(extra.pageSize) : 250,
     source: details !== undefined && details.available === true ? "jsonl" : "host",
-    stamp: readStamp(String(meta.sessionId)),
+    stamp: extra.stamp ?? readStamp(String(meta.sessionId)),
   };
 }
 

@@ -7,11 +7,16 @@ const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { auditEcosystem } = require('./scripts/audit-plugins.cjs');
+const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbench-runtime.cjs');
+const { createSessionStore } = require('./shared/workbench-sessions.cjs');
+const { runExtensionSimulation } = require('./shared/workbench-extension-simulator.cjs');
+const { createCompletionAdapter, createBrowserAdapter, createSessionPromptQueue } = require('./shared/workbench-adapters.cjs');
+const { createPluginBus, fetchForPlugin } = require('./shared/workbench-transport.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = '0.0.0.0';
+const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
 const WORKSPACE_ROOT = path.resolve(__dirname);
-const TMP_DATA_ROOT = path.join(os.tmpdir(), 'pi-desktop-workbench-data');
+const TMP_DATA_ROOT = path.resolve(process.env.PI_WORKBENCH_DATA_DIR || path.join(os.tmpdir(), 'pi-desktop-workbench-data'));
 fs.mkdirSync(TMP_DATA_ROOT, { recursive: true });
 
 // Global workbench appearance & host state
@@ -142,6 +147,7 @@ function buildSampleTurns() {
       const startedAt = endedAt - (6000 + ((day + j) % 4) * 3500);
       turns.push({
         turnId: `turn-sample-${day}-${j}`,
+        sample: true,
         sessionId: sess.sessionId,
         sessionTitle: sess.title,
         projectId: 'pi-desktop-plugins',
@@ -161,9 +167,26 @@ function buildSampleTurns() {
 }
 
 const SAMPLE_TURNS = buildSampleTurns();
+const sessionStore = createSessionStore(SAMPLE_SESSIONS, SAMPLE_MESSAGES);
+const completionAdapter = createCompletionAdapter();
+const browserAdapter = createBrowserAdapter({ enabled: process.env.PI_WORKBENCH_BROWSER === '1' });
+const promptSession = createSessionPromptQueue({
+  store: sessionStore, completion: completionAdapter,
+  async onTurn(turn) {
+    const session = sessionStore.get(turn.sessionId);
+    SAMPLE_TURNS.unshift({
+      turnId: turn.assistant.id, sessionId: turn.sessionId, sessionTitle: session.title,
+      projectId: session.projectId, providerId: 'workbench', modelId: completionAdapter.models()[0]?.id,
+      startedAt: turn.startedAt, endedAt: turn.endedAt, ...turn.usage, sample: false,
+    });
+    await publishSessionEvent('session:turnEnded', { sessionId: turn.sessionId, turnId: turn.assistant.id });
+  },
+});
+
 
 // AsyncLocalStorage gives each plugin its own isolated `globalThis.pi` even across async calls
 const piStorage = new AsyncLocalStorage();
+const pluginBus = createPluginBus({ run: (record, callback) => piStorage.run(record.pi, callback), onError: error => console.warn('[workbench] Bus subscriber failed:', error.message) });
 let fallbackPi = null;
 if (!Object.getOwnPropertyDescriptor(globalThis, 'pi')?.get) {
   Object.defineProperty(globalThis, 'pi', {
@@ -179,14 +202,7 @@ if (!Object.getOwnPropertyDescriptor(globalThis, 'pi')?.get) {
 }
 
 function safeResolveInside(baseDir, relPath) {
-  const clean = String(relPath || '').replace(/^\/+/, '');
-  const resolved = path.resolve(baseDir, clean);
-  if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) {
-    const err = new Error(`Path escapes workspace: ${relPath}`);
-    err.code = 'EACCES';
-    throw err;
-  }
-  return resolved;
+  return resolveInside(baseDir, String(relPath || '').replace(/^\/+/, ''));
 }
 
 function globToRegex(pattern) {
@@ -240,9 +256,7 @@ function walkRelFiles(baseDir, relDir, out, limit = 5000) {
 }
 
 function resolveWorkspaceTarget(workspaceRoot, rel) {
-  return path.isAbsolute(rel)
-    ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
-    : safeResolveInside(workspaceRoot, rel);
+  return resolveInside(workspaceRoot, rel);
 }
 
 function createHostFs(workspaceRoot) {
@@ -256,11 +270,11 @@ function createHostFs(workspaceRoot) {
         const full = path.join(target, entry.name);
         let st = null;
         try {
-          st = await fs.promises.stat(full);
+          st = await fs.promises.stat(resolveInside(workspaceRoot, full));
         } catch {
           continue;
         }
-        const cleanRel = String(rel || '').replace(/^\/+|\/+$/g, '');
+        const cleanRel = path.relative(workspaceRoot, target).split(path.sep).join('/');
         const relPath = cleanRel ? `${cleanRel}/${entry.name}` : entry.name;
         results.push({
           name: entry.name,
@@ -377,7 +391,6 @@ function discoverPlugins() {
       services: new Map(),
       serviceStates: new Map(),
       events: new EventEmitter(),
-      bus: new EventEmitter(),
       lastActions: [],
     };
 
@@ -387,18 +400,24 @@ function discoverPlugins() {
   return plugins;
 }
 
+function dispatchPluginEvent(record, event, payload) {
+  return emitScoped(record, piStorage, event, payload, (error) => console.warn('[workbench] Plugin event failed:', record.id, event, error));
+}
+
 function updatePluginSettings(record, next) {
   if (next && typeof next === 'object' && !Array.isArray(next)) {
-    Object.assign(record.settings, next);
+    const updated = { ...record.settings, ...next };
     try {
       const settingsPath = path.join(record.dataDir, 'settings.json');
       const tmpPath = `${settingsPath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(record.settings, null, 2), 'utf8');
+      fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, settingsPath);
     } catch (err) {
       console.warn(`[workbench] Failed persisting settings for ${record.id}:`, err.message);
+      throw err;
     }
-    record.events.emit('plugin:settingsChanged', { ...record.settings });
+    record.settings = updated;
+    void dispatchPluginEvent(record, 'plugin:settingsChanged', { ...record.settings });
   }
   return { ...record.settings };
 }
@@ -420,6 +439,7 @@ function createPluginPi(record) {
   const hostFs = createHostFs(WORKSPACE_ROOT);
   return {
     app: {
+      runtime: 'workbench',
       async getAppearance() {
         return {
           theme: hostState.theme,
@@ -468,12 +488,9 @@ function createPluginPi(record) {
       async unregisterTool(name) {
         record.tools.delete(name);
       },
-      async complete() {
-        return {
-          text: '',
-          ok: false,
-          error: 'Agent completion is disabled in standalone workbench mode.',
-        };
+      async complete(request) {
+        if (!record.manifest.permissions?.includes('agent.complete')) throw new Error('Plugin lacks agent.complete permission');
+        return completionAdapter.complete(request);
       },
     },
     ui: {
@@ -492,9 +509,8 @@ function createPluginPi(record) {
       },
     },
     shell: {
-      async openExternal(url) {
-        record.lastActions.push({ type: 'openExternal', url, at: Date.now() });
-        pushToast(record, `External URL requested: ${url}`, 'info');
+      async openExternal() {
+        throw new Error('Opening an external URL requires a browser-side user gesture in workbench mode');
       },
     },
     events: {
@@ -505,7 +521,7 @@ function createPluginPi(record) {
         record.events.off(event, fn);
       },
       emit(event, payload) {
-        record.events.emit(event, payload);
+        void dispatchPluginEvent(record, event, payload);
       },
     },
     services: {
@@ -524,58 +540,18 @@ function createPluginPi(record) {
     },
     fs: hostFs,
     net: {
-      async fetch(input, init) {
-        const isOptionsObj = input && typeof input === 'object' && !(input instanceof URL) && typeof input.url === 'string';
-        const url = isOptionsObj ? input.url : input;
-        const fetchInit = isOptionsObj
-          ? {
-              method: input.method || 'GET',
-              headers: input.headers,
-              body: input.body,
-              signal: input.timeoutMs ? AbortSignal.timeout(input.timeoutMs) : undefined,
-            }
-          : init;
-        const res = await globalThis.fetch(url, fetchInit);
-        if (!isOptionsObj) return res;
-        const bodyText = await res.text();
-        const headerObj = {};
-        res.headers.forEach((v, k) => {
-          headerObj[k.toLowerCase()] = v;
-        });
-        return {
-          ok: res.ok,
-          status: res.status,
-          statusText: res.statusText,
-          headers: headerObj,
-          bodyText,
-          text: async () => bodyText,
-          json: async () => JSON.parse(bodyText),
-        };
-      },
+      fetch(input, init) { return fetchForPlugin(record, input, init); },
     },
     models: {
-      async list() {
-        return [
-          { key: 'google/gemini-2.5-pro', id: 'gemini-2.5-pro', provider: 'google', name: 'Gemini 2.5 Pro' },
-          { key: 'anthropic/claude-3-7-sonnet', id: 'claude-3-7-sonnet', provider: 'anthropic', name: 'Claude 3.7 Sonnet' },
-          { key: 'openai/gpt-4.1', id: 'gpt-4.1', provider: 'openai', name: 'GPT-4.1' },
-        ];
-      },
+      async list() { return completionAdapter.models(); },
     },
     session: {
-      async list() {
-        return SAMPLE_SESSIONS.map((s) => ({ ...s }));
-      },
-      async get({ sessionId } = {}) {
-        return SAMPLE_SESSIONS.find((s) => s.sessionId === sessionId) || null;
-      },
-      async getActive() {
-        return { ...SAMPLE_SESSIONS[0] };
-      },
-      async listMessages({ sessionId, limit = 500 } = {}) {
-        const items = SAMPLE_MESSAGES[sessionId] || [];
-        return { items: items.slice(0, limit), nextCursor: null };
-      },
+      async list() { return sessionStore.list(); },
+      async get({ sessionId } = {}) { return sessionStore.get(sessionId); },
+      async getActive() { return sessionStore.getActive(); },
+      async listMessages(args) { return sessionStore.listMessages(args); },
+      async getLog({ sessionId } = {}) { return sessionStore.getLog(sessionId); },
+      async getLogStamp({ sessionId } = {}) { return sessionStore.getLogStamp(sessionId); },
     },
     usage: {
       async listTurns({ sessionId, fromMs, toMs, cursor, limit = 250 } = {}) {
@@ -590,35 +566,31 @@ function createPluginPi(record) {
       },
     },
     bus: {
-      publish(topic, payload) {
-        record.bus.emit(topic, payload);
-      },
+      publish(topic, payload) { return pluginBus.publish(record, topic, payload); },
+      subscribe(topic, handler) { return pluginBus.subscribe(record, topic, handler); },
     },
     browser: {
-      async navigate() {
-        return { ok: false, error: 'Browser automation requires PI-Desktop host.' };
+      async navigate(request) {
+        if (!record.manifest.permissions?.includes('browser.cdp')) throw new Error('Plugin lacks browser.cdp permission');
+        return browserAdapter.navigate(request);
       },
-      async cdp() {
-        return { ok: false, error: 'CDP requires PI-Desktop host.' };
+      async cdp(request) {
+        if (!record.manifest.permissions?.includes('browser.cdp')) throw new Error('Plugin lacks browser.cdp permission');
+        return browserAdapter.cdp(request);
       },
     },
     desktop: {
       async listOperations() {
-        return [
-          { id: 'agent/prompt', description: 'Send prompt text to a bound host session' },
-        ];
+        return completionAdapter.enabled && record.manifest.permissions?.includes('desktop.control')
+          ? [{ id: 'agent/prompt', description: 'Send a real model prompt to a workbench demo session (not native PI-Desktop)' }] : [];
       },
       async invoke(req = {}) {
-        const op = String(req?.operation || '');
-        const args = Array.isArray(req?.args) ? req.args : [];
-        if (op === 'agent/prompt') {
-          const payload = args[0] || {};
-          record.lastActions.push({ type: 'desktop.invoke', operation: op, payload, at: Date.now() });
-          const snippet = String(payload.content || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-          pushToast(record, `Sent to session ${String(payload.sessionId || '').slice(-8)}: ${snippet}`, 'info');
-          return { ok: true, accepted: true };
-        }
-        throw new Error(`Unsupported desktop operation: ${op}`);
+        if (!record.manifest.permissions?.includes('desktop.control')) throw new Error('Plugin lacks desktop.control permission');
+        if (req.operation !== 'agent/prompt') throw new Error('Unsupported desktop operation: ' + req.operation);
+        const result = await promptSession(req.args?.[0]);
+        record.lastActions.push({ type: 'desktop.invoke', operation: req.operation, sessionId: result.sessionId, at: Date.now() });
+        pushToast(record, 'Workbench model response received for session ' + result.sessionId, 'info');
+        return result;
       },
     },
   };
@@ -639,7 +611,6 @@ async function ensurePluginLoaded(record) {
     }
     try {
       await piStorage.run(record.pi, async () => {
-        fallbackPi = record.pi;
         const mod = require(mainPath);
         record.mod = mod;
         const loader = typeof mod.onLoad === 'function' ? mod.onLoad : typeof mod.activate === 'function' ? mod.activate : null;
@@ -749,9 +720,13 @@ app.get('/api/events', (req, res) => {
   };
   const onToast = (entry) => send('toast', entry);
   const onNavigate = (nav) => send('navigate', nav);
+  const onSession = (event) => send('session', event);
+  const onAppearance = (event) => send('appearance', event);
 
   hostEvents.on('toast', onToast);
   hostEvents.on('navigate', onNavigate);
+  hostEvents.on('session', onSession);
+  hostEvents.on('appearance', onAppearance);
   const heartbeat = setInterval(() => res.write(': ping\n\n'), 25_000);
   heartbeat.unref?.();
 
@@ -759,6 +734,8 @@ app.get('/api/events', (req, res) => {
     clearInterval(heartbeat);
     hostEvents.off('toast', onToast);
     hostEvents.off('navigate', onNavigate);
+    hostEvents.off('session', onSession);
+    hostEvents.off('appearance', onAppearance);
   });
 });
 
@@ -782,9 +759,29 @@ app.post('/api/appearance', (req, res) => {
     locale: hostState.locale,
   };
   for (const rec of plugins.values()) {
-    if (rec.loaded) rec.events.emit('appearance:changed', payload);
+    if (rec.loaded) void dispatchPluginEvent(rec, 'appearance:changed', payload);
   }
+  hostEvents.emit('appearance', payload);
   res.json(payload);
+});
+
+async function publishSessionEvent(event, payload) {
+  hostEvents.emit('session', { event, payload });
+  await Promise.all([...plugins.values()].filter((record) => record.loaded)
+    .map((record) => dispatchPluginEvent(record, event, payload)));
+}
+
+app.get('/api/sessions', (_req, res) => res.json({
+  sessions: sessionStore.list(), active: sessionStore.getActive(), source: 'workbench-demo',
+}));
+app.post('/api/sessions/activate', async (req, res) => {
+  try {
+    const { changed, session } = sessionStore.activate(req.body?.sessionId);
+    if (changed) await publishSessionEvent('session:activated', { ...session });
+    res.json({ ok: true, session, changed });
+  } catch (error) {
+    res.status(404).json({ ok: false, error: error.message });
+  }
 });
 
 // Ecosystem audit report
@@ -811,6 +808,9 @@ app.get('/api/plugins', (_req, res) => {
   });
   res.json({
     workspace: WORKSPACE_ROOT,
+    sessions: sessionStore.list(),
+    activeSessionId: sessionStore.getActive()?.sessionId || null,
+    capabilities: { mode: 'workbench-demo', completion: completionAdapter.enabled, browser: browserAdapter.enabled, nativeDesktop: false },
     appearance: { theme: hostState.theme, base: hostState.theme, locale: hostState.locale },
     plugins: list,
     toasts: hostState.toasts,
@@ -850,124 +850,21 @@ app.post('/api/plugins/:id/service', async (req, res) => {
   }
 });
 
-// Simulate before_agent_start, tool_call, and agent_end on a plugin's agentExtensions
+// Dry-run extension hooks in a fresh process with a disposable HOME and workspace.
 app.post('/api/plugins/:id/extension-test', async (req, res) => {
   const record = plugins.get(req.params.id);
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   const exts = Array.isArray(record.manifest.contributes?.agentExtensions) ? record.manifest.contributes.agentExtensions : [];
   if (!exts.length) return res.status(400).json({ ok: false, error: 'Plugin has no agentExtensions' });
-
-  const requestedHook = typeof req.body?.hook === 'string' ? req.body.hook : 'all';
-  const basePrompt = typeof req.body?.systemPrompt === 'string'
-    ? req.body.systemPrompt
-    : 'You are a helpful coding assistant.';
-  const simToolName = typeof req.body?.toolName === 'string' ? req.body.toolName : 'bash';
-  const simToolArgs = req.body?.toolArgs && typeof req.body.toolArgs === 'object'
-    ? req.body.toolArgs
-    : { command: 'echo hello' };
-  const simMessages = Array.isArray(req.body?.messages)
-    ? req.body.messages
-    : [
-        { role: 'user', content: 'Review repository architecture and update docs.' },
-        { role: 'assistant', content: 'Inspected modules and updated documentation cleanly.' },
-      ];
   const results = [];
-
   for (const rel of exts) {
-    const full = safeResolveInside(record.dir, rel);
-    if (!fs.existsSync(full)) {
-      results.push({ file: rel, error: 'Extension file missing' });
-      continue;
-    }
     try {
-      const hooks = new Map();
-      const mockExtPi = {
-        on(evt, fn) {
-          if (!hooks.has(evt)) hooks.set(evt, []);
-          hooks.get(evt).push(fn);
-        },
-        registerTool() {},
-        registerCommand() {},
-        sendMessage() {},
-      };
-      const prevSkillHubDir = process.env.PI_SKILL_HUB_DATA_DIR;
-      if (record.id === 'io.github.xideadev.skill-hub') {
-        process.env.PI_SKILL_HUB_DATA_DIR = record.dataDir;
-      }
-      try {
-        let mod;
-        if (full.endsWith('.mjs')) {
-          const urlMod = require('node:url');
-          const imported = await import(urlMod.pathToFileURL(full).href);
-          mod = imported.default || imported;
-        } else {
-          mod = require(full);
-          if (mod && typeof mod.default === 'function') mod = mod.default;
-        }
-        if (typeof mod === 'function') {
-          await mod(mockExtPi);
-        }
-
-        const extCtx = { cwd: WORKSPACE_ROOT, sessionId: SAMPLE_SESSIONS[0].sessionId };
-        const entry = {
-          file: rel,
-          eventsRegistered: [...hooks.keys()],
-        };
-
-        if (requestedHook === 'all' || requestedHook === 'before_agent_start') {
-          const handlers = hooks.get('before_agent_start') || [];
-          let output = null;
-          const promptSections = {};
-          for (const fn of handlers) {
-            const r = await fn(
-              { systemPrompt: basePrompt, promptSections, systemPromptOptions: { sections: promptSections } },
-              extCtx,
-            );
-            if (r !== undefined) output = r;
-          }
-          entry.beforeAgentStartResult = output;
-          entry.promptSections = promptSections;
-        }
-
-        if (requestedHook === 'all' || requestedHook === 'tool_call') {
-          const handlers = hooks.get('tool_call') || [];
-          const decisions = [];
-          for (const fn of handlers) {
-            const r = await fn(
-              { toolName: simToolName, input: simToolArgs, toolCallId: `sim-${Date.now()}` },
-              extCtx,
-            );
-            if (r !== undefined) decisions.push(r);
-          }
-          entry.toolCallResult = {
-            toolName: simToolName,
-            blocked: decisions.some((d) => Boolean(d && d.block)),
-            decisions,
-          };
-        }
-
-        if (requestedHook === 'all' || requestedHook === 'agent_end') {
-          const handlers = hooks.get('agent_end') || [];
-          const outputs = [];
-          for (const fn of handlers) {
-            const r = await fn({ messages: simMessages }, extCtx);
-            if (r !== undefined) outputs.push(r);
-          }
-          entry.agentEndResult = { invoked: handlers.length, outputs };
-        }
-
-        results.push(entry);
-      } finally {
-        if (record.id === 'io.github.xideadev.skill-hub') {
-          if (prevSkillHubDir === undefined) delete process.env.PI_SKILL_HUB_DATA_DIR;
-          else process.env.PI_SKILL_HUB_DATA_DIR = prevSkillHubDir;
-        }
-      }
-    } catch (err) {
-      results.push({ file: rel, error: err instanceof Error ? err.message : String(err) });
-    }
+      const full = safeResolveInside(record.dir, rel);
+      const result = await runExtensionSimulation(full, { ...req.body, sessionId: sessionStore.getActive()?.sessionId });
+      results.push({ file: rel, ...result });
+    } catch (error) { results.push({ file: rel, error: error.message }); }
   }
-  res.json({ ok: true, results });
+  res.json({ ok: results.every((result) => !result.error), isolated: true, results });
 });
 
 // Update plugin settings
@@ -976,8 +873,12 @@ app.post('/api/plugins/:id/settings', async (req, res) => {
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   await ensurePluginLoaded(record);
   const next = req.body && typeof req.body === 'object' ? req.body : {};
-  updatePluginSettings(record, next);
-  res.json({ ok: true, settings: record.settings, plugin: serializePlugin(record) });
+  try {
+    await record.pi.plugin.setSettings(next);
+    res.json({ ok: true, settings: record.settings, plugin: serializePlugin(record) });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'Could not persist plugin settings: ' + error.message });
+  }
 });
 
 // Execute a registered command
@@ -1010,7 +911,7 @@ app.post('/api/plugins/:id/tool', async (req, res) => {
     return res.status(404).json({ ok: false, error: `Tool ${toolName} is not registered` });
   }
   try {
-    const result = await piStorage.run(record.pi, () => tool.execute(args, { workspacePath: WORKSPACE_ROOT }));
+    const result = await piStorage.run(record.pi, () => tool.execute(args, { workspacePath: WORKSPACE_ROOT, sessionId: sessionStore.getActive()?.sessionId }));
     res.json({ ok: true, result, toasts: hostState.toasts });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1055,15 +956,15 @@ app.post('/api/plugins/:id/invoke', async (req, res) => {
         });
       case 'app.getLocale':
         return res.json(hostState.locale);
+      case 'session.getActive':
+        return res.json(sessionStore.getActive());
       case 'plugin.getSettings':
         return res.json({ ...record.settings });
       case 'plugin.setSettings':
         return res.json(updatePluginSettings(record, payload));
       case 'clipboard.writeText':
-        return res.json({ ok: true });
       case 'shell.openExternal':
-        pushToast(record, `Open URL: ${payload?.url || ''}`, 'info');
-        return res.json({ ok: true });
+        return res.status(501).json({ ok: false, error: 'Requires the browser-side bridge and a permitted user gesture' });
       case 'ui.showToast':
         pushToast(record, payload?.message || '', payload?.level || 'info');
         return res.json({ ok: true });
@@ -1119,14 +1020,7 @@ app.use('/plugins/:id', async (req, res, next) => {
   if (filePath.endsWith('.html') || filePath.endsWith('.htm')) {
     await ensurePluginLoaded(record);
     let html = fs.readFileSync(filePath, 'utf8');
-    // Relax restrictive CSP so injected same-origin `/__pi-bridge.js` fetch calls work cleanly
-    html = html.replace(/connect-src\s+'none'/gi, "connect-src 'self'");
-    html = html.replace(/(<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]+content=["'])([^"']+)(["'])/gi, (_m, p1, csp, p3) => {
-      if (!/connect-src/i.test(csp) && /default-src\s+'none'/i.test(csp)) {
-        return `${p1}${csp.replace(/;\s*$/, '')}; connect-src 'self'${p3}`;
-      }
-      return `${p1}${csp}${p3}`;
-    });
+    html = rewriteBridgeCsp(html);
     const bridgeTag = `<script src="/__pi-bridge.js?pluginId=${encodeURIComponent(record.id)}"></script>`;
     if (/<head[^>]*>/i.test(html)) {
       html = html.replace(/<head[^>]*>/i, (m) => `${m}\n  ${bridgeTag}`);
@@ -1140,7 +1034,13 @@ app.use('/plugins/:id', async (req, res, next) => {
   res.sendFile(filePath);
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`PI-Desktop Plugins Workbench listening on http://${HOST}:${PORT}`);
+const httpServer = app.listen(PORT, HOST, () => {
+  console.log(`PI-Desktop Plugins Workbench listening on http://${HOST}:${httpServer.address().port}`);
   console.log(`Discovered ${plugins.size} plugins in ${WORKSPACE_ROOT}`);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    void browserAdapter.close().finally(() => { httpServer.close(); process.exit(0); });
+  });
+}
