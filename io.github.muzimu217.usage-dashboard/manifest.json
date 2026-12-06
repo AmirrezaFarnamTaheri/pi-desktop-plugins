@@ -1,0 +1,50 @@
+{
+  "author": "muzimu217",
+  "categories": [
+    "productivity",
+    "developer-tools"
+  ],
+  "changelog": "Release 0.1.0: first release. Aggregates the full PI-Desktop usage history through the official pi.usage.listTurns contract (365-day windows walked backwards, cursor pagination, turnId dedupe) into a local dashboard: metric cards, 365-day heatmap, model donut, per-model trend lines, top sessions and streaks. Headline tokens are input + output; cache and reasoning tokens stay in a diagnostics line.",
+  "contributes": {
+    "commands": [
+      {
+        "category": "Productivity",
+        "id": "usageDashboard.open",
+        "keywords": [
+          "usage",
+          "tokens",
+          "stats",
+          "dashboard"
+        ],
+        "title": "Usage Dashboard: Open"
+      }
+    ]
+  },
+  "description": "Shows PI-Desktop usage as a 365-day heatmap, a model-share donut and daily trends, read through the official usage contract.",
+  "engines": {
+    "piDesktop": ">=0.14.3"
+  },
+  "i18n": {
+    "en": {
+      "name": "Usage Dashboard",
+      "description": "Shows PI-Desktop usage as a 365-day heatmap, a model-share donut and daily trends, read through the official usage contract.",
+      "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps at most an 8-character session id prefix; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files."
+    }
+  },
+  "id": "io.github.muzimu217.usage-dashboard",
+  "main": "main.js",
+  "name": "Usage Dashboard",
+  "permissions": [
+    "ui.panel",
+    "usage.read"
+  ],
+  "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps at most an 8-character session id prefix; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files.",
+  "schemaVersion": 1,
+  "ui": {
+    "height": 720,
+    "panel": "renderer/index.html",
+    "title": "Usage Dashboard",
+    "width": 960
+  },
+  "version": "0.1.0"
+}

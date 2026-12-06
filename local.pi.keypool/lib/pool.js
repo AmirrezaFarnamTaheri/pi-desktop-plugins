@@ -1,0 +1,654 @@
+"use strict";
+
+/**
+ * Key-pool rotation engine.
+ *
+ * Everything in this file is a pure function over a plain JSON object: no
+ * clock, no network, no filesystem. `now` is always injected so the rules can
+ * be tested against fixed timestamps instead of the wall clock.
+ *
+ * A pool holds the keys for one upstream provider and the bookkeeping needed to
+ * pick the next one:
+ *
+ *   { version, providerId, strategy, cursor, keys: [...] }
+ *
+ * Per key:
+ *
+ *   {
+ *     id, label, secret, weight, enabled, createdAt,
+ *     assignedCount, lastAssignedAt, lastUsedAt,
+ *     cooldownUntil, backoffLevel, lastOutcome,
+ *     quota: { limitRequests, remainingRequests, resetAt,
+ *              limitTokens, remainingTokens }
+ *   }
+ */
+
+const STRATEGIES = ["round_robin", "least_recently_used", "least_used", "weighted"];
+
+const MAX_KEYS_PER_PROVIDER = 50;
+const MIN_SECRET_LENGTH = 8;
+
+/** How many sessions may keep a pinned key before the oldest pin is dropped. */
+const MAX_AFFINITY_SESSIONS = 64;
+const MAX_SECRET_LENGTH = 8192;
+const MAX_LABEL_LENGTH = 80;
+const DEFAULT_WEIGHT = 1;
+const MAX_WEIGHT = 100;
+
+/** Cold-start cooldowns per failure class, before backoff is applied. */
+const BASE_COOLDOWN_MS = {
+  rate_limit: 60_000,
+  auth: 15 * 60_000,
+  quota: 60 * 60_000,
+  server: 10_000,
+  network: 15_000,
+  unknown: 30_000,
+};
+
+const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
+
+/**
+ * How often a key that has never been probed, or whose probe is older than
+ * `staleAfterMs`, is re-probed. Probes cost one cheap GET per key.
+ */
+const PROBE_STALE_MS = 10 * 60_000;
+const PROBE_MIN_INTERVAL_MS = 30_000;
+
+/* ------------------------------------------------------------------ helpers */
+
+function nowOr(now) {
+  const value = Number(now);
+  return Number.isFinite(value) && value > 0 ? value : Date.now();
+}
+
+function clamp(value, low, high) {
+  return value < low ? low : value > high ? high : value;
+}
+
+function emptyPool(providerId) {
+  return {
+    version: 1,
+    providerId: String(providerId || ""),
+    strategy: "round_robin",
+    cursor: null,
+    // Ids are never reused: a removed key's id may still appear in the host's
+    // provider row or in an open panel, and recycling it would silently point
+    // that stale reference at a different key.
+    nextId: 1,
+    keys: [],
+  };
+}
+
+/**
+ * Redact a secret for display. Never returns the raw value, and the star run is
+ * a fixed width so the mask cannot be used to narrow a guess either.
+ */
+function maskSecret(secret) {
+  const value = String(secret || "");
+  if (!value) return "";
+  // A prefix and a suffix only make sense when a middle is left to hide. Under 16
+  // characters the two slices overlap, so a 9-character key would show 7 of its 9
+  // characters under a mask that claims to hide the middle. Short keys are masked
+  // whole, at the same fixed width.
+  if (value.length < 16) return "*".repeat(15);
+  return `${value.slice(0, 3)}${"*".repeat(8)}${value.slice(-4)}`;
+}
+
+function emptyQuota() {
+  return {
+    limitRequests: null,
+    remainingRequests: null,
+    resetAt: null,
+    limitTokens: null,
+    remainingTokens: null,
+  };
+}
+
+function normalizeQuota(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  // Absent is not zero: Number(null) === 0, which would invent an empty budget for a
+  // key nobody has probed yet.
+  const num = (value) =>
+    value === null || value === undefined || value === ""
+      ? null
+      : Number.isFinite(Number(value)) && Number(value) >= 0
+        ? Number(value)
+        : null;
+  return {
+    limitRequests: num(source.limitRequests),
+    remainingRequests: num(source.remainingRequests),
+    resetAt: num(source.resetAt),
+    limitTokens: num(source.limitTokens),
+    remainingTokens: num(source.remainingTokens),
+  };
+}
+
+/* ------------------------------------------------------------- pool shaping */
+
+function normalizeKey(raw, index) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const createdAt = Number(source.createdAt);
+  return {
+    id: typeof source.id === "string" && source.id ? source.id : `k${index + 1}`,
+    label: typeof source.label === "string" ? source.label.slice(0, MAX_LABEL_LENGTH) : "",
+    secret: typeof source.secret === "string" ? source.secret : "",
+    weight: Number.isFinite(Number(source.weight))
+      ? clamp(Math.round(Number(source.weight)), 1, MAX_WEIGHT)
+      : DEFAULT_WEIGHT,
+    enabled: source.enabled !== false,
+    createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : 0,
+    assignedCount: Math.max(0, Math.floor(Number(source.assignedCount) || 0)),
+    lastAssignedAt: Number(source.lastAssignedAt) > 0 ? Number(source.lastAssignedAt) : null,
+    lastUsedAt: Number(source.lastUsedAt) > 0 ? Number(source.lastUsedAt) : null,
+    cooldownUntil: Number(source.cooldownUntil) > 0 ? Number(source.cooldownUntil) : 0,
+    backoffLevel: Math.max(0, Math.floor(Number(source.backoffLevel) || 0)),
+    lastOutcome: source.lastOutcome && typeof source.lastOutcome === "object" ? source.lastOutcome : null,
+    quota: normalizeQuota(source.quota),
+  };
+}
+
+/** Coerce anything read off disk into a shape the engine can trust. */
+/**
+ * Keep only affinity entries that still point at a surviving key, bounded so a
+ * long-lived pool file cannot grow without limit.
+ */
+function normalizeAffinity(raw, keys) {
+  if (!raw || typeof raw !== "object") return {};
+  const known = new Set(keys.map((key) => key.id));
+  const out = {};
+  const entries = Object.entries(raw).filter(([session, keyId]) => typeof session === "string" && session && known.has(keyId));
+  // Newest last: keep the tail when trimming.
+  for (const [session, keyId] of entries.slice(-MAX_AFFINITY_SESSIONS)) out[session] = keyId;
+  return out;
+}
+
+function normalizePool(raw, providerId) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const keys = Array.isArray(source.keys) ? source.keys.slice(0, MAX_KEYS_PER_PROVIDER) : [];
+  const strategy = STRATEGIES.includes(source.strategy) ? source.strategy : "round_robin";
+  const normalised = keys.map(normalizeKey);
+  // The id counter survives removals; recover it from the stored value, or from
+  // the highest surviving id for a pool written before the counter existed.
+  let highest = 1;
+  for (const key of normalised) {
+    const match = /^k(\d+)$/.exec(key.id);
+    if (match) highest = Math.max(highest, Number(match[1]) + 1);
+  }
+  const stored = Number(source.nextId);
+  const nextId = Number.isFinite(stored) && stored > 0 ? Math.max(Math.floor(stored), highest) : highest;
+  return {
+    version: 1,
+    providerId: String(source.providerId || providerId || ""),
+    strategy,
+    cursor: typeof source.cursor === "string" && source.cursor ? source.cursor : null,
+    nextId,
+    // sessionId → keyId, so a conversation keeps its key across restarts.
+    affinity: normalizeAffinity(source.affinity, normalised),
+    keys: normalised,
+  };
+}
+
+function nextKeyId(pool) {
+  const stored = Number(pool.nextId);
+  if (Number.isFinite(stored) && stored > 0) return `k${Math.floor(stored)}`;
+  let highest = 0;
+  for (const key of pool.keys) {
+    const match = /^k(\d+)$/.exec(key.id);
+    if (match) highest = Math.max(highest, Number(match[1]));
+  }
+  return `k${highest + 1}`;
+}
+
+/** Most keys one paste may carry; the pool caps at 50 anyway. */
+const MAX_BATCH_KEYS = 50;
+
+/**
+ * Split a pasted batch into individual keys.
+ *
+ * One key per line is the obvious format, but a comma-separated list is what
+ * people copy out of a spreadsheet or a chat message, so both are accepted —
+ * plus semicolons, because that is what a Windows clipboard run often produces.
+ * Any run of whitespace separates too: a valid API key is a single token, so a
+ * space inside one is always a paste artefact, never part of the credential.
+ *
+ * Duplicates inside the batch are dropped and counted, so the caller can report
+ * "4 added, 1 ignored (repeated)". Duplicates against the pool are left to
+ * `addKey`, which produces the better message.
+ *
+ * @returns {{secrets: string[], duplicates: number, truncated: boolean}}
+ */
+function parseKeyBatch(text) {
+  const raw = typeof text === "string" ? text : "";
+  const secrets = [];
+  const seen = new Set();
+  let duplicates = 0;
+  let truncated = false;
+  for (const piece of raw.split(/[\s,;]+/)) {
+    const secret = piece.trim();
+    if (!secret) continue;
+    if (seen.has(secret)) {
+      duplicates += 1;
+      continue;
+    }
+    if (secrets.length >= MAX_BATCH_KEYS) {
+      truncated = true;
+      break;
+    }
+    seen.add(secret);
+    secrets.push(secret);
+  }
+  return { secrets, duplicates, truncated };
+}
+
+/**
+ * Validate and append a key. Throws a plain Error with a message meant for the
+ * UI: the panel shows it verbatim next to the form.
+ */
+function addKey(pool, input, now) {
+  const source = input && typeof input === "object" ? input : {};
+  const secret = typeof source.secret === "string" ? source.secret.trim() : "";
+  if (secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`A key must be at least ${MIN_SECRET_LENGTH} characters.`);
+  }
+  if (secret.length > MAX_SECRET_LENGTH) {
+    throw new Error(`A key must be at most ${MAX_SECRET_LENGTH} characters.`);
+  }
+  if (pool.keys.length >= MAX_KEYS_PER_PROVIDER) {
+    throw new Error(`This provider already holds ${MAX_KEYS_PER_PROVIDER} keys.`);
+  }
+  const duplicate = pool.keys.find((key) => key.secret === secret);
+  if (duplicate) {
+    throw new Error(`That key is already in the pool as "${duplicate.label || duplicate.id}".`);
+  }
+  const label = typeof source.label === "string" ? source.label.trim().slice(0, MAX_LABEL_LENGTH) : "";
+  const key = normalizeKey(
+    {
+      id: nextKeyId(pool),
+      label: label || `key ${pool.keys.length + 1}`,
+      secret,
+      weight: source.weight,
+      enabled: source.enabled !== false,
+      createdAt: nowOr(now),
+    },
+    0,
+  );
+  pool.keys.push(key);
+  const numeric = Number(String(key.id).slice(1));
+  if (Number.isFinite(numeric)) {
+    pool.nextId = Math.max(Number(pool.nextId) || 1, numeric + 1);
+  }
+  return key;
+}
+
+function findKey(pool, keyId) {
+  return pool.keys.find((key) => key.id === String(keyId)) || null;
+}
+
+function updateKey(pool, keyId, patch, now) {
+  const key = findKey(pool, keyId);
+  if (!key) throw new Error(`Unknown key: ${keyId}`);
+  const source = patch && typeof patch === "object" ? patch : {};
+  if (typeof source.label === "string") key.label = source.label.trim().slice(0, MAX_LABEL_LENGTH);
+  if (typeof source.secret === "string" && source.secret.trim()) {
+    const replacement = source.secret.trim();
+    if (replacement.length < MIN_SECRET_LENGTH) {
+      throw new Error(`A key needs at least ${MIN_SECRET_LENGTH} characters.`);
+    }
+    if (replacement.length > MAX_SECRET_LENGTH) throw new Error("That key is too long.");
+    key.secret = replacement;
+    // The old penalty described the old credential.
+    key.cooldownUntil = 0;
+    key.backoffLevel = 0;
+    key.lastOutcome = null;
+    key.quota = emptyQuota();
+  }
+  if (Number.isFinite(Number(source.weight))) {
+    key.weight = clamp(Math.round(Number(source.weight)), 1, MAX_WEIGHT);
+  }
+  if (typeof source.enabled === "boolean") {
+    key.enabled = source.enabled;
+    // Re-enabling is an explicit operator decision: clear the penalty so the
+    // key actually gets tried again instead of sitting out its old cooldown.
+    if (source.enabled) {
+      key.cooldownUntil = 0;
+      key.backoffLevel = 0;
+    }
+  }
+  if (source.resetCooldown === true) {
+    key.cooldownUntil = 0;
+    key.backoffLevel = 0;
+    key.lastOutcome = null;
+  }
+  if (source.resetCounters === true) {
+    key.assignedCount = 0;
+    key.lastAssignedAt = null;
+    key.lastUsedAt = null;
+    key.quota = emptyQuota();
+  }
+  key.updatedAt = nowOr(now);
+  return key;
+}
+
+function removeKey(pool, keyId) {
+  const index = pool.keys.findIndex((key) => key.id === String(keyId));
+  if (index === -1) throw new Error(`Unknown key: ${keyId}`);
+  const [removed] = pool.keys.splice(index, 1);
+  if (pool.cursor === removed.id) pool.cursor = null;
+  return removed;
+}
+
+/* -------------------------------------------------------------- eligibility */
+
+function quotaExhausted(key, now) {
+  const quota = key.quota;
+  if (quota.remainingRequests === null || quota.remainingRequests > 0) return false;
+  // A zero remaining count without a reset time is not actionable; treat it as
+  // informational instead of permanently benching the key.
+  if (quota.resetAt === null) return false;
+  return quota.resetAt > now;
+}
+
+function isCoolingDown(key, now) {
+  return key.cooldownUntil > now;
+}
+
+function isEligible(key, now) {
+  return key.enabled && !isCoolingDown(key, now) && !quotaExhausted(key, now);
+}
+
+/* ---------------------------------------------------------------- selection */
+
+function scoreLeastRecentlyUsed(key) {
+  return key.lastUsedAt === null ? -1 : key.lastUsedAt;
+}
+
+function scoreLeastUsed(key) {
+  return key.assignedCount;
+}
+
+function pickRoundRobin(pool, candidates) {
+  const ordered = [...candidates].sort(
+    (left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id),
+  );
+  if (!pool.cursor) return ordered[0];
+  const index = ordered.findIndex((key) => key.id === pool.cursor);
+  if (index === -1) return ordered[0];
+  return ordered[(index + 1) % ordered.length];
+}
+
+function pickLowestScore(candidates, score) {
+  let best = candidates[0];
+  let bestScore = score(best);
+  for (const key of candidates.slice(1)) {
+    const value = score(key);
+    if (value !== bestScore) {
+      if (value < bestScore) {
+        best = key;
+        bestScore = value;
+      }
+      continue;
+    }
+    // Stable tie-break so the same pool always resolves the same way.
+    if (key.id < best.id) best = key;
+  }
+  return best;
+}
+
+function pickWeighted(candidates, random) {
+  const total = candidates.reduce((sum, key) => sum + key.weight, 0);
+  if (total <= 0) return candidates[0];
+  let ticket = random() * total;
+  for (const key of candidates) {
+    ticket -= key.weight;
+    if (ticket <= 0) return key;
+  }
+  return candidates[candidates.length - 1];
+}
+
+/**
+ * Choose the key the next request should use.
+ *
+ * Returns `{ key, degraded, reason }`. `key` is null only when the provider has
+ * no enabled key at all. When every enabled key is benched the pool returns the
+ * one that recovers soonest and flags `degraded`: refusing to hand back a key
+ * would turn a recoverable 429 into a hard authentication failure, and this
+ * plugin's own probe may simply be wrong.
+ */
+function selectKey(pool, now, options) {
+  const at = nowOr(now);
+  const settings = options && typeof options === "object" ? options : {};
+  const random = typeof settings.random === "function" ? settings.random : Math.random;
+
+  const enabled = pool.keys.filter((key) => key.enabled);
+  if (enabled.length === 0) return { key: null, degraded: false, reason: "no_keys" };
+
+  const eligible = enabled.filter((key) => isEligible(key, at));
+  if (eligible.length === 0) {
+    const soonest = [...enabled].sort(
+      (left, right) => left.cooldownUntil - right.cooldownUntil || left.id.localeCompare(right.id),
+    )[0];
+    return { key: soonest, degraded: true, reason: "all_benched" };
+  }
+
+  let chosen;
+  switch (pool.strategy) {
+    case "least_recently_used":
+      chosen = pickLowestScore(eligible, scoreLeastRecentlyUsed);
+      break;
+    case "least_used":
+      chosen = pickLowestScore(eligible, scoreLeastUsed);
+      break;
+    case "weighted":
+      chosen = pickWeighted(eligible, random);
+      break;
+    case "round_robin":
+    default:
+      chosen = pickRoundRobin(pool, eligible);
+      break;
+  }
+  const reason = eligible.length === 1 ? "only_eligible" : pool.strategy;
+  return { key: chosen, degraded: false, reason };
+}
+
+/** Record that `key` was handed to the host for one request. */
+function noteAssign(pool, keyId, now) {
+  const key = findKey(pool, keyId);
+  if (!key) return null;
+  const at = nowOr(now);
+  key.assignedCount += 1;
+  key.lastAssignedAt = at;
+  key.lastUsedAt = at;
+  if (pool.strategy === "round_robin") pool.cursor = key.id;
+  return key;
+}
+
+/* ------------------------------------------------------- outcome accounting */
+
+function classifyStatus(status) {
+  const code = Number(status);
+  if (!Number.isFinite(code) || code <= 0) return "network";
+  if (code === 429) return "rate_limit";
+  // lib/probe.js remaps an `insufficient_quota` 429 to 402 precisely so it lands in
+  // the quota class. Without this the remap fell into `unknown`, and an
+  // out-of-credit key was benched for 30s instead of the documented hour.
+  if (code === 402) return "quota";
+  if (code === 401 || code === 403) return "auth";
+  if (code >= 500) return "server";
+  return "unknown";
+}
+
+/**
+ * Record the outcome of a probe (or an operator-reported failure) against a
+ * key: extend its cooldown with exponential backoff, or clear the penalty on
+ * success and adopt whatever quota the response advertised.
+ */
+function noteResult(pool, keyId, result, now) {
+  const key = findKey(pool, keyId);
+  if (!key) throw new Error(`Unknown key: ${keyId}`);
+  const at = nowOr(now);
+  const source = result && typeof result === "object" ? result : {};
+  const status = Number(source.status);
+  const ok = source.ok === true;
+
+  key.lastUsedAt = key.lastUsedAt || null;
+  key.lastOutcome = {
+    at,
+    ok,
+    status: Number.isFinite(status) ? status : null,
+    kind: ok ? "ok" : classifyStatus(status),
+    message: typeof source.message === "string" ? source.message.slice(0, 300) : "",
+  };
+
+  if (source.quota && typeof source.quota === "object") {
+    key.quota = normalizeQuota({ ...key.quota, ...source.quota });
+  }
+
+  if (ok) {
+    key.backoffLevel = 0;
+    key.cooldownUntil = 0;
+    return key;
+  }
+
+  const kind = classifyStatus(status);
+  const base = BASE_COOLDOWN_MS[kind] || BASE_COOLDOWN_MS.unknown;
+  const hinted = Number(source.retryAfterMs);
+  key.backoffLevel = Math.min(8, key.backoffLevel + 1);
+  // The advertised retry window wins over the local guess, but the exponential
+  // floor still applies so a server that keeps saying "retry in 1s" cannot
+  // pin the pool into a hot retry loop.
+  const backoff = base * 2 ** (key.backoffLevel - 1);
+  const penalty = Number.isFinite(hinted) && hinted > 0 ? Math.max(hinted, backoff) : backoff;
+  key.cooldownUntil = at + clamp(penalty, 1_000, MAX_COOLDOWN_MS);
+  if (kind === "auth") {
+    // An auth failure will not heal by waiting a few seconds: hold it until an
+    // operator re-probes or re-enables the key.
+    key.cooldownUntil = at + clamp(Math.max(penalty, BASE_COOLDOWN_MS.auth), 1_000, MAX_COOLDOWN_MS);
+  }
+  if (source.disable === true) key.enabled = false;
+  return key;
+}
+
+/* ---------------------------------------------------------------- reporting */
+
+/** Statuses that mean the credential itself was rejected, not merely throttled. */
+const DEAD_STATUSES = new Set([401, 403]);
+
+/**
+ * Traffic-light health for one key, which is what the panel and the dock paint.
+ *
+ *   ok       — the key can serve a request right now
+ *   cooldown — temporarily benched (429 / quota / backoff); it recovers on its own
+ *   dead     — the provider rejected the credential, or the operator turned it off;
+ *              it will not recover without a new key or a manual re-enable
+ */
+function keyHealth(key, state, now) {
+  if (!key || key.enabled === false) return "dead";
+  const status = key.lastOutcome && Number(key.lastOutcome.status);
+  if (Number.isFinite(status) && DEAD_STATUSES.has(status)) return "dead";
+  if (state === "cooldown" || state === "exhausted") return "cooldown";
+  return "ok";
+}
+
+/**
+ * The read model for the panel and the agent tool. Secrets are always masked;
+ * nothing here can leak a raw key.
+ */
+function poolView(pool, now) {
+  const at = nowOr(now);
+  const rows = pool.keys.map((key) => {
+    const state = !key.enabled
+      ? "disabled"
+      : isCoolingDown(key, at)
+        ? "cooldown"
+        : quotaExhausted(key, at)
+          ? "exhausted"
+          : "ready";
+    return {
+      id: key.id,
+      label: key.label,
+      masked: maskSecret(key.secret),
+      weight: key.weight,
+      enabled: key.enabled,
+      state,
+      health: keyHealth(key, state, at),
+      cooldownMs: Math.max(0, key.cooldownUntil - at),
+      cooldownUntil: key.cooldownUntil || null,
+      backoffLevel: key.backoffLevel,
+      assignedCount: key.assignedCount,
+      lastUsedAt: key.lastUsedAt,
+      lastOutcome: key.lastOutcome,
+      quota: { ...key.quota },
+      remainingShare:
+        key.quota.limitRequests && key.quota.remainingRequests !== null
+          ? Math.round((key.quota.remainingRequests / key.quota.limitRequests) * 100)
+          : null,
+    };
+  });
+
+  const ready = rows.filter((row) => row.state === "ready").length;
+  const nextRecoveryAt = rows
+    .filter((row) => row.state === "cooldown" || row.state === "exhausted")
+    .reduce((soonest, row) => {
+      const candidate = row.quota.resetAt && row.state === "exhausted" ? row.quota.resetAt : row.cooldownUntil;
+      if (!candidate) return soonest;
+      return soonest === null ? candidate : Math.min(soonest, candidate);
+    }, null);
+
+  const health = {
+    ok: rows.filter((row) => row.health === "ok").length,
+    cooldown: rows.filter((row) => row.health === "cooldown").length,
+    dead: rows.filter((row) => row.health === "dead").length,
+  };
+
+  return {
+    providerId: pool.providerId,
+    strategy: pool.strategy,
+    total: rows.length,
+    ready,
+    benched: rows.length - ready,
+    health,
+    nextRecoveryAt,
+    keys: rows,
+  };
+}
+
+function isStrategy(value) {
+  return STRATEGIES.includes(value);
+}
+
+module.exports = {
+  STRATEGIES,
+  BASE_COOLDOWN_MS,
+  MAX_KEYS_PER_PROVIDER,
+  MAX_COOLDOWN_MS,
+  PROBE_STALE_MS,
+  PROBE_MIN_INTERVAL_MS,
+  MIN_SECRET_LENGTH,
+  MAX_SECRET_LENGTH,
+  MAX_LABEL_LENGTH,
+  MAX_WEIGHT,
+  DEFAULT_WEIGHT,
+  emptyPool,
+  emptyQuota,
+  normalizePool,
+  normalizeKey,
+  normalizeQuota,
+  addKey,
+  parseKeyBatch,
+  MAX_BATCH_KEYS,
+  updateKey,
+  removeKey,
+  findKey,
+  maskSecret,
+  isEligible,
+  isCoolingDown,
+  quotaExhausted,
+  selectKey,
+  noteAssign,
+  noteResult,
+  classifyStatus,
+  keyHealth,
+  poolView,
+  isStrategy,
+  clamp,
+};

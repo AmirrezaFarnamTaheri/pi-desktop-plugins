@@ -1,0 +1,128 @@
+{
+  "activationEvents": [
+    "onStartup",
+    "onCommand:quota.open"
+  ],
+  "author": "czp0312",
+  "categories": [
+    "productivity"
+  ],
+  "changelog": "Release 0.4.2: account notes removed; the account name now comes from the detected identity (ChatGPT uses the profile claim name, Claude reads /api/oauth/profile) and the email is shown as a chip on the card.",
+  "contributes": {
+    "commands": [
+      {
+        "category": "Subscription",
+        "id": "quota.open",
+        "keywords": [
+          "quota",
+          "usage",
+          "limit",
+          "claude",
+          "chatgpt",
+          "copilot",
+          "openrouter"
+        ],
+        "title": "Subscription Quotas: Open Panel"
+      }
+    ],
+    "settings": [
+      {
+        "default": true,
+        "description": "Reads Claude Code / Codex / Copilot credential files as a fallback. When this is off, the plugin's own OAuth and manual-token accounts are still queried. No CLI installation is needed; sign in per account in the panel.",
+        "key": "autoDetect",
+        "title": "Discover CLI / editor accounts automatically",
+        "type": "boolean"
+      },
+      {
+        "default": false,
+        "description": "Renders built-in sample accounts only, to preview the interface.",
+        "key": "demoMode",
+        "title": "Demo data (no network)",
+        "type": "boolean"
+      },
+      {
+        "default": 300,
+        "description": "How often the panel polls for new data while it is open; minimum 30 seconds.",
+        "key": "refreshSeconds",
+        "title": "Auto-refresh interval (seconds)",
+        "type": "number"
+      },
+      {
+        "default": {},
+        "description": "Vendor id to token, for example {\"openrouter\":\"sk-or-...\",\"anthropic\":\"...\",\"openai-codex\":\"...\",\"github-copilot\":\"...\",\"kimi-coding\":\"...\"}.",
+        "key": "credentials",
+        "title": "Manual tokens (JSON object)",
+        "type": "json"
+      },
+      {
+        "default": [],
+        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, token?, headers?, windows?: [{ path, period?, usedField?, resetField?, minutesField? }] }.",
+        "key": "sources",
+        "title": "Custom quota sources (JSON array)",
+        "type": "json"
+      },
+      {
+        "default": [],
+        "description": "Fill windows by hand: { id, label, plan?, windows: [{ period, label?, used?, limit?, unit?, usedPercent?, resetsAt? }] }; period takes session, weekly or monthly.",
+        "key": "accounts",
+        "title": "Manual quota (JSON array, offline)",
+        "type": "json"
+      }
+    ],
+    "views": [
+      {
+        "entry": "views/quota.html",
+        "icon": "target",
+        "id": "quota",
+        "order": 25,
+        "title": "Subscription Quotas"
+      }
+    ]
+  },
+  "description": "Shows the remaining quota of your subscription accounts in the work panel — Anthropic (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter and more — as 5-hour, weekly, monthly and balance windows with remaining percentage, reset countdown and a progress bar. Only accounts signed in on this machine are shown.",
+  "engines": {
+    "piDesktop": ">=0.9.0"
+  },
+  "homepage": "https://github.com/czp0312/pi-desktop-quota-visualizer#readme",
+  "i18n": {
+    "en": {
+      "name": "Subscription Quotas",
+      "description": "Visualize the remaining quota of your subscription accounts in the work panel — Anthropic (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter and more — as 5-hour / weekly / monthly / credit windows with remaining percentage, reset countdown and a progress bar (green = remaining, grey = used). Only accounts signed in on this machine are shown.",
+      "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist; shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
+    }
+  },
+  "id": "io.github.czp0312.subscription-quota",
+  "license": "MIT",
+  "main": "main.js",
+  "name": "Subscription Quotas",
+  "net": {
+    "domains": [
+      "auth.openai.com",
+      "platform.claude.com",
+      "github.com",
+      "api.anthropic.com",
+      "chatgpt.com",
+      "api.github.com",
+      "openrouter.ai",
+      "api.kimi.com",
+      "api.meta.ai",
+      "radius.pi.dev",
+      "api.x.ai"
+    ]
+  },
+  "permissions": [
+    "ui.view",
+    "ui.panel",
+    "net.fetch",
+    "shell.openExternal"
+  ],
+  "safetyNotes": "Plugin OAuth accounts and manual tokens are listed separately, with CLI discovery only as a fallback. Priority and recommendations are for manual switching and never control the host conversation. It does not read the PI-Desktop key store. OAuth tokens are encrypted with Node fs into this plugin's data directory (quota-oauth.enc); the local key (quota-oauth.key) sits beside it and relies on filesystem permissions rather than a system keychain. While signing in it listens only on 127.0.0.1:1455/53692 and closes on timeout or completion. Tokens are never logged or sent to the view; network access goes through the net.fetch allowlist and shell.openExternal only opens the provider's authorisation page. Account email and username come from local OAuth token parsing, same-origin provider endpoints and quota responses.",
+  "schemaVersion": 1,
+  "ui": {
+    "height": 680,
+    "panel": "views/quota.html",
+    "title": "Subscription Quotas",
+    "width": 540
+  },
+  "version": "0.4.2"
+}

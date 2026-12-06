@@ -1,0 +1,1080 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="pi-plugin-chrome" content="v3" />
+    <title>Skill Hub</title>
+    <style>
+      /*
+       * Skill Hub panel.
+       *
+       * Sizes for the host's default 440x760 window and for the narrow sidebar
+       * view: one column, sticky chrome, the list scrolls. Colours are derived
+       * from the host's Canvas/CanvasText so the panel follows its theme without
+       * a second stylesheet, and one accent carries every active state.
+       */
+      :root {
+        color-scheme: light dark;
+
+        --bg: Canvas;
+        --text: CanvasText;
+        --text-dim: color-mix(in srgb, CanvasText 62%, transparent);
+        --text-faint: color-mix(in srgb, CanvasText 45%, transparent);
+        --line: color-mix(in srgb, CanvasText 14%, transparent);
+        --line-strong: color-mix(in srgb, CanvasText 26%, transparent);
+        --surface: color-mix(in srgb, CanvasText 4%, transparent);
+        --surface-hover: color-mix(in srgb, CanvasText 8%, transparent);
+        --accent: #2563eb;
+        --accent-text: #ffffff;
+        --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+        --warn: #b45309;
+        --danger: #b91c1c;
+        --radius: 8px;
+        --gap: 10px;
+
+        font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --accent: #6f92ff;
+          --accent-text: #0d0d10;
+          --warn: #e8bd6a;
+          --danger: #ff8f8f;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        height: 100%;
+      }
+
+      body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        padding-top: var(--pi-plugin-titlebar-height, 0px);
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        padding: 0;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      /* ------------------------------------------------------------------ bar */
+
+      .bar {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 14px 10px;
+      }
+
+      .bar h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .summary {
+        color: var(--text-faint);
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+        margin-left: 2px;
+      }
+
+      .bar-actions {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .btn {
+        appearance: none;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--line-strong);
+        background: transparent;
+        color: var(--text);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .btn:hover {
+        background: var(--surface-hover);
+      }
+
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-text);
+      }
+
+      .btn-primary:hover {
+        background: color-mix(in srgb, var(--accent) 88%, var(--text));
+      }
+
+      .btn-quiet {
+        border-color: transparent;
+        color: var(--text-dim);
+      }
+
+      .btn-danger {
+        border-color: var(--line-strong);
+        color: var(--danger);
+      }
+
+      .icon-btn {
+        appearance: none;
+        width: 26px;
+        height: 26px;
+        display: grid;
+        place-items: center;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text-dim);
+        font: inherit;
+        font-size: 14px;
+        line-height: 1;
+        cursor: pointer;
+      }
+
+      .icon-btn:hover {
+        background: var(--surface-hover);
+        color: var(--text);
+      }
+
+      /* -------------------------------------------------------------- toolbar */
+
+      .toolbar {
+        flex: 0 0 auto;
+        display: grid;
+        gap: 8px;
+        padding: 0 14px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 0 9px;
+        border: 1px solid var(--line-strong);
+        border-radius: 6px;
+        background: var(--surface);
+      }
+
+      .search:focus-within {
+        border-color: var(--accent);
+      }
+
+      .search svg {
+        flex: 0 0 auto;
+        color: var(--text-faint);
+      }
+
+      .search input {
+        flex: 1 1 auto;
+        min-width: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-size: 12.5px;
+        padding: 6px 0;
+      }
+
+      .search input:focus {
+        outline: none;
+      }
+
+      .search input::placeholder {
+        color: var(--text-faint);
+      }
+
+      .segments {
+        display: flex;
+        gap: 4px;
+      }
+
+      .segment {
+        appearance: none;
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text-dim);
+        cursor: pointer;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .segment:hover {
+        background: var(--surface-hover);
+        color: var(--text);
+      }
+
+      .segment[aria-selected="true"] {
+        background: var(--accent-soft);
+        border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+        color: var(--accent);
+        font-weight: 550;
+      }
+
+      /* --------------------------------------------------------------- editor */
+
+      .sheet {
+        flex: 0 0 auto;
+        max-height: 62%;
+        overflow-y: auto;
+        padding: 12px 14px 14px;
+        border-bottom: 1px solid var(--line);
+        background: var(--surface);
+      }
+
+      .sheet[hidden] {
+        display: none;
+      }
+
+      .sheet-head {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+
+      .sheet-head h2 {
+        margin: 0;
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+
+      .sheet-head .spacer {
+        flex: 1 1 auto;
+      }
+
+      .sheet-head .dirty {
+        color: var(--warn);
+        font-size: 11.5px;
+      }
+
+      .field {
+        display: grid;
+        gap: 4px;
+        margin-bottom: 9px;
+      }
+
+      .field > label {
+        font-size: 11px;
+        color: var(--text-dim);
+        font-weight: 500;
+      }
+
+      .field > .hint {
+        font-size: 11px;
+        color: var(--text-faint);
+      }
+
+      .field-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: var(--gap);
+      }
+
+      input[type="text"],
+      select,
+      textarea {
+        width: 100%;
+        font: inherit;
+        font-size: 12.5px;
+        color: inherit;
+        background: var(--bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+
+      textarea {
+        resize: vertical;
+        min-height: 120px;
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      input[readonly] {
+        color: var(--text-dim);
+        background: var(--surface);
+      }
+
+      .sheet-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 12px;
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+      }
+
+      .sheet-actions .spacer {
+        flex: 1 1 auto;
+      }
+
+      /* ----------------------------------------------------------------- list */
+
+      .list {
+        flex: 1 1 auto;
+        margin: 0;
+        padding: 4px 0 20px;
+        list-style: none;
+        overflow-y: auto;
+        min-height: 0;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 2px 10px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .row:hover {
+        background: var(--surface);
+      }
+
+      .row.is-off .name,
+      .row.is-off .desc {
+        color: var(--text-faint);
+      }
+
+      .name {
+        appearance: none;
+        border: 0;
+        background: none;
+        padding: 0;
+        font: inherit;
+        font-weight: 550;
+        color: inherit;
+        text-align: left;
+        cursor: pointer;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .name:hover {
+        color: var(--accent);
+      }
+
+      .chips {
+        grid-column: 1 / -1;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 3px;
+      }
+
+      .chip {
+        padding: 0 6px;
+        border-radius: 999px;
+        border: 1px solid var(--line-strong);
+        color: var(--text-dim);
+        font-size: 10.5px;
+        line-height: 1.6;
+        white-space: nowrap;
+      }
+
+      .chip.scope-project {
+        color: var(--accent);
+        border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+      }
+
+      .chip.always-on {
+        color: var(--warn);
+        border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+      }
+
+      .desc {
+        grid-column: 1 / -1;
+        margin: 3px 0 0;
+        color: var(--text-dim);
+        font-size: 12px;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+
+      .switch {
+        align-self: start;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--text-faint);
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .switch input {
+        margin: 0;
+        width: 14px;
+        height: 14px;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+
+      .empty {
+        flex: 1 1 auto;
+        margin: 0;
+        padding: 28px 20px;
+        text-align: center;
+        color: var(--text-dim);
+      }
+
+      .empty strong {
+        display: block;
+        color: var(--text);
+        font-weight: 550;
+        margin-bottom: 4px;
+      }
+
+      .empty .btn {
+        margin-top: 10px;
+      }
+
+      /* ---------------------------------------------------------------- toast */
+
+      .toast {
+        position: fixed;
+        left: 50%;
+        bottom: 16px;
+        transform: translate(-50%, 8px);
+        max-width: min(92vw, 420px);
+        padding: 7px 12px;
+        border-radius: 6px;
+        background: color-mix(in srgb, CanvasText 88%, Canvas);
+        color: Canvas;
+        font-size: 12px;
+        opacity: 0;
+        pointer-events: none;
+        transition: transform 0.18s ease, opacity 0.18s ease;
+        z-index: 10;
+      }
+
+      .toast.show {
+        transform: translate(-50%, 0);
+        opacity: 1;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .toast,
+        .btn,
+        .segment {
+          transition: none;
+        }
+      }
+
+      @media (max-width: 420px) {
+        .bar,
+        .toolbar,
+        .sheet,
+        .row {
+          padding-left: 10px;
+          padding-right: 10px;
+        }
+
+        .field-row {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .summary {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="bar">
+      <h1>Skills</h1>
+      <span class="summary" id="summary" aria-live="polite">Loading…</span>
+      <div class="bar-actions">
+        <button type="button" class="btn btn-primary" id="newSkillBtn">New skill</button>
+        <button
+          type="button"
+          class="btn btn-quiet"
+          id="normalizeBtn"
+          title="Rewrite inconsistent skill descriptions into one clear sentence"
+        >
+          Normalize
+        </button>
+        <button type="button" class="icon-btn" id="refreshBtn" title="Reload the skill list" aria-label="Reload the skill list">
+          ↻
+        </button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="search">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <label class="sr-only" for="searchInput">Search skills</label>
+        <input
+          type="text"
+          id="searchInput"
+          placeholder="Search id, description or trigger"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+      <div class="segments" role="tablist" aria-label="Filter by scope">
+        <button type="button" class="segment" role="tab" id="tab-all" aria-selected="true" data-tab="all">
+          All <span data-count>0</span>
+        </button>
+        <button type="button" class="segment" role="tab" id="tab-global" aria-selected="false" data-tab="global">
+          Global <span data-count>0</span>
+        </button>
+        <button type="button" class="segment" role="tab" id="tab-project" aria-selected="false" data-tab="project">
+          Project <span data-count>0</span>
+        </button>
+      </div>
+    </div>
+
+    <section class="sheet" id="editorSection" hidden aria-labelledby="editorTitle">
+      <div class="sheet-head">
+        <h2 id="editorTitle">Edit skill</h2>
+        <span class="spacer"></span>
+        <span class="dirty" id="dirtyFlag" hidden>Unsaved changes</span>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="formId">Skill id</label>
+          <input type="text" id="formId" placeholder="code-review" autocomplete="off" spellcheck="false" />
+          <span class="hint">Directory name; cannot change after creation.</span>
+        </div>
+        <div class="field">
+          <label for="formScope">Scope</label>
+          <select id="formScope">
+            <option value="project">Project (.agents/skills)</option>
+            <option value="global">Global (~/.agents/skills)</option>
+          </select>
+          <span class="hint">Where the skill lives on disk.</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="formDesc">Description</label>
+        <input type="text" id="formDesc" placeholder="One sentence: when to use it, and what it is expert at." />
+        <span class="hint">The model matches on this text, so keep it specific.</span>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="formTriggers">Triggers</label>
+          <input type="text" id="formTriggers" placeholder="review, audit, git" autocomplete="off" />
+          <span class="hint">Comma separated.</span>
+        </div>
+        <div class="field">
+          <label for="formInjectionType">Loading</label>
+          <select id="formInjectionType">
+            <option value="index">On demand (index only)</option>
+            <option value="direct">Always on (every turn)</option>
+          </select>
+          <span class="hint">Always-on skills cost context on every turn.</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="formContent">SKILL.md</label>
+        <textarea id="formContent" spellcheck="false"></textarea>
+      </div>
+
+      <div class="sheet-actions">
+        <button type="button" class="btn btn-danger" id="btnDeleteSkill" hidden>Delete</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="cancelBtn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="saveBtn">Save skill</button>
+      </div>
+    </section>
+
+    <main class="list" id="listHost">
+      <ul class="list" id="skillsList" hidden></ul>
+      <p class="empty" id="emptyState" hidden></p>
+    </main>
+
+    <div class="toast" id="hubToast" role="status" aria-live="polite"></div>
+
+    <script>
+      /**
+       * Skill Hub view.
+       *
+       * Talks to the plugin process through `pluginBridge.invoke` with the same
+       * five channels the plugin has always exposed: skills.list, skills.save,
+       * skills.toggle, skills.delete, skills.organize.
+       *
+       * The list renders through DOM nodes and `textContent` rather than an HTML
+       * string, so a skill id or description can never inject markup — the old
+       * version interpolated ids into inline `onclick` attributes.
+       */
+      const bridge = window.pluginBridge || null;
+
+      const state = {
+        skills: [],
+        tab: 'all',
+        editingId: null,
+        dirty: false,
+        deleteArmed: false,
+        loading: true,
+      };
+
+      const el = (id) => document.getElementById(id);
+      const PLACEHOLDER_BODY = [
+        '# New skill',
+        '',
+        '## When to use',
+        'Describe the situation that should trigger this skill.',
+        '',
+        '## Procedure',
+        '1. First step;',
+        '2. Second step.',
+        '',
+        '## Verification',
+        'How to confirm the work is correct.',
+      ].join('\n');
+
+      /* ------------------------------------------------------------------ io */
+
+      async function invoke(action, payload = {}) {
+        if (!bridge || typeof bridge.invoke !== 'function') return null;
+        return bridge.invoke(action, payload);
+      }
+
+      async function loadSkills({ quiet } = {}) {
+        state.loading = true;
+        render();
+        try {
+          const res = await invoke('skills.list');
+          state.skills = res && Array.isArray(res.skills) ? res.skills : [];
+        } catch (error) {
+          console.error('skills.list failed', error);
+          if (!quiet) toast('Could not load skills');
+        } finally {
+          state.loading = false;
+          render();
+        }
+      }
+
+      /* -------------------------------------------------------------- helpers */
+
+      function toast(message) {
+        const node = el('hubToast');
+        node.textContent = message;
+        node.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => node.classList.remove('show'), 2400);
+      }
+      let toastTimer = null;
+
+      function countBy(scope) {
+        return state.skills.filter((skill) => skill.scope === scope).length;
+      }
+
+      function visibleSkills() {
+        const query = el('searchInput').value.trim().toLowerCase();
+        return state.skills.filter((skill) => {
+          if (state.tab === 'global' && skill.scope !== 'global') return false;
+          if (state.tab === 'project' && skill.scope !== 'project') return false;
+          if (!query) return true;
+          const haystack = [skill.name, skill.desc, ...(skill.triggers || [])]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return haystack.includes(query);
+        });
+      }
+
+      function setDirty(next) {
+        state.dirty = next;
+        el('dirtyFlag').hidden = !next;
+      }
+
+      /* --------------------------------------------------------------- render */
+
+      function renderSegments() {
+        const counts = { all: state.skills.length, global: countBy('global'), project: countBy('project') };
+        for (const tab of ['all', 'global', 'project']) {
+          const button = el(`tab-${tab}`);
+          button.setAttribute('aria-selected', state.tab === tab ? 'true' : 'false');
+          button.querySelector('[data-count]').textContent = counts[tab];
+        }
+      }
+
+      function skillRow(skill) {
+        const item = document.createElement('li');
+        item.className = `row${skill.enabled ? '' : ' is-off'}`;
+        item.dataset.id = skill.id;
+
+        const name = document.createElement('button');
+        name.type = 'button';
+        name.className = 'name';
+        name.dataset.action = 'edit';
+        name.textContent = skill.name || skill.id;
+        name.title = 'Edit this skill';
+        item.append(name);
+
+        const toggle = document.createElement('label');
+        toggle.className = 'switch';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = Boolean(skill.enabled);
+        box.dataset.action = 'toggle';
+        box.setAttribute('aria-label', `${skill.enabled ? 'Disable' : 'Enable'} ${skill.name || skill.id}`);
+        const text = document.createElement('span');
+        text.textContent = skill.enabled ? 'On' : 'Off';
+        toggle.append(box, text);
+        item.append(toggle);
+
+        const chips = document.createElement('div');
+        chips.className = 'chips';
+        const scope = document.createElement('span');
+        scope.className = `chip scope-${skill.scope}`;
+        scope.textContent = skill.scope === 'global' ? 'Global' : 'Project';
+        chips.append(scope);
+        if (skill.injectionType === 'direct') {
+          const always = document.createElement('span');
+          always.className = 'chip always-on';
+          always.textContent = 'Always on';
+          chips.append(always);
+        }
+        for (const trigger of skill.triggers || []) {
+          const chip = document.createElement('span');
+          chip.className = 'chip';
+          chip.textContent = `#${trigger}`;
+          chips.append(chip);
+        }
+        item.append(chips);
+
+        if (skill.desc) {
+          const desc = document.createElement('p');
+          desc.className = 'desc';
+          desc.textContent = skill.desc;
+          desc.title = skill.desc;
+          item.append(desc);
+        }
+
+        return item;
+      }
+
+      function render() {
+        renderSegments();
+
+        const list = el('skillsList');
+        const empty = el('emptyState');
+        const visible = visibleSkills();
+        const total = state.skills.length;
+
+        el('summary').textContent = state.loading
+          ? 'Loading…'
+          : total === 0
+            ? 'No skills yet'
+            : `${countBy('global')} global · ${countBy('project')} project`;
+
+        list.textContent = '';
+        for (const skill of visible) list.append(skillRow(skill));
+
+        const showList = visible.length > 0;
+        list.hidden = !showList;
+        empty.hidden = showList;
+
+        if (!showList) {
+          const heading = document.createElement('strong');
+          const body = document.createElement('span');
+          if (state.loading) {
+            heading.textContent = 'Loading skills…';
+          } else if (total === 0) {
+            heading.textContent = 'No skills installed';
+            body.textContent = 'Skills live in ~/.agents/skills (global) and .agents/skills (project).';
+            const create = document.createElement('button');
+            create.type = 'button';
+            create.className = 'btn btn-primary';
+            create.textContent = 'Create the first skill';
+            create.addEventListener('click', () => openEditor('new'));
+            empty.textContent = '';
+            empty.append(heading, body, create);
+            return;
+          } else if (el('searchInput').value.trim()) {
+            heading.textContent = 'No skills match that search';
+            body.textContent = 'Try a skill id, a word from its description, or a trigger.';
+          } else {
+            heading.textContent = state.tab === 'global' ? 'No global skills' : 'No project skills';
+            body.textContent =
+              state.tab === 'global'
+                ? 'Global skills are available in every project.'
+                : 'Project skills live in this repository under .agents/skills.';
+          }
+          empty.textContent = '';
+          empty.append(heading, body);
+        }
+      }
+
+      /* --------------------------------------------------------------- editor */
+
+      function openEditor(id) {
+        state.editingId = id;
+        const isNew = id === 'new';
+        el('editorTitle').textContent = isNew ? 'New skill' : 'Edit skill';
+        el('btnDeleteSkill').hidden = isNew;
+        armDelete(false);
+
+        if (isNew) {
+          el('formId').value = '';
+          el('formId').readOnly = false;
+          el('formScope').value = 'project';
+          el('formDesc').value = '';
+          el('formTriggers').value = '';
+          el('formInjectionType').value = 'index';
+          el('formContent').value = PLACEHOLDER_BODY;
+        } else {
+          const skill = state.skills.find((entry) => entry.id === id);
+          if (!skill) return;
+          el('formId').value = skill.id;
+          el('formId').readOnly = true;
+          el('formScope').value = skill.scope;
+          el('formDesc').value = skill.desc || '';
+          el('formTriggers').value = (skill.triggers || []).join(', ');
+          el('formInjectionType').value = skill.injectionType || 'index';
+          el('formContent').value = skill.content || '';
+        }
+
+        el('editorSection').hidden = false;
+        setDirty(false);
+        el('formDesc').focus();
+        el('editorSection').scrollIntoView({ block: 'nearest' });
+      }
+
+      function closeEditor({ force } = {}) {
+        if (state.dirty && !force && !confirm('Discard your unsaved changes to this skill?')) return;
+        el('editorSection').hidden = true;
+        state.editingId = null;
+        setDirty(false);
+        armDelete(false);
+      }
+
+      function armDelete(armed) {
+        state.deleteArmed = armed;
+        const button = el('btnDeleteSkill');
+        button.textContent = armed ? 'Confirm delete' : 'Delete';
+        button.classList.toggle('btn-primary', armed);
+      }
+
+      async function saveSkill() {
+        const id = el('formId').value.trim();
+        if (!id) {
+          toast('A skill id is required');
+          el('formId').focus();
+          return;
+        }
+        if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+          toast('Use letters, digits, dot, dash or underscore in the id');
+          el('formId').focus();
+          return;
+        }
+        const desc = el('formDesc').value.trim();
+        if (!desc) {
+          toast('A description is required — the model matches on it');
+          el('formDesc').focus();
+          return;
+        }
+
+        const injectionType = el('formInjectionType').value;
+        const payload = {
+          id,
+          name: id,
+          scope: el('formScope').value,
+          desc,
+          triggers: el('formTriggers')
+            .value.split(',')
+            .map((trigger) => trigger.trim())
+            .filter(Boolean),
+          content: el('formContent').value,
+          injectionType,
+        };
+
+        const save = el('saveBtn');
+        save.disabled = true;
+        try {
+          await invoke('skills.save', { skill: payload, injectionType });
+          setDirty(false);
+          closeEditor({ force: true });
+          toast(`Saved ${id}`);
+          await loadSkills({ quiet: true });
+        } catch (error) {
+          console.error('skills.save failed', error);
+          toast('Could not save the skill');
+        } finally {
+          save.disabled = false;
+        }
+      }
+
+      async function deleteSkill() {
+        const id = state.editingId;
+        if (!id || id === 'new') return;
+        if (!state.deleteArmed) {
+          armDelete(true);
+          window.setTimeout(() => armDelete(false), 4000);
+          return;
+        }
+        const skill = state.skills.find((entry) => entry.id === id);
+        try {
+          await invoke('skills.delete', { id, scope: (skill && skill.scope) || 'project' });
+          closeEditor({ force: true });
+          toast(`Deleted ${id}`);
+          await loadSkills({ quiet: true });
+        } catch (error) {
+          console.error('skills.delete failed', error);
+          toast('Could not delete the skill');
+        }
+      }
+
+      async function toggleSkill(id, enabled) {
+        const skill = state.skills.find((entry) => entry.id === id);
+        if (!skill) return;
+        const previous = skill.enabled;
+        skill.enabled = enabled; // optimistic: the checkbox is the control
+        render();
+        try {
+          await invoke('skills.toggle', { id, enabled });
+        } catch (error) {
+          console.error('skills.toggle failed', error);
+          skill.enabled = previous;
+          render();
+          toast('Could not change that skill');
+        }
+      }
+
+      async function normalizeDescriptions() {
+        const button = el('normalizeBtn');
+        const label = button.textContent;
+        button.disabled = true;
+        button.textContent = 'Normalizing…';
+        try {
+          const res = await invoke('skills.organize');
+          if (res && res.ok) {
+            await loadSkills({ quiet: true });
+            const updated = res.updatedCount || 0;
+            toast(
+              updated > 0
+                ? `Rewrote ${updated} description${updated === 1 ? '' : 's'}`
+                : `All ${res.total || state.skills.length} descriptions already read the same way`,
+            );
+          } else {
+            toast('Nothing to normalize');
+          }
+        } catch (error) {
+          console.error('skills.organize failed', error);
+          toast('Normalize failed');
+        } finally {
+          button.disabled = false;
+          button.textContent = label;
+        }
+      }
+
+      /* --------------------------------------------------------------- events */
+
+      el('newSkillBtn').addEventListener('click', () => openEditor('new'));
+      el('normalizeBtn').addEventListener('click', normalizeDescriptions);
+      el('refreshBtn').addEventListener('click', () => loadSkills());
+      el('saveBtn').addEventListener('click', saveSkill);
+      el('cancelBtn').addEventListener('click', () => closeEditor());
+      el('btnDeleteSkill').addEventListener('click', deleteSkill);
+
+      el('searchInput').addEventListener('input', render);
+      el('searchInput').addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && el('searchInput').value) {
+          event.stopPropagation();
+          el('searchInput').value = '';
+          render();
+        }
+      });
+
+      for (const tab of ['all', 'global', 'project']) {
+        el(`tab-${tab}`).addEventListener('click', () => {
+          state.tab = tab;
+          render();
+        });
+      }
+
+      // One delegated listener instead of per-row handlers.
+      el('skillsList').addEventListener('click', (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target) return;
+        const action = target.dataset.action;
+        if (action === 'edit') {
+          const id = target.closest('.row')?.dataset.id;
+          if (id) openEditor(id);
+        }
+      });
+
+      el('skillsList').addEventListener('change', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLInputElement) || target.dataset.action !== 'toggle') return;
+        const id = target.closest('.row')?.dataset.id;
+        if (id) void toggleSkill(id, target.checked);
+      });
+
+      // Any edit inside the sheet marks it dirty; Ctrl/Cmd+S saves.
+      el('editorSection').addEventListener('input', () => setDirty(true));
+      el('editorSection').addEventListener('keydown', (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          void saveSkill();
+        }
+      });
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !el('editorSection').hidden) closeEditor();
+      });
+
+      render();
+      void loadSkills();
+    </script>
+  </body>
+</html>

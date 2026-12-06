@@ -1,0 +1,83 @@
+{
+  "activationEvents": [
+    "onStartup",
+    "onCommand:skill-hub.open"
+  ],
+  "author": "xidea",
+  "contributes": {
+    "agentExtensions": [
+      "src/extension.js"
+    ],
+    "commands": [
+      {
+        "id": "skill-hub.open",
+        "keywords": [
+          "skill",
+          "hub",
+          "learn"
+        ],
+        "title": "Skill Hub: Open skill workspace"
+      }
+    ],
+    "settings": [
+      {
+        "default": "project",
+        "enum": [
+          {
+            "label": "Global (~/.agents/skills)",
+            "value": "global"
+          },
+          {
+            "label": "Project only (.agents/skills)",
+            "value": "project"
+          }
+        ],
+        "key": "defaultScope",
+        "title": "Default scope for new skills",
+        "type": "select"
+      }
+    ],
+    "views": [
+      {
+        "entry": "renderer/index.html",
+        "icon": "book",
+        "id": "skill-hub",
+        "order": 12,
+        "title": "Skill Hub"
+      }
+    ]
+  },
+  "description": "Browse, search, enable and inject the agent skills installed for this user and for the current project.",
+  "engines": {
+    "piDesktop": ">=0.14.0"
+  },
+  "i18n": {
+    "en": {
+      "name": "Skill Hub",
+      "description": "Browse, search, enable and inject the agent skills installed for this user and for the current project.",
+      "safetyNotes": "Only accesses skill directories in user and workspace scopes to manage skill definitions. No remote network calls or telemetry."
+    }
+  },
+  "id": "io.github.xideadev.skill-hub",
+  "license": "MIT",
+  "main": "main.js",
+  "name": "Skill Hub",
+  "permissions": [
+    "ui.view",
+    "ui.panel",
+    "models.list",
+    "agent.extension",
+    "agent.complete",
+    "agent.prompt.inject",
+    "desktop.control"
+  ],
+  "safetyNotes": "Only accesses skill directories in user and workspace scopes to manage skill definitions. No remote network calls or telemetry.",
+  "schemaVersion": 1,
+  "ui": {
+    "height": 760,
+    "panel": "renderer/index.html",
+    "title": "Skill Hub",
+    "width": 440
+  },
+  "version": "0.1.0"
+}

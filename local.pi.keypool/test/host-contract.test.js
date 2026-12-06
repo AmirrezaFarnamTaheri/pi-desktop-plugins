@@ -1,0 +1,244 @@
+"use strict";
+
+/**
+ * The host contract, as the shipped host actually implements it.
+ *
+ * Every assertion here is something the plugin got wrong while its own suite was
+ * green, because the suite stubbed a shape the host never sends:
+ *
+ *   - `pi.net.fetch` buffers the response into `{ status, headers, bodyText }`.
+ *     There is no `body` field, so any code reading `.body` silently saw "".
+ *   - `pool.classifyStatus` must recognise 402, because `lib/probe.js` remaps an
+ *     `insufficient_quota` 429 to 402 on purpose.
+ *   - the agent tool `keypool_status` declares a `providerId` argument, so it has
+ *     to do something, and one unreadable pool file must not blind the tool to
+ *     every other pool.
+ */
+
+process.env.PI_KEYPOOL_DISABLE_SYNC = "1";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const pool = require("../lib/pool");
+const probe = require("../lib/probe");
+const presets = require("../lib/presets");
+
+const T0 = 1_700_000_000_000;
+
+/* ------------------------------------------------------------------ probe body */
+
+test("the probe reads the host's buffered body, not a field the host never sets", async () => {
+  // Exactly the object the host's net.fetch bridge resolves with.
+  const result = await probe.probeKey({
+    preset: presets.getPreset("openai"),
+    secret: "sk-live-aaaaaaaaaaaaaaaaaaaa",
+    now: T0,
+    fetch: async () => ({
+      status: 429,
+      headers: {},
+      bodyText: JSON.stringify({ error: { code: "insufficient_quota" } }),
+    }),
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 402, "an out-of-credit 429 is remapped to 402");
+  assert.match(result.message, /out of credit/);
+});
+
+/* ----------------------------------------------------------------- failure class */
+
+test("a 402 is the quota class, not the unknown fallback", () => {
+  assert.equal(pool.classifyStatus(402), "quota");
+  assert.equal(pool.classifyStatus(429), "rate_limit");
+  assert.equal(pool.classifyStatus(401), "auth");
+  assert.equal(pool.classifyStatus(503), "server");
+  assert.equal(pool.classifyStatus(0), "network");
+});
+
+test("an out-of-credit key is benched for the documented hour, not thirty seconds", () => {
+  const value = pool.normalizePool(
+    { providerId: "p_q", keys: [{ id: "k1", secret: "sk-live-aaaaaaaaaaaaaaaaaaaa" }] },
+    "p_q",
+  );
+  pool.noteResult(value, "k1", { ok: false, status: 402, message: "out of credit" }, T0);
+
+  assert.equal(value.keys[0].cooldownUntil - T0, pool.BASE_COOLDOWN_MS.quota);
+  assert.ok(value.keys[0].cooldownUntil - T0 >= 60 * 60_000);
+  // And the key is out of the running while it waits.
+  assert.equal(pool.selectKey(value, T0 + 1_000).degraded, true);
+});
+
+test("a 429 without a credit word stays a short rate-limit bench", () => {
+  const value = pool.normalizePool(
+    { providerId: "p_r", keys: [{ id: "k1", secret: "sk-live-aaaaaaaaaaaaaaaaaaaa" }] },
+    "p_r",
+  );
+  pool.noteResult(value, "k1", { ok: false, status: 429 }, T0);
+  assert.equal(value.keys[0].cooldownUntil - T0, pool.BASE_COOLDOWN_MS.rate_limit);
+});
+
+/* -------------------------------------------------------------------- masking */
+
+test("a short key is masked completely instead of exposing most of itself", () => {
+  // 9 characters: a 3-character prefix and a 4-character suffix would overlap and
+  // leave 7 of the 9 characters on screen.
+  const masked = pool.maskSecret("abcdefghi");
+  assert.equal(masked, "*".repeat(15));
+  assert.ok(!masked.includes("abc"));
+  assert.ok(!masked.includes("ghi"));
+
+  // An 8-character key (the minimum accepted) reveals nothing either.
+  assert.equal(pool.maskSecret("abcdefgh"), "*".repeat(15));
+
+  // A long key still shows its ends, which is what makes a row recognisable.
+  assert.equal(pool.maskSecret("sk-live-abcdefghijklmnop"), `sk-${"*".repeat(8)}mnop`);
+  assert.equal(pool.maskSecret(""), "");
+});
+
+/* ------------------------------------------------------- tools against a host */
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "keypool-contract-"));
+
+const tools = new Map();
+
+globalThis.pi = {
+  log() {},
+  plugin: {
+    async getDataPath() {
+      return dataDir;
+    },
+  },
+  commands: {
+    async register() {},
+    async unregister() {},
+  },
+  agent: {
+    async registerTool(tool) {
+      tools.set(tool.name, tool);
+    },
+    async unregisterTool(name) {
+      tools.delete(name);
+    },
+  },
+  ui: {
+    async openPanel() {},
+  },
+  net: {
+    async fetch() {
+      return { status: 200, headers: {}, bodyText: "{}" };
+    },
+  },
+};
+
+const plugin = require("../main");
+
+test.after(async () => {
+  await plugin.onUnload();
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+async function seed() {
+  await plugin.onLoad();
+  await plugin.onPanelInvoke("keypool.addKey", {
+    providerId: "openai",
+    label: "primary",
+    secret: "sk-live-aaaaaaaaaaaaaaaaaaaa",
+  });
+}
+
+test("keypool_status honours the providerId it advertises", async () => {
+  await seed();
+  const status = await tools.get("keypool_status");
+  assert.ok(status.schema.properties.providerId, "the schema advertises providerId");
+
+  const all = await status.execute({});
+  assert.ok(all.providers.length > 1, "no providerId still reports every pool");
+
+  const one = await status.execute({ providerId: "openai" });
+  assert.equal(one.providers.length, 1);
+  assert.equal(one.providers[0].providerId, "openai");
+  assert.equal(one.providers[0].keys, 1);
+
+  await assert.rejects(() => status.execute({ providerId: "not-a-provider" }), /Unknown key pool provider/);
+});
+
+test("keypool_manage status reports the same filtered view", async () => {
+  const managed = await tools.get("keypool_manage");
+  const one = await managed.execute({ providerId: "openai", action: "status" });
+  assert.equal(one.providers.length, 1);
+  assert.equal(one.providers[0].providerId, "openai");
+});
+
+test("one unreadable pool file does not blind the status tool", async () => {
+  // A truncated write or a hand-edited file is a real possibility; the tool is the
+  // first thing anyone runs when the pool misbehaves, so it must still answer.
+  fs.writeFileSync(path.join(dataDir, "groq.json"), '{"keys": [', "utf8");
+
+  const status = await tools.get("keypool_status").execute({});
+  const groq = status.providers.find((provider) => provider.providerId === "groq");
+  const openai = status.providers.find((provider) => provider.providerId === "openai");
+
+  assert.match(groq.error, /groq\.json/);
+  assert.equal(groq.keys, 0);
+  assert.equal(openai.keys, 1, "the healthy pool is still reported");
+  assert.ok(!JSON.stringify(status).includes("sk-live-"));
+});
+
+test("keys stranded under the old derived id move to the card that is served", () => {
+  // The live case: ten OpenRouter keys ended up in a file named after
+  // p_<appProviderId> when the card briefly used that id. The card is back on the
+  // curated id, so that file is unreachable — no card, no credential hook — and the
+  // pool the operator sees reports zero. Adoption drains it.
+  const derivedId = "p_ac4c515d320f42f0a2788568f101dd43";
+  const strandedAt = path.join(dataDir, `${derivedId}.json`);
+  const stranded = pool.emptyPool(derivedId);
+  pool.addKey(stranded, { label: "key 1", secret: "sk-live-first-key-aaaa" }, Date.now());
+  pool.addKey(stranded, { label: "key 2", secret: "sk-live-second-key-bbbb" }, Date.now());
+  fs.writeFileSync(strandedAt, JSON.stringify(stranded, null, 2), "utf8");
+
+  presets.setSynced([
+    {
+      id: derivedId,
+      appProviderId: "ac4c515d-320f-42f0-a278-8568f101dd43",
+      name: "OpenRouter key pool",
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiStyle: "chat_completions",
+      models: [{ id: "openai/gpt-4o", contextWindow: 128000, maxTokens: 16384 }],
+      origin: "app",
+    },
+  ]);
+  assert.equal(presets.hasPreset("openrouter"), true, "the card keeps the endpoint-derived id");
+  assert.equal(presets.hasPreset(derivedId), false, "the old derived id is not served any more");
+
+  const adopted = plugin.__internals.adoptReplacedPools();
+  assert.equal(adopted, 2, "both stranded keys were adopted");
+
+  const survivor = JSON.parse(fs.readFileSync(path.join(dataDir, "openrouter.json"), "utf8"));
+  assert.equal(survivor.keys.length, 2);
+  assert.equal(survivor.keys[0].label, "key 1", "labels survive the move");
+  assert.equal(fs.existsSync(strandedAt), false, "the unreachable file is gone");
+
+  // Idempotent: nothing left to adopt, and no throw.
+  assert.equal(plugin.__internals.adoptReplacedPools(), 0);
+
+  // The keys live under the id the credential hook asks for.
+  assert.ok(presets.hasPreset("openrouter"));
+  presets.setSynced([]);
+});
+
+test("connection state is unknown — not falsely negative — when it cannot be read", async () => {
+  // Sync is switched off in this suite, so the provider table is never read: the
+  // plugin must report null rather than accuse every pool of being disconnected.
+  const overview = await plugin.onPanelInvoke("keypool.overview", {});
+  assert.equal(overview.ok, true);
+  for (const provider of overview.data.providers) {
+    assert.equal(provider.connected, null, `${provider.providerId} reported ${provider.connected}`);
+  }
+
+  const status = await tools.get("keypool_status").execute({ providerId: "openai" });
+  assert.equal(status.providers[0].connected, null);
+});

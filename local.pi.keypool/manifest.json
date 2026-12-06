@@ -1,0 +1,506 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi.keypool",
+  "name": "Key Pool",
+  "version": "0.3.4",
+  "description": "Rotate several API keys behind one provider. The pool follows the providers you configured in PI-Desktop, custom endpoints included: per-request round-robin, least-recently-used, fewest-requests or weighted selection, cooldowns with exponential backoff, and the remaining rate-limit budget read from each provider's own headers.",
+  "author": "local",
+  "main": "main.js",
+  "i18n": {
+    "en": {
+      "name": "Key Pool",
+      "description": "Rotate several API keys behind one provider, with cooldowns, per-key budget tracking and load distribution. Follows the providers configured in PI-Desktop.",
+      "safetyNotes": "Stores the API keys you paste in its own plugin data directory (plain text, mode 0600) and sends them only to the provider endpoint printed on its card. Reads the app's provider table read-only, one SELECT, to learn which endpoints you use — never the secret reference. Probes each key with a cheap GET /models request. Never writes keys into transcripts, logs or settings, and the agent tools can read pool state but never a key."
+    }
+  },
+  "ui": {
+    "panel": "renderer/index.html",
+    "title": "Key Pool",
+    "width": 900,
+    "height": 720
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "keypool.open",
+        "title": "Key Pool: Manage API keys",
+        "keywords": [
+          "key",
+          "keys",
+          "pool",
+          "rotate",
+          "rotation",
+          "quota",
+          "rate limit",
+          "sync"
+        ],
+        "category": "Key Pool"
+      }
+    ],
+    "views": [
+      {
+        "id": "dock",
+        "title": "Key Pools",
+        "icon": "key",
+        "entry": "views/index.html",
+        "placement": "workPanel",
+        "scope": "global",
+        "order": 20
+      }
+    ],
+    "providers": [
+      {
+        "id": "p_d86ea8b84ddb4a24917603e04106d7c5",
+        "name": "verboo key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for verboo. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "custom",
+        "baseUrl": "https://code.verboo.ai/router/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "deepseek-v4.1-flash-1017",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          },
+          {
+            "id": "mimo-v2.6-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 131072
+          },
+          {
+            "id": "glm-5.3-flash",
+            "contextWindow": 1000000,
+            "maxTokens": 131072
+          },
+          {
+            "id": "deepseek-v4-pro-0813",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          },
+          {
+            "id": "deepseek-v4-pro",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          }
+        ]
+      },
+      {
+        "id": "p_4f15c67decf64d24bad00feb6ba27ebf",
+        "name": "tokenrouter key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for tokenrouter. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "custom",
+        "baseUrl": "https://api.tokenrouter.com/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "deepseek/deepseek-v4.1-flash-1017-free",
+            "contextWindow": 1048576,
+            "maxTokens": 64000
+          },
+          {
+            "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          }
+        ]
+      },
+      {
+        "id": "openrouter",
+        "name": "OpenRouter key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for OpenRouter. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "openrouter",
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "openai/gpt-4o",
+            "contextWindow": 128000,
+            "maxTokens": 16384
+          },
+          {
+            "id": "anthropic/claude-3.7-sonnet",
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "google/gemini-2.5-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          },
+          {
+            "id": "meta-llama/llama-3.3-70b-instruct",
+            "contextWindow": 131072,
+            "maxTokens": 16384
+          },
+          {
+            "id": "stealth/tinsel-alpha",
+            "contextWindow": 1048576,
+            "maxTokens": 943718
+          }
+        ]
+      },
+      {
+        "id": "openai",
+        "name": "OpenAI key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for OpenAI. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "openai",
+        "baseUrl": "https://api.openai.com/v1",
+        "apiStyle": "responses",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "gpt-5",
+            "contextWindow": 400000,
+            "maxTokens": 128000
+          },
+          {
+            "id": "gpt-5-mini",
+            "contextWindow": 400000,
+            "maxTokens": 128000
+          },
+          {
+            "id": "gpt-4.1",
+            "contextWindow": 1047576,
+            "maxTokens": 32768
+          },
+          {
+            "id": "gpt-4o",
+            "contextWindow": 128000,
+            "maxTokens": 16384
+          },
+          {
+            "id": "o4-mini",
+            "contextWindow": 200000,
+            "maxTokens": 100000
+          }
+        ]
+      },
+      {
+        "id": "anthropic",
+        "name": "Anthropic key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for Anthropic. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "anthropic",
+        "baseUrl": "https://api.anthropic.com",
+        "apiStyle": "anthropic_messages",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "claude-sonnet-4-20250514",
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "claude-opus-4-20250514",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          },
+          {
+            "id": "claude-3-5-haiku-20241022",
+            "contextWindow": 200000,
+            "maxTokens": 8192
+          },
+          {
+            "id": "claude-3-7-sonnet-20250219",
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          }
+        ]
+      },
+      {
+        "id": "google",
+        "name": "Google Gemini key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for Google Gemini. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "google",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "apiStyle": "google_generative_ai",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "gemini-2.5-pro",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          },
+          {
+            "id": "gemini-2.5-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          },
+          {
+            "id": "gemini-2.0-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 8192
+          },
+          {
+            "id": "gemini-1.5-pro",
+            "contextWindow": 2097152,
+            "maxTokens": 8192
+          }
+        ]
+      },
+      {
+        "id": "groq",
+        "name": "Groq key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for Groq. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "groq",
+        "baseUrl": "https://api.groq.com/openai/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "llama-3.3-70b-versatile",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          },
+          {
+            "id": "llama-3.1-8b-instant",
+            "contextWindow": 131072,
+            "maxTokens": 8192
+          },
+          {
+            "id": "openai/gpt-oss-120b",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          }
+        ]
+      },
+      {
+        "id": "xai",
+        "name": "xAI key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for xAI. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "xai",
+        "baseUrl": "https://api.x.ai/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "grok-4",
+            "contextWindow": 256000,
+            "maxTokens": 32768
+          },
+          {
+            "id": "grok-3",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          },
+          {
+            "id": "grok-3-mini",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          }
+        ]
+      },
+      {
+        "id": "mistral",
+        "name": "Mistral key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for Mistral. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "mistral",
+        "baseUrl": "https://api.mistral.ai/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "mistral-large-latest",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          },
+          {
+            "id": "mistral-small-latest",
+            "contextWindow": 131072,
+            "maxTokens": 32768
+          },
+          {
+            "id": "codestral-latest",
+            "contextWindow": 256000,
+            "maxTokens": 32768
+          }
+        ]
+      },
+      {
+        "id": "deepseek",
+        "name": "DeepSeek key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for DeepSeek. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "deepseek",
+        "baseUrl": "https://api.deepseek.com",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "deepseek-chat",
+            "contextWindow": 128000,
+            "maxTokens": 8192
+          },
+          {
+            "id": "deepseek-reasoner",
+            "contextWindow": 128000,
+            "maxTokens": 8192
+          }
+        ]
+      },
+      {
+        "id": "nvidia",
+        "name": "NVIDIA NIM key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for NVIDIA NIM. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "nvidia",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "poolside/laguna-xs-2.1",
+            "contextWindow": 262144,
+            "maxTokens": 16384
+          },
+          {
+            "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "contextWindow": 256000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "contextWindow": 1048576,
+            "maxTokens": 8192
+          },
+          {
+            "id": "nvidia/nemotron-3-ultra-550b-a55b",
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "contextWindow": 262144,
+            "maxTokens": 262144
+          },
+          {
+            "id": "nvidia/cosmos-reason2-8b",
+            "contextWindow": 131072,
+            "maxTokens": 16384
+          }
+        ]
+      }
+    ],
+    "agentTools": [
+      {
+        "name": "keypool_status",
+        "description": "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; never returns key material.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "providerId": {
+              "type": "string",
+              "description": "Pool provider id, e.g. openai or anthropic."
+            }
+          }
+        }
+      },
+      {
+        "name": "keypool_manage",
+        "description": "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy. Adding or revealing a key is deliberately impossible from a tool.",
+        "risk": "medium",
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "providerId",
+            "action"
+          ],
+          "properties": {
+            "providerId": {
+              "type": "string"
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "status",
+                "enable",
+                "disable",
+                "resetCooldown",
+                "setStrategy"
+              ]
+            },
+            "keyId": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string",
+              "enum": [
+                "round_robin",
+                "least_recently_used",
+                "least_used",
+                "weighted"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  "permissions": [
+    "provider.register",
+    "provider.oauth",
+    "ui.panel",
+    "ui.view",
+    "agent.tool.register",
+    "net.fetch",
+    "net.anyHost"
+  ],
+  "net": {
+    "domains": [],
+    "anyHost": true
+  },
+  "engines": {
+    "piDesktop": ">=0.20.1"
+  },
+  "activationEvents": [
+    "onStartup",
+    "onCommand:keypool.open"
+  ]
+}

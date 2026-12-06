@@ -1,0 +1,789 @@
+{
+  "schemaVersion": 1,
+  "id": "eskwisit.llm-superagent",
+  "name": "LLM Superagent",
+  "version": "0.25.1",
+  "description": "An autonomous team for any LLM: your agent routes each request into a ticket and hands it to a worker sub-agent (code, research, analysis, review, docs) on the model from your list best suited to its type of task and requirements.",
+  "author": "eskwisit",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/eskwisit/pi-llm-superagent",
+  "repository": "https://github.com/eskwisit/pi-llm-superagent",
+  "categories": [
+    "productivity"
+  ],
+  "main": "main.js",
+  "i18n": {
+    "en": {
+      "name": "LLM Superagent",
+      "description": "An autonomous team for any LLM: your agent routes each request into a ticket and hands it to a worker sub-agent (code, research, analysis, review, docs) on the model from your list best suited to its type of task and requirements.",
+      "safetyNotes": "Agent tools plus a skill; no network access and no process execution. agent.prompt.inject indexes the LLM Superagent skill for the Skill tool. agent.tool.register adds one tool at load (superagent); until activated through ToolSearch it costs one line in the on-demand tool list. Called without arguments it is the setup call; with one operation key (config, models, intake, route, eval_decide, reply, ticket) it runs that team operation. models.list reads which of your signed-in models you enabled for sub-agents (never any key) to pick each worker's model. fs.read and fs.write are scoped to .superagent/** in the workspace, where the team keeps its state, worker briefs and reports; fs.delete to .superagent/tickets/**, used only when the cleanupTickets setting is on to trash the briefs and reports of a ticket that ended. Beyond the host file API the plugin uses Node fs only to copy its two sub-agents (superagent-writer.md, superagent-reader.md) to ~/.agents/subagents at load (a session reads ~/.agents/subagents once, when it starts), on the first setup call and after a settings change, with the thinking level that excludeThinking allows (the only place PI-Desktop loads sub-agents from), remove them on unload unless you edited them, and read its own default team sections and role rules. Workers are ordinary PI-Desktop sub-agents: the writer can edit workspace files, the reader cannot, and both can run shell commands, with the permissions PI-Desktop grants sub-agents. Workers that change files run in parallel, each in its own git worktree under .superagent/worktrees on a local superagent/<ticket> branch; a merge worker then lands the branches in your checkout as uncommitted changes. Without git they run one at a time. The policy, role models, trait overrides, exclusions, notes, slots and team sections are plugin settings. An agent extension (extension/superagent-guard.js) watches Task calls while a ticket turn runs and blocks one that does not match a launch item (generic sub-agent, wrong worker or model, task not the brief); it reads only .superagent/state.json and allows everything when that file is absent or the check fails."
+    }
+  },
+  "safetyNotes": "Agent tools plus a skill; no network access and no process execution. agent.prompt.inject indexes the LLM Superagent skill for the Skill tool. agent.tool.register adds one tool at load (superagent); until activated through ToolSearch it costs one line in the on-demand tool list. Called without arguments it is the setup call; with one operation key (config, models, intake, route, eval_decide, reply, ticket) it runs that team operation. models.list reads which of your signed-in models you enabled for sub-agents (never any key) to pick each worker's model. fs.read and fs.write are scoped to .superagent/** in the workspace, where the team keeps its state, worker briefs and reports; fs.delete to .superagent/tickets/**, used only when the cleanupTickets setting is on to trash the briefs and reports of a ticket that ended. Beyond the host file API the plugin uses Node fs only to copy its two sub-agents (superagent-writer.md, superagent-reader.md) to ~/.agents/subagents at load (a session reads ~/.agents/subagents once, when it starts), on the first setup call and after a settings change, with the thinking level that excludeThinking allows (the only place PI-Desktop loads sub-agents from), remove them on unload unless you edited them, and read its own default team sections and role rules. Workers are ordinary PI-Desktop sub-agents: the writer can edit workspace files, the reader cannot, and both can run shell commands, with the permissions PI-Desktop grants sub-agents. Workers that change files run in parallel, each in its own git worktree under .superagent/worktrees on a local superagent/<ticket> branch; a merge worker then lands the branches in your checkout as uncommitted changes. Without git they run one at a time. The policy, role models, trait overrides, exclusions, notes, slots and team sections are plugin settings. An agent extension (extension/superagent-guard.js) watches Task calls while a ticket turn runs and blocks one that does not match a launch item (generic sub-agent, wrong worker or model, task not the brief); it reads only .superagent/state.json and allows everything when that file is absent or the check fails.",
+  "changelog": "Workers launch again in the first session after a PI-Desktop update: they are installed when the plugin loads.",
+  "contributes": {
+    "skills": [
+      "skills/llm-superagent.md"
+    ],
+    "agentExtensions": [
+      "extension/superagent-guard.js"
+    ],
+    "agentTools": [
+      {
+        "name": "superagent",
+        "description": "LLM Superagent: no arguments = setup; else exactly one operation key. Only from the llm-superagent skill.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "config": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "get",
+                    "set"
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "off",
+                    "observe",
+                    "auto"
+                  ],
+                  "description": "set: accept mode for proactive (inferred) candidates"
+                },
+                "rules": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "instruction": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "description": "set: the full rule list"
+                },
+                "allowed": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "set: sender ids allowed to request work (default [\"person\"])"
+                },
+                "admission": {
+                  "type": "object",
+                  "description": "set: { listedUnaddressed: inferred|ignore, unlistedAddressed: explicit|inferred|ignore, unlistedUnaddressed: inferred|ignore }"
+                },
+                "proofRounds": {
+                  "type": "integer",
+                  "description": "set: failed proof rounds before the person decides, 0–6 (default 3); 0 turns checks off"
+                },
+                "maxWorkers": {
+                  "type": "integer",
+                  "description": "set: concurrent worker turns, 1–8 (default 6)"
+                },
+                "evalTimeoutSeconds": {
+                  "type": "integer",
+                  "description": "set: seconds a candidate waits for a decision, 30–3600 (default 120)"
+                },
+                "paused": {
+                  "type": "boolean",
+                  "description": "set: pause processing; messages are still recorded"
+                },
+                "isolation": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "worktree",
+                    "serial"
+                  ],
+                  "description": "set: writers in git worktrees once git is confirmed (auto, default), from the start (worktree), or one at a time (serial)"
+                },
+                "cleanupTickets": {
+                  "type": "boolean",
+                  "description": "set: remove a ticket's briefs and reports under .superagent/tickets when it ends"
+                },
+                "roleModels": {
+                  "type": "object",
+                  "description": "set: { taskType: [model, fallback, …] }; [] removes a pin"
+                },
+                "profiles": {
+                  "type": "object",
+                  "description": "set: { glob: { reasoning|coding|writing|context|speed|cost: 1-5, vision|reasoningModel|unstable: bool, thinking: [levels] } }; null removes"
+                },
+                "exclude": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "set: model id globs never to use"
+                },
+                "include": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "set: exclusion globs to remove"
+                },
+                "excludeThinking": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "minimal",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  },
+                  "description": "set: thinking levels workers never get (default [\"high\", \"xhigh\", \"max\"]; [] allows all)"
+                },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "team": {
+                  "type": "object",
+                  "description": "set: { communication|scope|delivery: text }; \"\" restores the default"
+                },
+                "show": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "get: team sections to return in full"
+                },
+                "clear": {
+                  "type": "boolean",
+                  "description": "set: reset role models, overrides, exclusions and notes first"
+                }
+              },
+              "description": "get or set policy, slots, role models, model traits, exclusions, team sections; lists sub-agent models."
+            },
+            "models": {
+              "type": "object",
+              "properties": {
+                "tasks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "code",
+                          "debug",
+                          "test",
+                          "research",
+                          "analysis",
+                          "review",
+                          "docs",
+                          "run"
+                        ]
+                      },
+                      "requirements": {
+                        "type": "object",
+                        "description": "optional: quality low|normal|high|max, speed low|normal|high, budget low|normal|high, context short|normal|long|huge, vision bool, reasoning bool, thinking level, differentFrom [ticket ids], prefer [globs], avoid [globs]"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  }
+                },
+                "explain": {
+                  "type": "boolean",
+                  "description": "also return the top 5 candidates with scores"
+                }
+              },
+              "required": [
+                "tasks"
+              ],
+              "description": "preview the model, fallbacks and thinking level a task type and requirements get."
+            },
+            "intake": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "The person's message, verbatim"
+                },
+                "addressed": {
+                  "type": "boolean",
+                  "description": "false for shared material, an aside or thinking aloud; default true"
+                },
+                "thread": {
+                  "type": "string",
+                  "description": "only when the message replies within an existing thread: its key"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "description": "record a person's message verbatim; a thread reply goes to that ticket's worker, anything else returns a candidate card."
+            },
+            "route": {
+              "type": "object",
+              "properties": {
+                "decisions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "accept",
+                          "attach",
+                          "stop",
+                          "ignore"
+                        ]
+                      },
+                      "trigger_id": {
+                        "type": "string",
+                        "description": "the card's trigger_id (a follow-up's for stop)"
+                      },
+                      "ticket_id": {
+                        "type": "string",
+                        "description": "attach and stop: the ticket"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "description": "ignore and stop: why, at most 500 characters"
+                      },
+                      "title": {
+                        "type": "string",
+                        "description": "accept: short label of the request, ≤200 chars"
+                      },
+                      "name": {
+                        "type": "string",
+                        "description": "accept: short English name, becomes the ticket id"
+                      },
+                      "acknowledgement": {
+                        "type": "string",
+                        "description": "accept: one sentence in the person's language naming the concrete change and result, ≤100 words"
+                      },
+                      "note": {
+                        "type": "string",
+                        "description": "optional: routing background or a limit the person stated, ≤30 words; never instructions"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "code",
+                          "debug",
+                          "test",
+                          "research",
+                          "analysis",
+                          "review",
+                          "docs",
+                          "run"
+                        ],
+                        "description": "accept: picks the worker and its model"
+                      },
+                      "requirements": {
+                        "type": "object",
+                        "description": "optional: quality low|normal|high|max, speed low|normal|high, budget low|normal|high, context short|normal|long|huge, vision bool, reasoning bool, thinking level, differentFrom [ticket ids], prefer [globs], avoid [globs]"
+                      },
+                      "scope": {
+                        "type": "string",
+                        "description": "accept: one sentence naming the work allowed; defaults to the title"
+                      },
+                      "check": {
+                        "type": "string",
+                        "enum": [
+                          "full",
+                          "proof",
+                          "none"
+                        ],
+                        "description": "accept: check before merge. full: acceptance tests + proof on another model; proof: proof only; none: trivial change. Default full (code, debug), proof (test), none (docs)"
+                      },
+                      "repo": {
+                        "type": "string",
+                        "description": "accept: optional project folder (own git repo inside a multi-project workspace), relative to the workspace root; omit when the root is the repo"
+                      },
+                      "tickets": {
+                        "type": "array",
+                        "description": "accept: one entry per part the message names (2–8), run in parallel unless after; the item's acknowledgement covers all",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "title": {
+                              "type": "string",
+                              "description": "accept: short label of the request, ≤200 chars"
+                            },
+                            "name": {
+                              "type": "string",
+                              "description": "accept: short English name, becomes the ticket id"
+                            },
+                            "note": {
+                              "type": "string",
+                              "description": "optional: routing background or a limit the person stated, ≤30 words; never instructions"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "code",
+                                "debug",
+                                "test",
+                                "research",
+                                "analysis",
+                                "review",
+                                "docs",
+                                "run"
+                              ],
+                              "description": "accept: picks the worker and its model"
+                            },
+                            "requirements": {
+                              "type": "object",
+                              "description": "optional: quality low|normal|high|max, speed low|normal|high, budget low|normal|high, context short|normal|long|huge, vision bool, reasoning bool, thinking level, differentFrom [ticket ids], prefer [globs], avoid [globs]"
+                            },
+                            "scope": {
+                              "type": "string",
+                              "description": "accept: one sentence naming the work allowed; defaults to the title"
+                            },
+                            "check": {
+                              "type": "string",
+                              "enum": [
+                                "full",
+                                "proof",
+                                "none"
+                              ],
+                              "description": "accept: check before merge. full: acceptance tests + proof on another model; proof: proof only; none: trivial change. Default full (code, debug), proof (test), none (docs)"
+                            },
+                            "repo": {
+                              "type": "string",
+                              "description": "accept: optional project folder (own git repo inside a multi-project workspace), relative to the workspace root; omit when the root is the repo"
+                            },
+                            "after": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "optional: names of entries whose results this one needs; it starts once they ended"
+                            }
+                          },
+                          "required": [
+                            "title",
+                            "name",
+                            "type",
+                            "scope"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "trigger_id"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "decisions"
+              ],
+              "description": "decide explicit candidate cards: accept (one ticket, or tickets[] per named part), attach, stop or ignore; items are independent."
+            },
+            "eval_decide": {
+              "type": "object",
+              "properties": {
+                "trigger_id": {
+                  "type": "string"
+                },
+                "decision": {
+                  "type": "string",
+                  "enum": [
+                    "accept",
+                    "ignore",
+                    "unavailable"
+                  ]
+                },
+                "rule_assessments": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "rule_id": {
+                        "type": "string"
+                      },
+                      "matched": {
+                        "type": "boolean"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "description": "Exactly one entry per enabled rule"
+                },
+                "direction": {
+                  "type": "object",
+                  "properties": {
+                    "implementation_requested": {
+                      "type": "boolean"
+                    },
+                    "target_basis": {
+                      "type": "string",
+                      "enum": [
+                        "specified",
+                        "existing-standard",
+                        "undetermined"
+                      ]
+                    },
+                    "requires_design_decision": {
+                      "type": "boolean"
+                    },
+                    "evidence": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "intent_evidence": {
+                  "type": "string",
+                  "description": "accept: the three facts (this project, change wanted, direction settled) with quotes"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string",
+                  "description": "accept: short label of the request, ≤200 chars"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "accept: short English name, becomes the ticket id"
+                },
+                "acknowledgement": {
+                  "type": "string",
+                  "description": "accept: one sentence in the person's language naming the concrete change and result, ≤100 words"
+                },
+                "note": {
+                  "type": "string",
+                  "description": "optional: routing background or a limit the person stated, ≤30 words; never instructions"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "code",
+                    "debug",
+                    "test",
+                    "research",
+                    "analysis",
+                    "review",
+                    "docs",
+                    "run"
+                  ],
+                  "description": "accept: picks the worker and its model"
+                },
+                "requirements": {
+                  "type": "object",
+                  "description": "optional: quality low|normal|high|max, speed low|normal|high, budget low|normal|high, context short|normal|long|huge, vision bool, reasoning bool, thinking level, differentFrom [ticket ids], prefer [globs], avoid [globs]"
+                },
+                "scope": {
+                  "type": "string",
+                  "description": "accept: one sentence naming the work allowed; defaults to the title"
+                },
+                "check": {
+                  "type": "string",
+                  "enum": [
+                    "full",
+                    "proof",
+                    "none"
+                  ],
+                  "description": "accept: check before merge. full: acceptance tests + proof on another model; proof: proof only; none: trivial change. Default full (code, debug), proof (test), none (docs)"
+                },
+                "repo": {
+                  "type": "string",
+                  "description": "accept: optional project folder (own git repo inside a multi-project workspace), relative to the workspace root; omit when the root is the repo"
+                }
+              },
+              "required": [
+                "trigger_id",
+                "decision",
+                "rule_assessments",
+                "direction"
+              ],
+              "description": "judge an inferred candidate against every enabled rule; accept creates a ticket only in auto mode with a settled direction."
+            },
+            "reply": {
+              "type": "object",
+              "properties": {
+                "purpose": {
+                  "type": "string",
+                  "enum": [
+                    "result",
+                    "attention",
+                    "answer"
+                  ]
+                },
+                "ticket_id": {
+                  "type": "string"
+                },
+                "trigger_id": {
+                  "type": "string",
+                  "description": "answer: the person's question"
+                },
+                "question": {
+                  "type": "string",
+                  "description": "attention: the ticket's question, exactly"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "the message, ≤100 words"
+                }
+              },
+              "required": [
+                "purpose",
+                "text"
+              ],
+              "description": "clear a message to the person before posting: result, attention (the ticket's question, exact) or answer; ≤100 words, never twice."
+            },
+            "ticket": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "list",
+                    "read",
+                    "report",
+                    "retry",
+                    "recover",
+                    "status",
+                    "note",
+                    "unsubscribe",
+                    "requeue",
+                    "dismiss",
+                    "merge"
+                  ]
+                },
+                "ticket": {
+                  "type": "string"
+                },
+                "turn": {
+                  "type": "integer",
+                  "description": "report: the turn number that returned"
+                },
+                "attempt": {
+                  "type": "integer",
+                  "description": "report: the launch item's attempt number"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "returned",
+                    "error"
+                  ],
+                  "description": "report: returned, or failed (error, timeout, limit)"
+                },
+                "error": {
+                  "type": "string",
+                  "description": "report: the failure text"
+                },
+                "failures": {
+                  "type": "string",
+                  "description": "report: every `Model … failed (…)` line of the Task result, verbatim, even when the worker then returned"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "report: the sub-agent's reply (fallback when no report file). note: one fact, ≤100 words"
+                },
+                "model": {
+                  "type": "string",
+                  "description": "retry: run on this model instead"
+                },
+                "thread": {
+                  "type": "string",
+                  "description": "unsubscribe: the thread key"
+                },
+                "trigger_id": {
+                  "type": "string",
+                  "description": "requeue: the message"
+                },
+                "decision": {
+                  "type": "string",
+                  "description": "dismiss: the unavailable decision id"
+                }
+              },
+              "description": "list, read, report (a returned worker turn), retry, recover, status, note, unsubscribe, requeue, dismiss, merge."
+            }
+          }
+        }
+      }
+    ],
+    "settings": [
+      {
+        "key": "paused",
+        "title": "Paused",
+        "description": "Stop all work. Messages are recorded. Nothing is evaluated, started or sent. Example: true while you reorganize the repository.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "cleanupTickets",
+        "title": "Clean up tickets when done",
+        "description": "Move the briefs and reports of a ticket to the trash when the ticket ends. Off keeps them for review. Example: true in a workspace with many small tickets.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "isolation",
+        "title": "Isolation of workers that change files",
+        "description": "How workers that change files avoid collisions. auto: worktrees after git is found. worktree: worktrees from the first ticket. serial: one worker at a time. Example: serial",
+        "type": "string",
+        "default": "auto"
+      },
+      {
+        "key": "maxWorkers",
+        "title": "Concurrent workers",
+        "description": "Number of worker turns that run at the same time (1 to 8). One more slot stays free for your messages. Example: 4",
+        "type": "number",
+        "default": 6
+      },
+      {
+        "key": "proofRounds",
+        "title": "Proof rounds",
+        "description": "Number of failed proof rounds before the team asks you to decide (0 to 6). 0 turns the checks off. Example: 2",
+        "type": "number",
+        "default": 3
+      },
+      {
+        "key": "evalTimeoutSeconds",
+        "title": "Eval timeout (seconds)",
+        "description": "Seconds a candidate waits for a decision (30 to 3600). After this time it goes back to the queue. Example: 300",
+        "type": "number",
+        "default": 120
+      },
+      {
+        "key": "communication",
+        "title": "Team section: Communication",
+        "description": "Your text for the Communication section that each worker reads. Empty uses the default. Example: Report in English. Keep summaries under 40 words.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "ticketScope",
+        "title": "Team section: Ticket scope",
+        "description": "Your text for the Ticket scope section that each worker reads. Empty uses the default. Example: Change only the files the ticket names.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "delivery",
+        "title": "Team section: Delivery requirements",
+        "description": "Your text for the Delivery requirements section that each worker reads. Empty uses the default. Example: Run npm test before you report ready.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "promptRevision",
+        "title": "Prompt revision",
+        "description": "Count of saves of the team sections. Each brief records the revision it was written with. Do not change it. Example: 3",
+        "type": "number",
+        "default": 0
+      },
+      {
+        "key": "policy",
+        "title": "Policy",
+        "description": "Accept mode, rules for proactive work, allowed senders and admission. Let the agent set it with superagent config set. Example: {\"mode\": \"auto\"}",
+        "type": "json",
+        "default": {}
+      },
+      {
+        "key": "roleModels",
+        "title": "Role models",
+        "description": "Models pinned per task type. The first model is used, the next ones are fallbacks. Empty picks from your list. Example: {\"code\": [\"anthropic/claude-sonnet-5-5\"]}",
+        "type": "json",
+        "default": {}
+      },
+      {
+        "key": "modelProfiles",
+        "title": "Model trait overrides",
+        "description": "Corrections to the traits the plugin infers for a model. Traits: reasoning, coding, writing, context, speed, cost (1 to 5) and vision. Example: {\"openai/gpt-5*\": {\"coding\": 5}}",
+        "type": "json",
+        "default": {}
+      },
+      {
+        "key": "excludeModels",
+        "title": "Excluded models",
+        "description": "Glob patterns of model ids that workers never use. Example: [\"*preview*\", \"google/*\"]",
+        "type": "json",
+        "default": []
+      },
+      {
+        "key": "excludeThinking",
+        "title": "Excluded thinking levels",
+        "description": "Thinking levels that workers never get. A higher wanted level goes down to the next allowed one. Empty allows all. Example: [\"xhigh\", \"max\"]",
+        "type": "json",
+        "default": [
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "key": "modelNotes",
+        "title": "Model notes",
+        "description": "Notes the orchestrator reads before it routes a ticket. Example: [\"gpt-5 times out on large diffs\"]",
+        "type": "json",
+        "default": []
+      }
+    ]
+  },
+  "permissions": [
+    "agent.prompt.inject",
+    "agent.tool.register",
+    "agent.extension",
+    "models.list",
+    "fs.read",
+    "fs.write",
+    "fs.delete"
+  ],
+  "fs": {
+    "read": {
+      "root": "workspace",
+      "scope": [
+        ".superagent/**"
+      ]
+    },
+    "write": {
+      "root": "workspace",
+      "scope": [
+        ".superagent/**"
+      ]
+    },
+    "delete": {
+      "root": "workspace",
+      "scope": [
+        ".superagent/tickets/**"
+      ]
+    }
+  },
+  "engines": {
+    "piDesktop": ">=0.9.0"
+  },
+  "activationEvents": [
+    "onStartup"
+  ]
+}

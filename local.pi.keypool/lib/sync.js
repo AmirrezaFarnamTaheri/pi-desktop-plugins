@@ -1,0 +1,323 @@
+"use strict";
+
+/**
+ * Catalogue sync.
+ *
+ * The pool must cover whatever providers you actually configured — including the
+ * custom ones you added by hand (a base URL you typed, no vendor identity). The
+ * plugin API cannot see those: `models.list` returns `{providerId, modelId}`
+ * with no endpoint. So the source of truth is the app's own provider table:
+ *
+ *   ~/.pi-desktop/pi.sqlite → providers(id, name, vendor_key, api_style,
+ *                                       base_url, enabled, owner_plugin_id,
+ *                                       config_json)
+ *
+ * It is opened **read-only**, one SELECT, and only the columns this module needs:
+ * no secrets (`secret_ref` is never read), no other table, no writes.
+ *
+ * Rows owned by this plugin are skipped — they are the pool's own providers, and
+ * feeding them back in would make the catalogue grow on every sync.
+ */
+
+const fs = require("node:fs");
+
+const OWNER_PLUGIN_ID = "local.pi.keypool";
+const MAX_SYNCED_MODELS = 8;
+const DEFAULT_CONTEXT_WINDOW = 128_000;
+const DEFAULT_MAX_TOKENS = 8_192;
+const MAX_NAME_LENGTH = 60;
+
+/** Compare endpoints ignoring a trailing slash and case, which vendors vary on. */
+function normalizeBaseUrl(url) {
+  return String(url ?? "")
+    .trim()
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * A stable pool id for an app provider.
+ *
+ * Derived from the app's provider id, not from its name: renaming a provider in
+ * Settings must not orphan the keys you already put in its pool. `p_` + the
+ * id with non-alphanumerics stripped is deterministic and fits the host's
+ * `[a-zA-Z][a-zA-Z0-9_-]{0,63}` rule.
+ */
+function poolIdForRow(row) {
+  const flat = String((row && row.id) || "").replace(/[^a-zA-Z0-9]/g, "");
+  if (!flat) return null;
+  const id = `p_${flat}`.slice(0, 63);
+  return /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(id) ? id : null;
+}
+
+/** The app stores models as persisted bindings; keep the ones the host can use. */
+function modelsForRow(row) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String((row && row.config_json) || "{}"));
+  } catch {
+    return [];
+  }
+  const models = Array.isArray(parsed && parsed.models) ? parsed.models : [];
+  const out = [];
+  const seen = new Set();
+  for (const model of models) {
+    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+    if (!id || id.length > 256 || seen.has(id)) continue;
+    seen.add(id);
+    const contextWindow = Number(model && model.contextWindow);
+    const maxTokens = Number(model && model.maxTokens);
+    out.push({
+      id,
+      contextWindow: Number.isInteger(contextWindow) && contextWindow > 0 ? contextWindow : DEFAULT_CONTEXT_WINDOW,
+      maxTokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS,
+    });
+    if (out.length >= MAX_SYNCED_MODELS) break;
+  }
+  return out;
+}
+
+/**
+ * Turn one app provider row into a pool catalogue entry, or null when the row
+ * cannot back a pool (no endpoint, disabled, owned by a plugin, no models).
+ */
+function entryFromRow(row) {
+  if (!row) return null;
+  if (row.enabled === 0 || row.enabled === false) return null;
+  if (row.owner_plugin_id) return null;
+  const baseUrl = String(row.base_url || "").trim();
+  if (!/^https?:\/\//i.test(baseUrl)) return null;
+  const id = poolIdForRow(row);
+  if (!id) return null;
+  const models = modelsForRow(row);
+  if (models.length === 0) return null;
+
+  const label = String(row.name || "").trim() || id;
+  const name = `${label.slice(0, MAX_NAME_LENGTH)} key pool`;
+
+  return {
+    id,
+    name,
+    vendorKey: String(row.vendor_key || "custom").trim() || "custom",
+    baseUrl,
+    apiStyle: String(row.api_style || "chat_completions").trim() || "chat_completions",
+    category: "Key Pool",
+    probePath: "/models",
+    models,
+    // Provenance, so the panel can say where this entry came from.
+    origin: "app",
+    appProviderId: String(row.id || ""),
+    // Presence only: whether the app already holds a key for this provider. The
+    // key itself lives in the app's secret store and is never read here.
+    appHasKey: Boolean(Number(row.has_secret)),
+  };
+}
+
+/**
+ * Which pool providers the host currently holds a credential for.
+ *
+ * A plugin provider row keeps its OAuth credential in `secret_ref`, so presence —
+ * never the value, which is never read — is the whole test. Row ids are
+ * `plugin:<pluginId>:<contributionId>`, and the contribution id is the pool id.
+ *
+ * This is what decides whether the card can serve a request at all: keys in the
+ * pool are not enough, the host needs a credential of its own to refresh.
+ *
+ * @returns {Set<string>} pool ids that are connected
+ */
+function connectedPoolIds(rows, ownerPluginId = OWNER_PLUGIN_ID) {
+  const ids = new Set();
+  const head = `plugin:${ownerPluginId}:`;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || row.owner_plugin_id !== ownerPluginId) continue;
+    if (Number(row.has_secret) !== 1) continue;
+    const id = String(row.id || "");
+    if (!id.startsWith(head)) continue;
+    const contribution = id.slice(head.length);
+    if (!contribution) continue;
+    ids.add(contribution);
+  }
+  return ids;
+}
+
+/**
+ * Read the app's provider table. Any failure (no file, no `node:sqlite`, a lock,
+ * a schema change) yields an empty list: sync is a convenience, never a reason
+ * for the plugin to fail.
+ */
+function readAppProviders(dbPath) {
+  try {
+    if (!dbPath || !fs.existsSync(dbPath)) return { rows: [], error: "provider database not found" };
+    // Loaded lazily so a build without node:sqlite still runs everything else.
+
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db
+        .prepare(
+          `SELECT id, name, vendor_key, api_style, enabled, owner_plugin_id, config_json, base_url,
+                  (CASE WHEN secret_ref IS NULL OR secret_ref = '' THEN 0 ELSE 1 END) AS has_secret
+             FROM providers`,
+        )
+        .all();
+      return { rows, error: null };
+    } finally {
+      try {
+        db.close();
+      } catch {
+        /* nothing to close */
+      }
+    }
+  } catch (error) {
+    return { rows: [], error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** How many models one provider declaration may carry after the merge. */
+const MAX_MERGED_MODELS = 24;
+
+/** Union of two model lists, `primary` first, ids deduplicated and bounded. */
+function mergeModels(primary, secondary) {
+  const out = [];
+  const seen = new Set();
+  const sources = [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])];
+  for (const model of sources) {
+    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(typeof model === "string" ? { id } : { ...model });
+    if (out.length >= MAX_MERGED_MODELS) break;
+  }
+  return out;
+}
+
+/**
+ * Merge the curated catalogue with the synced entries.
+ *
+ * A synced entry wins over a curated one with the same endpoint — it carries the
+ * app's real base URL, style and model bindings, and two declarations on one
+ * endpoint show up as two identical providers in Settings. It wins on everything
+ * *except the id*: for a known endpoint the card keeps the curated id.
+ *
+ * That is the whole point. Keys, the host's provider row and any stored OAuth
+ * credential are all keyed by the provider id, so an id that changes when the app
+ * gains or loses a provider on that endpoint strands all three: the keys become
+ * unreachable, the connected row is refused (the host will not run OAuth for an
+ * undeclared provider) and a dead duplicate card is left behind. An endpoint-derived
+ * id never moves, whichever side of the app the provider is configured on.
+ *
+ * Models are unioned, curated ids first (they resolve for that vendor) and the
+ * app's own bindings after them, bounded so a declaration cannot grow forever.
+ */
+function mergeCatalogue(curated, synced, options) {
+  const merged = [];
+  const seen = new Set();
+
+  const curatedByUrl = new Map();
+  for (const entry of Array.isArray(curated) ? curated : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (!key || curatedByUrl.has(key)) continue;
+    curatedByUrl.set(key, entry);
+  }
+
+  const syncedByUrl = new Map();
+  for (const entry of Array.isArray(synced) ? synced : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (!key || syncedByUrl.has(key)) continue;
+    syncedByUrl.set(key, entry);
+  }
+
+  for (const entry of syncedByUrl.values()) {
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const curatedMatch = curatedByUrl.get(key);
+    merged.push(
+      curatedMatch
+        ? {
+            ...entry,
+            id: curatedMatch.id,
+            models: mergeModels(curatedMatch.models, entry.models),
+          }
+        : entry,
+    );
+  }
+
+  // Once the app has providers of its own, the pool mirrors the app instead of
+  // also offering the curated starter set: a pool for a provider you never
+  // configured cannot rotate anything, and shows up as an empty, broken card.
+  if (options && options.configuredOnly && merged.length > 0) return merged;
+
+  for (const entry of Array.isArray(curated) ? curated : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    merged.push({ ...entry, origin: entry.origin || "catalogue" });
+  }
+  return merged;
+}
+
+/** The provider block that goes into the manifest, from a merged catalogue. */
+function providerDeclarations(entries) {
+  return (Array.isArray(entries) ? entries : []).map((preset) => ({
+    id: preset.id,
+    name: preset.name,
+    category: preset.category || "Key Pool",
+    description: `Rotating key pool for ${String(preset.name).replace(/\s*key pool$/i, "")}. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.`,
+    vendorKey: preset.vendorKey,
+    baseUrl: preset.baseUrl,
+    apiStyle: preset.apiStyle,
+    authKind: "oauth",
+    oauth: { loginLabel: "Connect key pool" },
+    models: (preset.models || []).map((model) => ({ ...model })),
+  }));
+}
+
+/**
+ * Why `entryFromRow` refused a row, in the panel's words.
+ *
+ * Sync drops what it cannot back with a pool. Silence about *why* is what makes
+ * sync look broken, so the panel reports these instead of a bare count.
+ */
+function skipReason(row) {
+  if (!row) return "empty row";
+  if (row.enabled === 0 || row.enabled === false) return "disabled in PI-Desktop";
+  if (row.owner_plugin_id) return `owned by ${row.owner_plugin_id}`;
+  if (!/^https?:\/\//i.test(String(row.base_url || "").trim())) return "no base URL";
+  if (!poolIdForRow(row)) return "unusable provider id";
+  if (modelsForRow(row).length === 0) return "no models bound";
+  return null;
+}
+
+/** The rows sync will skip, each with a reason, for the panel's sync report. */
+function skippedRows(rows) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (entryFromRow(row)) continue;
+    out.push({
+      name: String((row && row.name) || (row && row.id) || "?"),
+      reason: skipReason(row) || "not usable",
+    });
+  }
+  return out;
+}
+
+module.exports = {
+  OWNER_PLUGIN_ID,
+  MAX_SYNCED_MODELS,
+  normalizeBaseUrl,
+  poolIdForRow,
+  modelsForRow,
+  entryFromRow,
+  skipReason,
+  skippedRows,
+  readAppProviders,
+  connectedPoolIds,
+  mergeCatalogue,
+  mergeModels,
+  MAX_MERGED_MODELS,
+  providerDeclarations,
+};
