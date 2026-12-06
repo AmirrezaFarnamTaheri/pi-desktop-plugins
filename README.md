@@ -29,3 +29,7 @@ Install Playwright with `npm install --no-save playwright@1.56.1` and `npx playw
 ### Native host transport compatibility
 
 The workbench bus checks manifest publish/subscribe permissions and topic declarations, excludes the publisher, isolates subscriber context, and enforces bounded payloads and rate limits. `pi.net.fetch` checks declared network domains (or the explicit `net.anyHost` permission and manifest setting) on every redirect, limits response sizes, and does not forward recognized credential headers across origins. These are host-shim contracts for trusted local plugins, not an operating-system sandbox for arbitrary Node code. Reference: PI-Desktop host at `257e0ce1e6f45d8d2a5f2877e48629e33a9c0b28`, `packages/plugin-sdk/src/bus-topics.ts` and `apps/desktop/electron/main/plugin-runtime.ts`.
+
+### Upgrade note: Superagent personas
+
+Older workbench versions installed `superagent-writer.md` and `superagent-reader.md` into `~/.agents/subagents/`. The workbench now uses its plugin data directory. Inspect those two old files and remove them manually **only if you know they were created by the old workbench and are not used by native PI-Desktop**. They share names with the native plugin; no automatic deletion is performed. Network response limits apply to both the options-object and URL/init forms; the latter returns a buffered Fetch `Response`.

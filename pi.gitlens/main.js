@@ -534,7 +534,7 @@ async function onPanelInvoke(channel, payload) {
   switch (channel) {
     case "git.state": {
       const workspace = await pi.workspace.get();
-      const root = workspace?.path ? await resolveRepoRoot(workspace.path) : null;
+      const root = workspace?.path ? await resolveRepoRoot(workspace.path).catch(() => null) : null;
       return {
         ok: true,
         state: panelState,

@@ -43,30 +43,38 @@ function runExtensionSimulation(extension, input = {}, options = {}) {
     XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, XDG_CACHE_HOME: home, TMPDIR: root, TEMP: root, TMP: root,
     PI_SKILL_HUB_DATA_DIR: data });
   return new Promise((resolve, reject) => {
-    let child, outcome;
-    const cleanup = () => fs.rmSync(root, { recursive: true, force: true });
+    let child, outcome, timer, settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { fs.rmSync(root, { recursive: true, force: true }); }
+      catch (cleanupError) { if (!error) error = cleanupError; }
+      if (error) reject(error); else resolve(result);
+    };
     try {
       child = fork(path.join(__dirname, 'workbench-extension-worker.cjs'), [], {
         cwd: workspace, env, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       });
-    } catch (error) { cleanup(); reject(error); return; }
-    const timer = setTimeout(() => {
-      outcome = { error: 'Extension simulation timed out' };
-      child.kill('SIGKILL');
+    } catch (error) { finish(error); return; }
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(new Error('Extension simulation timed out'));
     }, options.timeoutMs ?? 15000);
     child.once('message', (message) => { if (!outcome) outcome = message; });
-    child.once('error', (error) => { outcome = { error: error.message }; });
+    child.once('error', (error) => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(error);
+    });
     child.once('exit', (code) => {
-      clearTimeout(timer);
-      cleanup();
-      if (!outcome || outcome.error) reject(new Error(outcome?.error || 'Extension worker exited (' + code + ')'));
-      else resolve(outcome.result);
+      if (!outcome || outcome.error) finish(new Error(outcome?.error || 'Extension worker exited (' + code + ')'));
+      else finish(null, outcome.result);
     });
     child.send({
       extension: path.resolve(extension), workspace, sessionId: input.sessionId || 'simulation',
       hook, calls, systemPrompt: input.systemPrompt || 'You are a helpful coding assistant.',
       messages: Array.isArray(input.messages) ? input.messages : [],
-    }, (error) => { if (error) { outcome = { error: error.message }; child.kill(); } });
+    }, (error) => { if (error) { try { child.kill('SIGKILL'); } catch {} finish(error); } });
   });
 }
 module.exports = { runExtensionSimulation };

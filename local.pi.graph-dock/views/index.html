@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="pi-plugin-chrome" content="v3" />
   <title>Graph Dock</title>
-  <script src="appearance-boot.js"></script>
   <style>
     :root {
       color-scheme: light;
@@ -120,6 +119,7 @@
     @media(max-width:410px){header{padding:10px 10px 8px;gap:8px}.brand{width:30px;height:30px}h1{font-size:15px}main{padding:0 7px 7px;gap:7px}.tools{gap:6px}.search-wrap{flex-basis:100%}.segmented button{padding-inline:9px}#changedBtn{margin-left:auto}.graph-top{padding:7px 8px}.direction{font-size:10px}.graph-bottom{padding:5px 6px}.stage{padding:8px}aside{max-height:38%}.graph-panel{min-height:126px}}
     @media(prefers-reduced-motion:no-preference){button,.node-bg{transition:background-color .12s,stroke .12s,fill .12s}}
   </style>
+  <script src="appearance-boot.js"></script>
 </head>
 <body>
   <header>
@@ -303,7 +303,7 @@
       if(!scene.nodes.length){empty(state.onlyChanged?t('No changed source files'):t('No source files'),state.onlyChanged?t('Deleted files, if any, are listed under Working tree.'):t('The scan returned no matching files.'));el('sceneInfo').textContent=t('No matching nodes');['zoomOut','zoomIn','fitBtn'].forEach(id=>el(id).disabled=true);return;}
       const plan=layout(scene,canvas.clientWidth);state.plan=plan;
       const info=[phrase(`${scene.nodes.length}${scene.omitted?' of '+scene.total:''} ${scene.unit}`,`${scene.nodes.length}${scene.omitted?' / '+scene.total:''} 个${t(scene.unit)}`),`${scene.edges.length} ${scene.aggregated?t('folder links'):t('links')}`];
-      if(scene.aggregated)info.push(t('Open a folder to see files'));if(scene.omitted)info.push(phrase(`${scene.omitted} omitted — search all scanned files`,`已省略 ${scene.omitted} 项，可搜索全部已扫描文件`));if(scene.hiddenEdges)info.push(phrase(`${scene.hiddenEdges} imports outside display`,`${scene.hiddenEdges} 项导入未显示`));if(scene.inner)info.push(phrase(`${scene.inner} within folders`,`文件夹内部 ${scene.inner} 项导入`));if(plan.cycles.length)info.push(`${plan.cycles.length} ${scene.aggregated?'folder ':''}${plan.cycles.length===1?t('cycle group'):t('cycle groups')}`);el('sceneInfo').textContent=info.join(' · ');
+      if(scene.aggregated)info.push(t('Open a folder to see files'));if(scene.omitted)info.push(phrase(`${scene.omitted} omitted — search all scanned files`,`已省略 ${scene.omitted} 项，可搜索全部已扫描文件`));if(scene.hiddenEdges)info.push(phrase(`${scene.hiddenEdges} imports outside display`,`${scene.hiddenEdges} 项导入未显示`));if(scene.inner)info.push(phrase(`${scene.inner} within folders`,`文件夹内部 ${scene.inner} 项导入`));if(plan.cycles.length)info.push(phrase(`${plan.cycles.length} ${scene.aggregated?'folder ':''}${plan.cycles.length===1?'cycle group':'cycle groups'}`,`${plan.cycles.length} 个${scene.aggregated?'文件夹':''}循环依赖组`));el('sceneInfo').textContent=info.join(' · ');
       el('directionText').textContent=plan.horizontal?t('Importer → dependency'):t('Importer ↓ dependency');
       const root=svg('svg',{viewBox:`0 0 ${plan.width} ${plan.height}`,role:'group','aria-label':el('sceneTitle').textContent});state.svg=root;const defs=svg('defs');defs.append(makeMarker('arrow','var(--edge)'),makeMarker('arrow-active','var(--accent)'));root.append(defs);
       for(const comp of plan.cycles){const ps=comp.map(id=>plan.positions.get(id)).filter(Boolean);if(!ps.length)continue;const minX=Math.min(...ps.map(p=>p.x)),minY=Math.min(...ps.map(p=>p.y)),maxX=Math.max(...ps.map(p=>p.x+W)),maxY=Math.max(...ps.map(p=>p.y+H));root.append(svg('rect',{class:'cycle-mark',x:minX-7,y:minY-7,width:maxX-minX+14,height:maxY-minY+14,rx:12}));}

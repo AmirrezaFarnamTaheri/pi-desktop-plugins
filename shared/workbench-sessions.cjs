@@ -49,7 +49,7 @@ function createSessionStore(sessions, messages) {
       const row = requireRow(sessionId);
       const items = order === 'desc' ? [...row.items].reverse() : row.items;
       const offset = cursor == null ? 0 : Number(cursor);
-      const size = Math.max(1, Math.min(500, Number(limit) || 500));
+      const size = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 500)));
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid message cursor');
       return { items: structuredClone(items.slice(offset, offset + size)), nextCursor: offset + size < items.length ? String(offset + size) : null };
     },

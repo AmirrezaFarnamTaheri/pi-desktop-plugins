@@ -7,6 +7,7 @@ const { THINKING, DEFAULT_EXCLUDE_THINKING, TASK_TYPES, AGENTS, writes, MARKER, 
 
 function createPersonaManager({ getPi, sourceDir, accountOf }) {
   let personaStatus = "not installed yet";
+  const installedBodies = new Map();
   // ---------- personas (~/.agents/subagents, through node:fs) ----------
   const personaSource = () => sourceDir;
   const personaTarget = async () => getPi()?.app?.runtime === "workbench"
@@ -26,9 +27,6 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
     return fallbacks.length ? body.replace(/^(thinkingLevel:.*)$/m, `$1\nfallbackModels: [${fallbacks.join(", ")}]`) : body;
   }
 
-  const FALLBACK_LINE = /^fallbackModels:.*\n?/m;
-  /** A persona without the lines this plugin writes (thinking level, fallbacks), to tell an untouched installed copy from an edited one. */
-  const withoutThinking = (text) => String(text).replace(FALLBACK_LINE, "").replace(THINKING_LINE, "");
 
   /**
    * The host's fallback models of each worker definition: one model per provider account, best first for the
@@ -89,10 +87,13 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
       } catch {
         // missing
       }
+      const previous = installedBodies.get(target);
+      if (previous && current && !current.equals(previous)) continue;
       if (!current || !current.equals(body)) {
         fs.writeFileSync(target, body);
         changed.push(name);
       }
+      installedBodies.set(target, body);
     }
     for (const name of fs.readdirSync(dst)) {
       if (!/^superagent-.*\.md$/.test(name) || wanted.has(name)) continue;
@@ -122,10 +123,11 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
     for (const a of AGENTS) {
       const name = `${a}.md`;
       try {
-        const installed = fs.readFileSync(path.join(dst, name), "utf8");
-        if (withoutThinking(installed) === withoutThinking(fs.readFileSync(path.join(personaSource(), name), "utf8"))) {
-          fs.rmSync(path.join(dst, name), { force: true });
-        }
+        const target = path.join(dst, name);
+        const installed = fs.readFileSync(target);
+        const previous = installedBodies.get(target);
+        if (previous && installed.equals(previous)) fs.rmSync(target, { force: true });
+        installedBodies.delete(target);
       } catch {
         // already gone, or never installed
       }

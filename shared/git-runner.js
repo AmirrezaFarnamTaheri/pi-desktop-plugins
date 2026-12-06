@@ -7,6 +7,7 @@
 
 const { execFile, execFileSync } = require('node:child_process');
 const path = require('node:path');
+const fs = require('node:fs');
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -144,9 +145,10 @@ function changeState(code){if(conflict(code))return 'conflict';if(code==='??')re
 function workspaceChanges(workspace,opts={}){
  const changes=Object.create(null);
  try{
-  const root=runGitSync(workspace,['rev-parse','--show-toplevel'],opts).replace(/\r?\n$/,'');
+  const realWorkspace=fs.realpathSync(workspace);
+  const root=fs.realpathSync(runGitSync(realWorkspace,['rev-parse','--show-toplevel'],opts).replace(/\r?\n$/,''));
   const status=parseStatusPorcelain(runGitSync(root,['status','--porcelain=v1','-z','-uall'],opts));
-  for(const entry of status.entries){const relative=path.relative(path.resolve(workspace),path.resolve(root,entry.path));if(!relative||path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))continue;const state=changeState(entry.x+entry.y);if(state)changes[relative.split(path.sep).join('/')]=state;}
+  for(const entry of status.entries){const relative=path.relative(realWorkspace,path.resolve(root,entry.path));if(!relative||path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))continue;const state=changeState(entry.x+entry.y);if(state)changes[relative.split(path.sep).join('/')]=state;}
   return {repo:true,changes};
  }catch(error){return {repo:false,changes,errorCode:/not a git repository/i.test(error.message || '') ? null : error.code||'GIT_FAILED'};}
 }

@@ -41,7 +41,7 @@ async function simulate(input) {
       const entry = { toolName: call.toolName, blocked, decisions };
       // Never execute the requested tool. Only deliver caller-supplied results.
       if (!blocked && Object.hasOwn(call, 'result')) {
-        entry.resultDecisions = await dispatch('tool_result', { ...event, result: call.result, content: call.result });
+        entry.resultDecisions = await dispatch('tool_result', { ...event, result: call.result, content: call.result, isError: call.isError === true });
       }
       history.push(entry);
     }

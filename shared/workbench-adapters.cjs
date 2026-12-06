@@ -96,7 +96,7 @@ function createBrowserAdapter({ enabled = false, loadPlaywright = () => require(
 }
 
 // A queue per session keeps concurrent prompts from using inconsistent history.
-function createSessionPromptQueue({ store, completion, onTurn = async () => {} }) {
+function createSessionPromptQueue({ store, completion, onTurn = async () => {}, onTurnError = (error) => console.warn('[workbench] Turn listener failed:', error.message) }) {
   const queues = new Map();
   return function prompt({ sessionId, content } = {}) {
     if (!completion.enabled) return Promise.reject(new Error('No workbench completion adapter configured'));
@@ -115,7 +115,9 @@ function createSessionPromptQueue({ store, completion, onTurn = async () => {} }
         usage: output.usage, responseDurationMs: endedAt - startedAt,
         modelId: completion.models()[0]?.id, providerId: 'workbench',
       });
-      await onTurn({ sessionId, user, assistant, startedAt, endedAt, usage: output.usage, modelKey: output.modelKey });
+      // A listener may enqueue and await another prompt for this same session.
+      // Do not hold the serialization queue open while notifying subscribers.
+      void Promise.resolve().then(() => onTurn({ sessionId, user, assistant, startedAt, endedAt, usage: output.usage, modelKey: output.modelKey })).catch(onTurnError);
       return { ok: true, accepted: true, sessionId, messageId: assistant.id };
     });
     queues.set(sessionId, next);

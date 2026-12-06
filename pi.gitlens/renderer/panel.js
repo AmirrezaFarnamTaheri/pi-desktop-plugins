@@ -944,12 +944,13 @@ function applyHostAppearance(appearance) {
 async function syncHostState() {
   const state = await bridge("git.state");
   const repoChanged = repoRoot !== state.repoRoot;
+  const workspaceChanged = workspace?.path !== state.workspace?.path || workspace?.name !== state.workspace?.name;
   repoRoot = state.repoRoot;
   workspace = state.workspace;
   applyHostAppearance(state.appearance);
   const switched = applyRequestedState(state.state);
   if (repoChanged && !switched) renderCurrentView();
-  if (repoChanged || switched) updateStatus();
+  if (repoChanged || workspaceChanged || switched) updateStatus();
 }
 
 async function init() {

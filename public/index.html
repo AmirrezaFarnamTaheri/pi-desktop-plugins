@@ -854,6 +854,7 @@
             try {
               parsedToolArgs = toolArgsInput.value.trim() ? JSON.parse(toolArgsInput.value) : {};
               extras = advancedInput.value.trim() ? JSON.parse(advancedInput.value) : {};
+              if (!extras || typeof extras !== 'object' || Array.isArray(extras)) throw new Error('Advanced input must be a JSON object');
             } catch (err) {
               extOut.hidden = false;
               extOut.textContent = 'Invalid toolArgs JSON: ' + err.message;
@@ -1068,6 +1069,10 @@
                 $('sessionSelect').value = message.payload.sessionId;
                 // The active view now follows the session rather than its old location.
                 state.viewLocation = null;
+                var frame = $('stage').querySelector('iframe');
+                // A stale piViewOpen query wins over getActive during boot.
+                // Recreate that view without the old location, even while loading.
+                if (frame && new URL(frame.src, window.location.href).searchParams.has('piViewOpen')) renderMain();
               }
               forwardHostEvent(message.event, message.payload);
             } catch {}
@@ -1088,7 +1093,8 @@
                 renderMain();
               } else if (location) {
                 state.viewLocation = location;
-                forwardHostEvent('view:open', { path: location });
+                // Persist the target in the new frame URL, so an early event cannot be lost.
+                renderMain();
               }
             } catch {}
           });

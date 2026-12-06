@@ -155,8 +155,12 @@ async function fetchForPlugin(record, input, init, transport = globalThis.fetch)
         url = next;
         continue;
       }
-      if (!optionsForm) return response;
       const bytes = await boundedBody(response, maxBytes);
+      if (!optionsForm) {
+        // Preserve the familiar Response API without returning an unbounded stream.
+        const body = method === 'HEAD' || [204, 205, 304].includes(response.status) ? null : bytes;
+        return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+      }
       const bodyText = responseType === 'base64' ? '' : bytes.toString('utf8');
       const result = {
         status: response.status, statusText: response.statusText, ok: response.ok,
