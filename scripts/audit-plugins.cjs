@@ -16,6 +16,9 @@ const SHARED_TARGETS = [
       'io.github.xideadev.skill-hub/renderer/appearance.js',
       'pi.gitlens/renderer/appearance.js',
       'pi.thinkrail/renderer/appearance.js',
+      'io.github.muzimu217.usage-dashboard/renderer/appearance.js',
+      'io.github.czp0312.subscription-quota/views/appearance.js',
+      'local.pi.graph-dock/views/appearance.js',
     ],
   },
   {
@@ -25,6 +28,9 @@ const SHARED_TARGETS = [
       'io.github.xideadev.skill-hub/renderer/appearance-boot.js',
       'pi.gitlens/renderer/appearance-boot.js',
       'pi.thinkrail/renderer/appearance-boot.js',
+      'io.github.muzimu217.usage-dashboard/renderer/appearance-boot.js',
+      'io.github.czp0312.subscription-quota/views/appearance-boot.js',
+      'local.pi.graph-dock/views/appearance-boot.js',
     ],
   },
   {

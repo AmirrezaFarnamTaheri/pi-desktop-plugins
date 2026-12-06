@@ -39,6 +39,7 @@
   };
   var themeListeners = [];
   var localeListeners = [];
+  var appearanceListeners = [];
   var pollTimer = null;
   var lastFingerprint = "";
 
@@ -86,7 +87,7 @@
       explicitBase(entry) || entry.base,
       entry.theme,
       entry.locale,
-      css ? String(css).length : 0,
+      css ? String(css) : '',
       entry.pluginTheme && entry.pluginTheme.id,
     ].join("|");
   }
@@ -111,7 +112,7 @@
       state.base ||
       documentTheme();
     if (base !== "light" && base !== "dark") base = null;
-    var locale = normalizeLocale(resolved.locale);
+    var locale = normalizeLocale(resolved.locale || state.locale);
     var css = pluginThemeCss(resolved);
     var themeChanged = base && base !== state.base;
     var localeChanged = locale !== state.locale;
@@ -124,7 +125,7 @@
     if (boot) {
       var applied = boot.applyAppearance({
         base: state.themeOverride || incoming || state.base,
-        locale: resolved.locale,
+        locale: locale,
         pluginThemeCss: state.themeOverride === null && css ? css : null,
       });
       if (applied.base === "light" || applied.base === "dark") state.base = applied.base;
@@ -145,6 +146,7 @@
 
     if (themeChanged) notify(themeListeners, state.base);
     if (localeChanged) notify(localeListeners, state.locale);
+    notify(appearanceListeners, { base: state.base, locale: state.locale, raw: state.raw });
     return state;
   }
 
@@ -160,6 +162,7 @@
         if (locale !== state.locale) {
           state.locale = locale;
           notify(localeListeners, locale);
+          notify(appearanceListeners, { base: state.base, locale: state.locale, raw: appearance });
         }
       }
       return;
@@ -224,6 +227,10 @@
     },
     onLocaleChange: function (fn) {
       localeListeners.push(fn);
+    },
+    onAppearanceChange: function (fn) {
+      appearanceListeners.push(fn);
+      return function () { appearanceListeners = appearanceListeners.filter(function (item) { return item !== fn; }); };
     },
     setThemeOverride: setThemeOverride,
     __state: state,

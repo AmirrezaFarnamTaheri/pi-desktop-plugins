@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="pi-plugin-chrome" content="v2" />
     <title>Subscription Quotas</title>
+    <script src="appearance-boot.js"></script>
     <style>
       /*
        */
@@ -40,7 +41,7 @@
         --q-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, monospace;
         --q-motion: 150ms cubic-bezier(0.22, 1, 0.36, 1);
       }
-      :root[data-base="light"] {
+      :root[data-base="light"], :root[data-theme="light"] {
         color-scheme: light;
         --q-bg: #ffffff;
         --q-surface: #f9f9f9;
@@ -567,6 +568,7 @@
       <div id="foot" class="qp-foot"></div>
     </main>
 
+    <script src="appearance.js"></script>
     <script>
       (function () {
         "use strict";
@@ -1331,9 +1333,7 @@
           const base =
             appearance && (appearance.base === "light" || appearance.base === "dark")
               ? appearance.base
-              : window.matchMedia("(prefers-color-scheme: light)").matches
-                ? "light"
-                : "dark";
+              : document.documentElement.dataset.theme === "light" ? "light" : "dark";
           document.documentElement.dataset.base = base;
           const nextLocale =
             appearance && typeof appearance.locale === "string" && appearance.locale
@@ -1347,19 +1347,12 @@
           }
         }
 
-        if (window.pluginBridge && window.pluginBridge.on) {
-          window.pluginBridge.on("appearance:changed", applyAppearance);
+        applyAppearance(window.__appearanceBoot?.cached || null);
+        if (!standalone) {
+          window.__appearance.onAppearanceChange(applyAppearance);
+          window.__appearance.init(window.pluginBridge);
         }
-
-        if (standalone) {
-          applyAppearance(null);
-          void load({});
-        } else {
-          bridgeInvoke("app.getAppearance")
-            .then(applyAppearance)
-            .catch(() => applyAppearance(null));
-          void load({});
-        }
+        void load({});
 
         tickTimer = setInterval(tick, 1000);
         window.addEventListener("beforeunload", () => {

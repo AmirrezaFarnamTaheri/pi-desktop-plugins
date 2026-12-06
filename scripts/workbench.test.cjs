@@ -167,3 +167,22 @@ test('browser adapter rejects disabled operations, forbidden protocols and non-a
   await assert.rejects(() => browser.navigate({ url: 'file:///etc/passwd' }), /Only HTTP/);
   await assert.rejects(() => browser.cdp({ method: 'Browser.getCookies' }), /Unsupported CDP/);
 });
+
+
+test('shared appearance subscribers receive locale and theme changes without treating equal-length CSS as unchanged', () => {
+  const vm = require('node:vm');
+  const listeners = {};
+  const root = { dataset: {}, getAttribute: () => null };
+  const ctx = { window: { localStorage: { setItem() {} } }, document: { documentElement: root, hidden: false, addEventListener() {} }, setInterval: () => 1 };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../shared/appearance.js'), 'utf8'), ctx);
+  const api = ctx.window.__appearance;
+  const seen = [];
+  api.onAppearanceChange((value) => seen.push(value));
+  api.init({ invoke: async () => ({ base: 'light', locale: 'zh-CN' }), on: (event, handler) => { listeners[event] = handler; } });
+  listeners['appearance:changed']({ base: 'dark', locale: 'zh-CN', pluginThemeCss: 'abc' });
+  listeners['appearance:changed']({ base: 'dark', locale: 'zh-CN', pluginThemeCss: 'def' });
+  listeners['appearance:changed']({ base: 'light' });
+  assert.equal(seen.length, 3);
+  assert.equal(seen[1].raw.pluginThemeCss, 'def');
+  assert.equal(seen[2].locale, 'zh-CN');
+});

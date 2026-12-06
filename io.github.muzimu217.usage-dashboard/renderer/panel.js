@@ -196,7 +196,7 @@ const state = {
   status: "loading",
   lastCubeAt: 0,
   pollTimer: null,
-  darkQuery: window.matchMedia("(prefers-color-scheme: dark)"),
+
 };
 
 function defaultPrefs() {
@@ -326,7 +326,7 @@ function resolveLocaleCode(rawLocale) {
 function applyPreferences() {
   const hostBase = state.hostAppearance?.base === "light" || state.hostAppearance?.base === "dark"
     ? state.hostAppearance.base
-    : (state.darkQuery.matches ? "dark" : "light");
+    : (document.documentElement.dataset.theme === "dark" ? "dark" : "light");
   const base = state.prefs.theme === "auto" ? hostBase : state.prefs.theme;
   document.documentElement.dataset.theme = base;
   document.documentElement.style.colorScheme = base;
@@ -1062,10 +1062,6 @@ function bindEvents() {
   });
 
   // While following the system, an OS palette change re-skins live.
-  state.darkQuery.addEventListener?.("change", () => {
-    if (state.prefs.theme === "auto") render();
-  });
-
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void poll(false);
     startPolling();
@@ -1074,19 +1070,14 @@ function bindEvents() {
 
 /* --------------------------------------------------------------------- init */
 
-async function syncHostAppearance() {
-  try {
-    const app = await bridge.invoke("app.getAppearance");
-    if (app && typeof app === "object") {
-      state.hostAppearance = {
-        base: app.base === "dark" || app.theme === "dark" ? "dark" : (app.base === "light" || app.theme === "light" ? "light" : null),
-        locale: app.locale || null,
-      };
-      applyPreferences();
-      render();
-    }
-  } catch {
-    /* keep defaults */
+function syncHostAppearance(app) {
+  if (app && typeof app === "object") {
+    state.hostAppearance = {
+      base: app.base === "dark" || app.base === "light" ? app.base : state.hostAppearance.base,
+      locale: app.locale || state.hostAppearance.locale,
+    };
+    applyPreferences();
+    render();
   }
 }
 
@@ -1094,23 +1085,15 @@ async function init() {
   state.prefs = readStore(PREFS_KEY, defaultPrefs());
   const storedRange = readStore(`${PREFS_KEY}.range`, { range: 30 });
   state.range = RANGES.includes(Number(storedRange.range)) ? Number(storedRange.range) : 30;
+  const cached = window.__appearanceBoot?.cached;
+  if (cached) state.hostAppearance = { base: cached.base, locale: cached.locale };
   applyPreferences();
   renderStaticText();
   render();
   bindEvents();
-  if (typeof bridge.on === "function") {
-    bridge.on("appearance:changed", (app) => {
-      if (app && typeof app === "object") {
-        state.hostAppearance = {
-          base: app.base === "dark" || app.theme === "dark" ? "dark" : (app.base === "light" || app.theme === "light" ? "light" : state.hostAppearance.base),
-          locale: app.locale || state.hostAppearance.locale,
-        };
-        applyPreferences();
-        render();
-      }
-    });
-  }
-  await syncHostAppearance();
+  const appearance = window.__appearance;
+  appearance.onAppearanceChange(syncHostAppearance);
+  appearance.init(bridge);
   await poll(true);
   startPolling();
 }
