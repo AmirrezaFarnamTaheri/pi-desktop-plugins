@@ -23,6 +23,9 @@ const path = require("node:path");
 
 /** Sessions directory, resolved once. */
 function sessionsDir() {
+  if (globalThis.pi?.app?.runtime === "workbench") {
+    return path.join(globalThis.pi.plugin.getDataPath(), "sessions");
+  }
   return path.join(os.homedir(), ".pi-desktop", "sessions");
 }
 

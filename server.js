@@ -7,11 +7,12 @@ const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { auditEcosystem } = require('./scripts/audit-plugins.cjs');
+const { resolveInside, rewriteBridgeCsp, emitScoped } = require('./shared/workbench-runtime.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = '0.0.0.0';
+const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
 const WORKSPACE_ROOT = path.resolve(__dirname);
-const TMP_DATA_ROOT = path.join(os.tmpdir(), 'pi-desktop-workbench-data');
+const TMP_DATA_ROOT = path.resolve(process.env.PI_WORKBENCH_DATA_DIR || path.join(os.tmpdir(), 'pi-desktop-workbench-data'));
 fs.mkdirSync(TMP_DATA_ROOT, { recursive: true });
 
 // Global workbench appearance & host state
@@ -179,14 +180,7 @@ if (!Object.getOwnPropertyDescriptor(globalThis, 'pi')?.get) {
 }
 
 function safeResolveInside(baseDir, relPath) {
-  const clean = String(relPath || '').replace(/^\/+/, '');
-  const resolved = path.resolve(baseDir, clean);
-  if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) {
-    const err = new Error(`Path escapes workspace: ${relPath}`);
-    err.code = 'EACCES';
-    throw err;
-  }
-  return resolved;
+  return resolveInside(baseDir, String(relPath || '').replace(/^\/+/, ''));
 }
 
 function globToRegex(pattern) {
@@ -240,9 +234,7 @@ function walkRelFiles(baseDir, relDir, out, limit = 5000) {
 }
 
 function resolveWorkspaceTarget(workspaceRoot, rel) {
-  return path.isAbsolute(rel)
-    ? safeResolveInside(workspaceRoot, path.relative(workspaceRoot, rel))
-    : safeResolveInside(workspaceRoot, rel);
+  return resolveInside(workspaceRoot, rel);
 }
 
 function createHostFs(workspaceRoot) {
@@ -256,11 +248,11 @@ function createHostFs(workspaceRoot) {
         const full = path.join(target, entry.name);
         let st = null;
         try {
-          st = await fs.promises.stat(full);
+          st = await fs.promises.stat(resolveInside(workspaceRoot, full));
         } catch {
           continue;
         }
-        const cleanRel = String(rel || '').replace(/^\/+|\/+$/g, '');
+        const cleanRel = path.relative(workspaceRoot, target).split(path.sep).join('/');
         const relPath = cleanRel ? `${cleanRel}/${entry.name}` : entry.name;
         results.push({
           name: entry.name,
@@ -387,18 +379,24 @@ function discoverPlugins() {
   return plugins;
 }
 
+function dispatchPluginEvent(record, event, payload) {
+  return emitScoped(record, piStorage, event, payload, (error) => console.warn('[workbench] Plugin event failed:', record.id, event, error));
+}
+
 function updatePluginSettings(record, next) {
   if (next && typeof next === 'object' && !Array.isArray(next)) {
-    Object.assign(record.settings, next);
+    const updated = { ...record.settings, ...next };
     try {
       const settingsPath = path.join(record.dataDir, 'settings.json');
       const tmpPath = `${settingsPath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(record.settings, null, 2), 'utf8');
+      fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, settingsPath);
     } catch (err) {
       console.warn(`[workbench] Failed persisting settings for ${record.id}:`, err.message);
+      throw err;
     }
-    record.events.emit('plugin:settingsChanged', { ...record.settings });
+    record.settings = updated;
+    void dispatchPluginEvent(record, 'plugin:settingsChanged', { ...record.settings });
   }
   return { ...record.settings };
 }
@@ -420,6 +418,7 @@ function createPluginPi(record) {
   const hostFs = createHostFs(WORKSPACE_ROOT);
   return {
     app: {
+      runtime: 'workbench',
       async getAppearance() {
         return {
           theme: hostState.theme,
@@ -505,7 +504,7 @@ function createPluginPi(record) {
         record.events.off(event, fn);
       },
       emit(event, payload) {
-        record.events.emit(event, payload);
+        void dispatchPluginEvent(record, event, payload);
       },
     },
     services: {
@@ -639,7 +638,6 @@ async function ensurePluginLoaded(record) {
     }
     try {
       await piStorage.run(record.pi, async () => {
-        fallbackPi = record.pi;
         const mod = require(mainPath);
         record.mod = mod;
         const loader = typeof mod.onLoad === 'function' ? mod.onLoad : typeof mod.activate === 'function' ? mod.activate : null;
@@ -782,7 +780,7 @@ app.post('/api/appearance', (req, res) => {
     locale: hostState.locale,
   };
   for (const rec of plugins.values()) {
-    if (rec.loaded) rec.events.emit('appearance:changed', payload);
+    if (rec.loaded) void dispatchPluginEvent(rec, 'appearance:changed', payload);
   }
   res.json(payload);
 });
@@ -976,8 +974,12 @@ app.post('/api/plugins/:id/settings', async (req, res) => {
   if (!record) return res.status(404).json({ ok: false, error: 'Plugin not found' });
   await ensurePluginLoaded(record);
   const next = req.body && typeof req.body === 'object' ? req.body : {};
-  updatePluginSettings(record, next);
-  res.json({ ok: true, settings: record.settings, plugin: serializePlugin(record) });
+  try {
+    await record.pi.plugin.setSettings(next);
+    res.json({ ok: true, settings: record.settings, plugin: serializePlugin(record) });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'Could not persist plugin settings: ' + error.message });
+  }
 });
 
 // Execute a registered command
@@ -1119,14 +1121,7 @@ app.use('/plugins/:id', async (req, res, next) => {
   if (filePath.endsWith('.html') || filePath.endsWith('.htm')) {
     await ensurePluginLoaded(record);
     let html = fs.readFileSync(filePath, 'utf8');
-    // Relax restrictive CSP so injected same-origin `/__pi-bridge.js` fetch calls work cleanly
-    html = html.replace(/connect-src\s+'none'/gi, "connect-src 'self'");
-    html = html.replace(/(<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]+content=["'])([^"']+)(["'])/gi, (_m, p1, csp, p3) => {
-      if (!/connect-src/i.test(csp) && /default-src\s+'none'/i.test(csp)) {
-        return `${p1}${csp.replace(/;\s*$/, '')}; connect-src 'self'${p3}`;
-      }
-      return `${p1}${csp}${p3}`;
-    });
+    html = rewriteBridgeCsp(html);
     const bridgeTag = `<script src="/__pi-bridge.js?pluginId=${encodeURIComponent(record.id)}"></script>`;
     if (/<head[^>]*>/i.test(html)) {
       html = html.replace(/<head[^>]*>/i, (m) => `${m}\n  ${bridgeTag}`);

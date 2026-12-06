@@ -245,7 +245,7 @@ async function resolveWorkspacePath(payloadWorkspace) {
     } catch {}
   }
 
-  if (fs.existsSync(DB_FILE)) {
+  if (p?.app?.runtime !== "workbench" && fs.existsSync(DB_FILE)) {
     try {
       const { DatabaseSync } = require("node:sqlite");
       const db = new DatabaseSync(DB_FILE, { readOnly: true });

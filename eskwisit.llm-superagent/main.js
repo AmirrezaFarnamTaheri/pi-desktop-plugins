@@ -1827,7 +1827,9 @@ function restartAssignment(state, t, recovery, reason) {
 }
 // ---------- personas (~/.agents/subagents, through node:fs) ----------
 const personaSource = () => path.join(__dirname, "subagents");
-const personaTarget = () => path.join(os.homedir(), ".agents", "subagents");
+const personaTarget = () => globalThis.pi?.app?.runtime === "workbench"
+  ? path.join(globalThis.pi.plugin.getDataPath(), "subagents")
+  : path.join(os.homedir(), ".agents", "subagents");
 
 const THINKING_LINE = /^thinkingLevel:[ \t]*(\S+)[ \t]*$/m;
 

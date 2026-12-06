@@ -28,6 +28,10 @@ const SUITES = [
 
 let failed = 0;
 
+console.log('\n=== Running workbench runtime tests ===');
+const workbench = spawnSync(process.execPath, ['--test', path.join(ROOT, 'scripts', 'workbench.test.cjs')], { cwd: ROOT, stdio: 'inherit' });
+if (workbench.status !== 0) failed += 1;
+
 for (const dir of SUITES) {
   const testDir = fs.existsSync(path.join(ROOT, dir, 'tests'))
     ? path.join(ROOT, dir, 'tests')
