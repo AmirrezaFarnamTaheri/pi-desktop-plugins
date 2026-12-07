@@ -325,8 +325,15 @@ const MAX_SYMBOL_BYTES = 64 * 1024;
 /** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
 function collectSymbolSources(root) {
   const entries = [];
-  for (const file of walk(root, MAX_FILES)) {
-    if (entries.length >= MAX_SYMBOL_FILES) break;
+  const candidates = walk(root, MAX_FILES);
+  // Two caps can cut the set short: the walk limit and the symbol file limit.
+  // Either one means a caller must not read the result as complete.
+  let partial = candidates.length >= MAX_FILES;
+  for (const file of candidates) {
+    if (entries.length >= MAX_SYMBOL_FILES) {
+      partial = true;
+      break;
+    }
     const ext = path.extname(file).toLowerCase().slice(1);
     if (!symbols.supported.has(ext)) continue;
     let stat;
@@ -344,6 +351,8 @@ function collectSymbolSources(root) {
     }
     entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });
   }
+  // Carried on the array so every existing caller keeps working unchanged.
+  entries.partial = partial;
   return entries;
 }
 
@@ -389,7 +398,7 @@ async function symbolData(payload) {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,
   });
-  const data = { ok: true, root, ...built, scannedAt: now };
+  const data = { ok: true, root, partial: entries.partial === true, ...built, scannedAt: now };
   symbolCache = { root, at: now, data };
   return data;
 }
@@ -484,6 +493,7 @@ async function onPanelInvoke(channel, payload = {}) {
           data: {
             root: built.root,
             stats: built.stats,
+            partial: built.partial === true,
             symbols: built.symbols,
             calls: built.calls.length,
             note: "Symbols and call edges are heuristic (INFERRED/AMBIGUOUS), not parser-exact.",

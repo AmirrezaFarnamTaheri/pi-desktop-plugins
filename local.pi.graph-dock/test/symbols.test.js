@@ -39,7 +39,7 @@ test("extracts JS/TS functions, classes, methods and arrow functions", () => {
   assert.equal(find(extracted, "render").kind, "method");
   assert.equal(find(extracted, "gamma").kind, "arrow-fn");
   assert.equal(find(extracted, "alpha").line, 1);
-  assert.ok(find(extracted, "alpha").endLine >= 3, "the body end is resolved, not assumed");
+  assert.equal(find(extracted, "alpha").endLine, 3, "alpha ends on its own brace, not inside beta");
 });
 
 test("extracts Python definitions with indentation-scoped bodies", () => {
@@ -135,10 +135,7 @@ test("a local declaration shadows the import, so no edge is invented", () => {
     ext: "js",
     source: [
       "import { helper } from './util';",
-      "export function helper() {",
-      "  return 0;",
-      "}",
-      "export function run() {",
+      "export function run(helper) {",
       "  return helper();",
       "}",
     ].join("\n"),
