@@ -87,6 +87,7 @@ function readState(root) {
             name: String(raw.pending.name).slice(0, 64),
             code: raw.pending.code ? String(raw.pending.code).slice(0, 64) : "",
             count: Number.isFinite(Number(raw.pending.count)) ? Number(raw.pending.count) : THRESHOLD,
+            delivered: raw.pending.delivered === true,
           }
         : null;
     return { recent, pending };
@@ -140,22 +141,30 @@ function noteToolOutcome(root, outcome) {
   state.recent.push({ name, failed });
   if (state.recent.length > WINDOW) state.recent = state.recent.slice(-WINDOW);
 
+  // A pending repair dies with its evidence: once the window no longer holds the
+  // threshold of failures for that tool, the nudge would be describing a loop
+  // that is over.
+  if (state.pending && failuresInWindow(state, state.pending.name) < THRESHOLD) {
+    state.pending = null;
+  }
+
   let triggered = false;
   let code = "";
-  if (failed && failuresInWindow(state, name) >= THRESHOLD) {
+  const failing = failuresInWindow(state, name);
+  if (failed && failing >= THRESHOLD) {
     code = errorCodeOf(event.error);
-    triggered = !state.pending;
-    state.pending = { name, code, count: failuresInWindow(state, name) };
+    // Trigger on a *new* crossing, not on an empty slot: after delivery the
+    // pending record survives with delivered=true, so a fourth failure must not
+    // stage a second nudge for the same loop.
+    if (!state.pending) {
+      state.pending = { name, code, count: failing, delivered: false };
+      triggered = true;
+    } else if (state.pending.name === name) {
+      state.pending = { ...state.pending, code: code || state.pending.code, count: failing };
+    }
   }
   saveState(root, state);
 
-  if (triggered) {
-    try {
-      atomicWrite(repairPath(root), `${buildRepairText(state.pending)}\n`);
-    } catch {
-      /* the pending flag still carries the nudge on the next turn */
-    }
-  }
   return { triggered, code };
 }
 
@@ -176,7 +185,7 @@ function buildRepairText(pending) {
 function consumeRepair(root) {
   if (!root) return "";
   const state = readState(root);
-  if (!state.pending) {
+  if (!state.pending || state.pending.delivered === true) {
     try {
       fs.unlinkSync(repairPath(root));
     } catch {
@@ -185,8 +194,10 @@ function consumeRepair(root) {
     return "";
   }
   const text = buildRepairText(state.pending);
-  state.pending = null;
-  saveState(root, state);
+  const cleared = { ...state, pending: { ...state.pending, delivered: true } };
+  // Claim delivery only once the flag is durable. If the profile is read-only the
+  // same nudge would otherwise repeat on every turn, forever.
+  if (!saveState(root, cleared)) return "";
   try {
     fs.unlinkSync(repairPath(root));
   } catch {
