@@ -47,8 +47,16 @@ function stripNoise(line) {
 function braceBlockEnd(lines, startLine) {
   let depth = 0;
   let opened = false;
+  const first = stripNoise(lines[startLine] || "");
+  // Begin after the parameter list: a default parameter such as `opts = {}`
+  // closes a brace before the body ever opens.
+  const close = first.lastIndexOf(")");
+  const start = close === -1 ? 0 : close + 1;
+  const tail = first.slice(start);
+  // An arrow with an expression body owns only its own line.
+  if (tail.includes("=>") && !tail.includes("{")) return startLine + 1;
   for (let i = startLine; i < lines.length; i += 1) {
-    const text = stripNoise(lines[i]);
+    const text = i === startLine ? tail : stripNoise(lines[i]);
     for (const char of text) {
       if (char === "{") {
         depth += 1;
@@ -212,6 +220,25 @@ function scanRust(lines, push) {
 }
 
 /**
+ * Names in an `export { … }` list mark declarations that were written privately.
+ * The list may span lines, so the match is made across the whole source rather
+ * than per line; `export { helper as runHelper }` exports `helper`.
+ */
+function markNamedExports(source, symbols) {
+  const names = new Set();
+  for (const match of String(source || "").matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const part of match[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/)[0].trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+    }
+  }
+  if (names.size === 0) return;
+  for (const symbol of symbols) {
+    if (names.has(symbol.name)) symbol.exported = true;
+  }
+}
+
+/**
  * Declarations in one file.
  * Never throws: malformed or enormous input yields fewer (or no) symbols.
  */
@@ -238,6 +265,7 @@ function extractSymbols(source, ext) {
     // A pathological file must not fail the whole scan; keep what was found.
   }
 
+  if (language !== "py") markNamedExports(source, result.symbols);
   result.symbols.sort((a, b) => a.line - b.line || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return result;
 }
@@ -402,7 +430,9 @@ function buildSymbolGraph(entries, edges, options) {
     const body = bodyOf(symbol);
     for (const [localName, targets] of candidates) {
       if (!new RegExp(`\\b${escapeForWord(localName)}\\s*\\(`).test(body)) continue;
-      const confidence = targets.length === 1 ? "INFERRED" : "AMBIGUOUS";
+      // One observed target is only unique when discovery was not truncated: if the
+      // candidate scan hit its cap, a second file exporting the name was never seen.
+      const confidence = targets.length === 1 && examined < MAX_CANDIDATES ? "INFERRED" : "AMBIGUOUS";
       for (const target of targets) {
         const key = `${symbol.id}->${target.id}`;
         if (seenCall.has(key)) continue;
