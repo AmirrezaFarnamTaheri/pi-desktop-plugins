@@ -19,6 +19,8 @@
  */
 
 const languages=require("./shared/languages.cjs");
+const analysis = require("./shared/analysis.cjs");
+const symbols = require("./shared/symbols.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
@@ -103,23 +105,32 @@ function isLocalSpecifier(spec) {
   return spec.startsWith(".") || spec.startsWith("@/") || spec.startsWith("~/");
 }
 
+/**
+ * Resolve one specifier, reporting how confident the match is.
+ *
+ * `extracted` — the path as written exists, or an extensionless specifier was
+ * completed to a file with the same stem. `inferred` — it only matched through a
+ * guessed `index.*` file or a `.js` → `.ts`/`.tsx` substitution, which is a
+ * convention rather than a fact.
+ */
 function resolveSpecifier(fromFile, spec, index) {
-  const base = spec.startsWith("@/") || spec.startsWith("~/") ? spec.slice(2) : spec;
-  const target = spec.startsWith("@/") || spec.startsWith("~/")
-    ? path.join(index.root, base)
-    : path.resolve(path.dirname(fromFile), base);
+  const aliased = spec.startsWith("@/") || spec.startsWith("~/");
+  const base = aliased ? spec.slice(2) : spec;
+  const target = aliased ? path.join(index.root, base) : path.resolve(path.dirname(fromFile), base);
 
-  const candidates = [target];
+  const candidates = [{ path: target, kind: "extracted" }];
   if (!path.extname(target)) {
-    for (const ext of CODE_EXTENSIONS) candidates.push(`${target}${ext}`);
-    for (const ext of CODE_EXTENSIONS) candidates.push(path.join(target, `index${ext}`));
+    for (const ext of CODE_EXTENSIONS) candidates.push({ path: `${target}${ext}`, kind: "extracted" });
+    for (const ext of CODE_EXTENSIONS) candidates.push({ path: path.join(target, `index${ext}`), kind: "inferred" });
   } else if ([".js", ".mjs", ".cjs"].includes(path.extname(target))) {
     // TypeScript sources are commonly imported with a .js specifier.
     const stem = target.slice(0, -path.extname(target).length);
-    candidates.push(`${stem}.ts`, `${stem}.tsx`);
+    candidates.push({ path: `${stem}.ts`, kind: "inferred" });
+    candidates.push({ path: `${stem}.tsx`, kind: "inferred" });
   }
   for (const candidate of candidates) {
-    if (index.byPath.has(candidate)) return index.byPath.get(candidate);
+    const node = index.byPath.get(candidate.path);
+    if (node) return { target: node, kind: candidate.kind };
   }
   return null;
 }
@@ -182,13 +193,20 @@ function buildGraph(root, options) {
     if (node.size > 0) node.loc = source.split("\n").length;
 
     const seen = new Set();
-    const add=target=>{if(!target||target.id===node.id||seen.has(target.id))return;seen.add(target.id);edges.push({from:node.id,to:target.id});node.imports++;};
+    // One edge per pair: whichever resolution reached the target first sets the
+    // confidence, so an exact match never gets downgraded to a guess.
+    const add = (target, kind) => {
+      if (!target || target.id === node.id || seen.has(target.id)) return;
+      seen.add(target.id);
+      edges.push({ from: node.id, to: target.id, kind, confidence: analysis.edgeConfidence(kind) });
+      node.imports++;
+    };
     const extracted=languages.dependencies(source,file,index);
-    if(extracted!==null){for(const dep of extracted){if(dep.kind==='external')external++;else if(dep.kind==='unresolved')unresolved++;else for(const target of dep.files)add(index.byPath.get(target));}continue;}
+    if(extracted!==null){for(const dep of extracted){if(dep.kind==='external')external++;else if(dep.kind==='unresolved')unresolved++;else for(const target of dep.files)add(index.byPath.get(target),'extracted');}continue;}
     for (const spec of specifiersOf(source, `.${node.ext}`)) {
       if (!isLocalSpecifier(spec)) {external++;continue;}
-      const target = resolveSpecifier(file, spec, index);
-      if(!target){unresolved++;continue;}add(target);
+      const resolved = resolveSpecifier(file, spec, index);
+      if(!resolved){unresolved++;continue;}add(resolved.target, resolved.kind);
     }
   }
 
@@ -251,6 +269,15 @@ async function graphData(payload) {
     .filter((file) => git.changes[file] === "deleted" && !graph.nodes.some((node) => node.id === file))
     .map((file) => ({ id: file, change: "deleted" }));
 
+  // The structure questions a reviewer asks before touching a file. Three linear
+  // passes over an edge list that is already in memory — no extra IO.
+  const analysisData = {
+    godNodes: analysis.godNodes(graph.nodes, graph.edges),
+    communities: analysis.communities(graph.nodes, graph.edges),
+    cycles: analysis.cycles(graph.nodes, graph.edges),
+    edgeConfidence: analysis.confidenceSummary(graph.edges),
+  };
+
   const data = {
     ok: true,
     root,
@@ -259,6 +286,7 @@ async function graphData(payload) {
     nodes,
     edges: graph.edges,
     deleted,
+    analysis: analysisData,
     externalImports: graph.external,
     unresolvedImports:graph.unresolved, unsupportedLanguages:graph.unsupportedLanguages, unreadableFiles:graph.unreadable, truncatedFiles:graph.truncatedFiles, analysisMode:graph.analysisMode,
     truncated: graph.truncated,
@@ -267,10 +295,68 @@ async function graphData(payload) {
       edges: graph.edges.length,
       changed: changed.length,
       groups: new Set(nodes.map((node) => node.group)).size,
+      communities: analysisData.communities.count,
+      cycles: analysisData.cycles.count,
     },
     scannedAt: now,
   };
   cache = { root, at: now, data };
+  return data;
+}
+
+/* ---------------------------------------------------------------- symbols */
+
+let symbolCache = { root: null, at: 0, data: null };
+const MAX_SYMBOL_FILES = 400;
+const MAX_SYMBOL_BYTES = 64 * 1024;
+
+/** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
+function collectSymbolSources(root) {
+  const entries = [];
+  for (const file of walk(root, MAX_FILES)) {
+    if (entries.length >= MAX_SYMBOL_FILES) break;
+    const ext = path.extname(file).toLowerCase().slice(1);
+    if (!symbols.supported.has(ext)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > MAX_SYMBOL_BYTES) continue;
+    let source;
+    try {
+      source = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });
+  }
+  return entries;
+}
+
+/**
+ * The symbol graph, built on demand.
+ *
+ * Kept out of `graphData` deliberately: the panel polls the file graph every few
+ * seconds, and re-parsing every file for symbols on that path would tax the UI
+ * for an answer it only sometimes needs. Same 4 s window, separate cache entry.
+ */
+async function symbolData(payload) {
+  const graph = await graphData(payload || {});
+  if (!graph.ok) return graph;
+  const root = graph.root;
+  const now = Date.now();
+  if (symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
+    return symbolCache.data;
+  }
+  const entries = collectSymbolSources(root);
+  const built = symbols.buildSymbolGraph(entries, graph.edges, {
+    maxFiles: MAX_SYMBOL_FILES,
+    maxSymbols: 4000,
+  });
+  const data = { ok: true, root, ...built, scannedAt: now };
+  symbolCache = { root, at: now, data };
   return data;
 }
 
@@ -300,6 +386,7 @@ async function onLoad(ctx) {
 
 async function onUnload() {
   cache = { root: null, at: 0, data: null };
+  symbolCache = { root: null, at: 0, data: null };
   const api = hostPi();
   if (api && api.commands && typeof api.commands.unregister === "function") {
     try {
@@ -334,6 +421,45 @@ async function onPanelInvoke(channel, payload = {}) {
         await api.fs.reveal(absolute);
         return { ok: true };
       }
+      case "graph.analysis": {
+        const graph = await graphData({});
+        if (!graph.ok) return graph;
+        if (payload.root && graph.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        return {
+          ok: true,
+          data: {
+            analysisMode: graph.analysisMode,
+            truncated: graph.truncated,
+            godNodes: graph.analysis.godNodes,
+            communities: graph.analysis.communities,
+            cycles: graph.analysis.cycles,
+            edgeConfidence: graph.analysis.edgeConfidence,
+          },
+        };
+      }
+      case "graph.symbols": {
+        const built = await symbolData(payload);
+        if (!built.ok) return built;
+        return {
+          ok: true,
+          data: {
+            root: built.root,
+            stats: built.stats,
+            symbols: built.symbols,
+            calls: built.calls.length,
+            note: "Symbols and call edges are heuristic (INFERRED/AMBIGUOUS), not parser-exact.",
+          },
+        };
+      }
+      case "graph.callers": {
+        const built = await symbolData(payload);
+        if (!built.ok) return built;
+        const found = symbols.callersOf(built, payload.symbol);
+        if (!found) return { ok: false, error: `unknown symbol: ${payload.symbol}` };
+        return { ok: true, data: { root: built.root, ...found } };
+      }
       default:
         return { ok: false, error: `unknown channel ${channel}` };
     }
@@ -348,5 +474,15 @@ module.exports = {
   onPanelInvoke,
   activate: onLoad,
   deactivate: onUnload,
-  __internals: { buildGraph, specifiersOf, changeState, readGitChanges, graphData },
+  __internals: {
+    buildGraph,
+    specifiersOf,
+    changeState,
+    readGitChanges,
+    graphData,
+    symbolData,
+    collectSymbolSources,
+    analysis,
+    symbols,
+  },
 };

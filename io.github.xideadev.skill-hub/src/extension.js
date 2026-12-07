@@ -6,10 +6,85 @@ const store = require("./skill-store.js");
 const learningStore = require("./learning-store.js");
 const prompts = require("./review-prompt.js");
 const compose = require("./prompt-compose.js");
+const rank = require("./skill-rank.js");
+const gateEngine = require("./skill-gate.js");
 
 const PLUGIN_ID = "io.github.xideadev.skill-hub";
 const PLUGIN_VERSION = "0.2.0";
 const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
+
+/* ------------------------------------------------------------ opt-in ranker */
+
+/** "off" unless the host setting says "on". Resolved once per process. */
+let rankerModeFromHost = "off";
+const skillIndexCache = rank.createIndexCache({ maxEntries: 8 });
+
+function normalizeRankerMode(value) {
+  return String(value == null ? "" : value).trim().toLowerCase() === "on" ? "on" : "off";
+}
+
+/** Ask the host once for the setting; any failure leaves ranking off. */
+function primeRankerMode(pi) {
+  try {
+    if (!pi || !pi.plugin || typeof pi.plugin.getSettings !== "function") return;
+    Promise.resolve(pi.plugin.getSettings())
+      .then((settings) => {
+        rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+      })
+      .catch(() => {
+        /* stays off */
+      });
+  } catch {
+    /* stays off */
+  }
+}
+
+/** The user's turn text, wherever this host build puts it. */
+function queryText(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  if (typeof payload.prompt === "string") return payload.prompt;
+  if (typeof payload.content === "string") return payload.content;
+  if (Array.isArray(payload.content)) {
+    return payload.content
+      .map((part) => (typeof part === "string" ? part : part && typeof part.text === "string" ? part.text : ""))
+      .join(" ");
+  }
+  return "";
+}
+
+/**
+ * Rank and gate the enabled skills for this turn.
+ *
+ * Returns `Map(id → provenance note)`, an empty Map when nothing cleared the
+ * gate, or null when ranking is unavailable — the caller then injects the full
+ * index exactly as before. Never throws: a ranker bug must not cost a turn.
+ */
+function selectRankedSkills(skills, payload) {
+  try {
+    const query = queryText(payload).trim();
+    if (!query) return null;
+
+    const docs = skills.map((skill) => ({
+      id: skill.id,
+      path: skill.path || "",
+      name: skill.name || "",
+      description: skill.desc || "",
+      body: skill.content || "",
+    }));
+    const key = docs.map((doc) => `${doc.id}@${doc.body.length}`).sort().join("|");
+    const index = skillIndexCache.get(key, () => rank.buildIndex(docs));
+    const kept = gateEngine.gate(rank.rankSkills(docs, query, { limit: 5, index }), query, { maxSelect: 2 });
+
+    const picked = new Map();
+    for (const entry of kept) {
+      const skill = skills.find((candidate) => candidate.id === entry.id);
+      picked.set(entry.id, `ranked locally; source: ${skill && skill.path ? skill.path : "skill-hub"}`);
+    }
+    return picked;
+  } catch {
+    return null;
+  }
+}
 
 let Type;
 try {
@@ -159,6 +234,8 @@ function isBlockedSkillsWrite(toolName, input) {
  * 3. Queues non-trivial finished turns for background skill-learning review
  */
 function skillHubExtension(pi) {
+  // The host setting decides whether ranking runs at all; off unless "on".
+  primeRankerMode(pi);
   try {
     learningStore.migrateNestedLearned(learningStore.learnedRoot({ scope: "global" }));
   } catch {
@@ -271,10 +348,27 @@ function skillHubExtension(pi) {
       const directInjections = [];
       const indexList = [];
 
+      // Opt-in local ranking (see README). A null result means ranking is off or
+      // unavailable, and the plain full index is injected exactly as before.
+      const ranked = normalizeRankerMode(rankerModeFromHost) === "on"
+        ? selectRankedSkills(activeSkills, payload)
+        : null;
+
       for (const skill of activeSkills) {
         if (cfg.directInjections && cfg.directInjections[skill.id]) {
           directInjections.push(`\n\n--- [Skill: ${skill.name}] ---\n${skill.content}\n`);
-        } else {
+        }
+      }
+      if (ranked) {
+        // The gate returned a short list (possibly empty): inject only that, with
+        // provenance, so the model knows why each skill was offered.
+        for (const skill of activeSkills) {
+          const note = ranked.get(skill.id);
+          if (note) indexList.push(`- \`${skill.name}\` — ${skill.desc} (${note})`);
+        }
+      } else {
+        for (const skill of activeSkills) {
+          if (cfg.directInjections && cfg.directInjections[skill.id]) continue;
           indexList.push(`- \`${skill.name}\` — ${skill.desc}`);
         }
       }

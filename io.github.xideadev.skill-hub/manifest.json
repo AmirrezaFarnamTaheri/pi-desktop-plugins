@@ -131,6 +131,23 @@
         "type": "string",
         "default": ""
       }
+,
+      {
+        "key": "skillRanker",
+        "title": "Rank skills per turn (local BM25 + RRF; off = full index)",
+        "type": "select",
+        "default": "off",
+        "enum": [
+          {
+            "label": "Off (inject the full skill index)",
+            "value": "off"
+          },
+          {
+            "label": "On (rank + gate, inject the top 2)",
+            "value": "on"
+          }
+        ]
+      }
     ],
     "views": [
       {

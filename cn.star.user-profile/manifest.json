@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cn.star.user-profile",
   "name": "User Profile",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "Hermes-style USER.md / MEMORY.md profile: bounded local facts injected each turn.",
   "author": "TheFlareStar",
   "license": "MIT",

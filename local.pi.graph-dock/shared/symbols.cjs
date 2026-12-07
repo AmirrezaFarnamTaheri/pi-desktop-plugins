@@ -1,0 +1,425 @@
+"use strict";
+
+/**
+ * Symbol layer for Graph Dock.
+ *
+ * File→file imports answer "what depends on what". They cannot answer "who calls
+ * this function", which is the question a reviewer asks before changing a
+ * signature. Proper symbol extraction needs a real parser (tree-sitter and its
+ * grammars, native or WASM); that is a dependency this plugin does not take.
+ *
+ * So this module is explicitly heuristic: declaration patterns for the languages
+ * the dock already scans, brace/indentation matching for the body, and word
+ * matching for calls. Everything it produces is therefore tagged INFERRED or
+ * AMBIGUOUS, never EXTRACTED — a wrong "who calls this" is worse than no answer,
+ * so the confidence tag carries the warning.
+ */
+
+const supported = new Set(["js", "jsx", "ts", "tsx", "mjs", "cjs", "py", "go", "rs"]);
+
+/** Beyond this the file is a generated bundle, not something to symbol-scan. */
+const MAX_SOURCE_LINES = 20000;
+/** A symbol body longer than this is scanned for calls only up to the cut. */
+const MAX_BODY_LINES = 400;
+/** Imported names considered per symbol; keeps the matching quadratic-bounded. */
+const MAX_CANDIDATES = 400;
+
+const JS_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "function", "return", "do", "else",
+  "new", "typeof", "delete", "void", "await", "yield", "constructor",
+]);
+
+function normalizeExt(ext) {
+  return String(ext || "").replace(/^\./, "").toLowerCase();
+}
+
+/** Strip strings and comments so brace counting is not fooled by them. */
+function stripNoise(line) {
+  return line
+    .replace(/\/\/.*$/, "")
+    .replace(/\/\*.*?\*\//g, "")
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
+    .replace(/'(?:[^'\\]|\\.)*'/g, "''")
+    .replace(/`(?:[^`\\]|\\.)*`/g, "``");
+}
+
+/** Index of the line that closes the block opened on `startLine`. */
+function braceBlockEnd(lines, startLine) {
+  let depth = 0;
+  let opened = false;
+  for (let i = startLine; i < lines.length; i += 1) {
+    const text = stripNoise(lines[i]);
+    for (const char of text) {
+      if (char === "{") {
+        depth += 1;
+        opened = true;
+      } else if (char === "}") {
+        depth -= 1;
+        if (opened && depth <= 0) return i + 1;
+      }
+    }
+    if (!opened && i > startLine + 2) return startLine + 1;
+  }
+  return Math.min(lines.length, startLine + 1);
+}
+
+/** Index of the last line belonging to a Python block defined at `startLine`. */
+function indentationBlockEnd(lines, startLine) {
+  const base = (lines[startLine].match(/^\s*/) || [""])[0].length;
+  let last = startLine + 1;
+  for (let i = startLine + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const indent = (line.match(/^\s*/) || [""])[0].length;
+    if (indent <= base) break;
+    last = i + 1;
+  }
+  return last;
+}
+
+function pushSymbol(list, seen, symbol) {
+  const key = `${symbol.name}:${symbol.line}:${symbol.kind}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  list.push(symbol);
+}
+
+function scanJsLike(lines, push) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const classMatch = /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(line);
+    if (classMatch) {
+      const endLine = braceBlockEnd(lines, i);
+      push({ name: classMatch[1], kind: "class", line: i + 1, endLine, exported: /^\s*export\b/.test(line) });
+      for (let j = i + 1; j < endLine - 1; j += 1) {
+        const method = /^\s{1,}(?:public\s+|private\s+|protected\s+|static\s+|async\s+|readonly\s+)*([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::\s*[^{]+)?\{/.exec(lines[j]);
+        if (!method || JS_KEYWORDS.has(method[1])) continue;
+        push({
+          name: method[1],
+          kind: "method",
+          line: j + 1,
+          endLine: braceBlockEnd(lines, j),
+          exported: false,
+        });
+      }
+      continue;
+    }
+
+    const fnMatch = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(line);
+    if (fnMatch) {
+      push({
+        name: fnMatch[1],
+        kind: "function",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: /^\s*export\b/.test(line),
+      });
+      continue;
+    }
+
+    const arrow = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*\*?\s*[A-Za-z_$]*\s*\(|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.exec(line);
+    if (arrow) {
+      push({
+        name: arrow[1],
+        kind: "arrow-fn",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: /^\s*export\b/.test(line),
+      });
+    }
+  }
+}
+
+function scanPython(lines, push) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const def = /^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(line);
+    if (def) {
+      push({
+        name: def[2],
+        kind: def[1] ? "method" : "function",
+        line: i + 1,
+        endLine: indentationBlockEnd(lines, i),
+        exported: !def[2].startsWith("_"),
+      });
+      continue;
+    }
+    const cls = /^(\s*)class\s+([A-Za-z_]\w*)/.exec(line);
+    if (cls) {
+      push({
+        name: cls[2],
+        kind: "class",
+        line: i + 1,
+        endLine: indentationBlockEnd(lines, i),
+        exported: !cls[2].startsWith("_"),
+      });
+    }
+  }
+}
+
+function scanGo(lines, push) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fn = /^func\s+(?:\(\s*\w*\s*\*?\s*[A-Za-z_]\w*\s*\)\s*)?([A-Za-z_]\w*)\s*\(/.exec(line);
+    if (fn) {
+      push({
+        name: fn[1],
+        kind: fn[1] === "main" || /^func\s*\(/.test(line) === false ? "function" : "method",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: /^[A-Z]/.test(fn[1]),
+      });
+      continue;
+    }
+    const typeDecl = /^type\s+([A-Za-z_]\w*)\s+(struct|interface)\b/.exec(line);
+    if (typeDecl) {
+      push({
+        name: typeDecl[1],
+        kind: "class",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: /^[A-Z]/.test(typeDecl[1]),
+      });
+    }
+  }
+}
+
+function scanRust(lines, push) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fn = /^\s*(pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+([A-Za-z_]\w*)/.exec(line);
+    if (fn) {
+      push({
+        name: fn[2],
+        kind: "function",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: Boolean(fn[1]),
+      });
+      continue;
+    }
+    const typeDecl = /^\s*(pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)/.exec(line);
+    if (typeDecl) {
+      push({
+        name: typeDecl[2],
+        kind: "class",
+        line: i + 1,
+        endLine: braceBlockEnd(lines, i),
+        exported: Boolean(typeDecl[1]),
+      });
+    }
+  }
+}
+
+/**
+ * Declarations in one file.
+ * Never throws: malformed or enormous input yields fewer (or no) symbols.
+ */
+function extractSymbols(source, ext) {
+  const language = normalizeExt(ext);
+  const result = { symbols: [], truncated: false };
+  if (!supported.has(language) || typeof source !== "string" || !source) return result;
+
+  const lines = source.split(/\r?\n/);
+  if (lines.length > MAX_SOURCE_LINES) {
+    lines.length = MAX_SOURCE_LINES;
+    result.truncated = true;
+  }
+
+  const seen = new Set();
+  const push = (symbol) => pushSymbol(result.symbols, seen, symbol);
+
+  try {
+    if (language === "py") scanPython(lines, push);
+    else if (language === "go") scanGo(lines, push);
+    else if (language === "rs") scanRust(lines, push);
+    else scanJsLike(lines, push);
+  } catch {
+    // A pathological file must not fail the whole scan; keep what was found.
+  }
+
+  result.symbols.sort((a, b) => a.line - b.line || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return result;
+}
+
+function escapeForWord(name) {
+  return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Symbols plus cross-file call edges.
+ *
+ * `entries` is `[{ id, source, ext }]` — sources are supplied by the caller so
+ * this never touches the filesystem. `edges` is the import graph, used only to
+ * know which files a symbol could be calling into.
+ */
+function buildSymbolGraph(entries, edges, options) {
+  const maxFiles = positiveInt(options && options.maxFiles, 400);
+  const maxSymbols = positiveInt(options && options.maxSymbols, 4000);
+  const list = Array.isArray(entries) ? entries : [];
+
+  const imports = new Map();
+  for (const edge of edges || []) {
+    if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (edge.from === edge.to) continue;
+    if (!imports.has(edge.from)) imports.set(edge.from, new Set());
+    imports.get(edge.from).add(edge.to);
+  }
+
+  const symbols = [];
+  const byFile = new Map();
+  const exportedNames = new Map();
+  let skipped = 0;
+  let files = 0;
+
+  for (const entry of list) {
+    if (!entry || typeof entry.id !== "string" || typeof entry.source !== "string") {
+      skipped += 1;
+      continue;
+    }
+    if (!supported.has(normalizeExt(entry.ext))) {
+      skipped += 1;
+      continue;
+    }
+    if (files >= maxFiles || symbols.length >= maxSymbols) {
+      skipped += 1;
+      continue;
+    }
+    files += 1;
+
+    const extracted = extractSymbols(entry.source, entry.ext);
+    const local = [];
+    for (const symbol of extracted.symbols) {
+      if (symbols.length >= maxSymbols) break;
+      const record = {
+        id: `${entry.id}#${symbol.name}`,
+        file: entry.id,
+        name: symbol.name,
+        kind: symbol.kind,
+        line: symbol.line,
+        endLine: symbol.endLine,
+        exported: symbol.exported === true,
+      };
+      local.push(record);
+      symbols.push(record);
+    }
+    byFile.set(entry.id, local);
+
+    const names = new Map();
+    for (const record of local) {
+      if (!record.exported) continue;
+      if (!names.has(record.name)) names.set(record.name, record);
+    }
+    exportedNames.set(entry.id, names);
+  }
+
+  // Body text per symbol, sliced once and reused by every candidate comparison.
+  const bodyOf = (entry, symbol) => {
+    const lines = entry.source.split(/\r?\n/);
+    const from = Math.max(0, symbol.line - 1);
+    const to = Math.min(lines.length, Math.min(symbol.endLine || symbol.line, from + MAX_BODY_LINES));
+    return lines.slice(from, to).join("\n");
+  };
+  const sourceById = new Map();
+  for (const entry of list) {
+    if (entry && typeof entry.id === "string" && typeof entry.source === "string") {
+      sourceById.set(entry.id, entry);
+    }
+  }
+
+  const calls = [];
+  const seenCall = new Set();
+
+  for (const symbol of symbols) {
+    const entry = sourceById.get(symbol.file);
+    if (!entry) continue;
+    const imported = imports.get(symbol.file);
+    if (!imported || imported.size === 0) continue;
+
+    const own = byFile.get(symbol.file) || [];
+    const ownNames = new Set(own.map((record) => record.name));
+
+    // Candidate names: exported symbols of the files this one imports.
+    const candidates = new Map();
+    let examined = 0;
+    for (const targetFile of imported) {
+      const names = exportedNames.get(targetFile);
+      if (!names) continue;
+      for (const [name, record] of names) {
+        if (examined >= MAX_CANDIDATES) break;
+        examined += 1;
+        if (name === symbol.name) continue;
+        // A local declaration with the same name shadows the import.
+        if (ownNames.has(name)) continue;
+        if (!candidates.has(name)) candidates.set(name, []);
+        candidates.get(name).push(record);
+      }
+      if (examined >= MAX_CANDIDATES) break;
+    }
+    if (candidates.size === 0) continue;
+
+    const body = bodyOf(entry, symbol);
+    for (const [name, targets] of candidates) {
+      if (!new RegExp(`\\b${escapeForWord(name)}\\b`).test(body)) continue;
+      const confidence = targets.length === 1 ? "INFERRED" : "AMBIGUOUS";
+      for (const target of targets) {
+        const key = `${symbol.id}->${target.id}`;
+        if (seenCall.has(key)) continue;
+        seenCall.add(key);
+        calls.push({
+          from: symbol.id,
+          to: target.id,
+          confidence,
+          line: symbol.line,
+        });
+      }
+    }
+  }
+
+  calls.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)
+    || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+
+  return {
+    symbols,
+    calls,
+    stats: {
+      files,
+      symbols: symbols.length,
+      calls: calls.length,
+      skipped,
+    },
+  };
+}
+
+/** Callers and callees of one symbol, from a built symbol graph. */
+function callersOf(graph, symbolId) {
+  const symbols = (graph && graph.symbols) || [];
+  const calls = (graph && graph.calls) || [];
+  const known = symbols.find((symbol) => symbol.id === symbolId);
+  if (!known) return null;
+  const callers = [];
+  const callees = [];
+  for (const call of calls) {
+    if (call.to === symbolId) callers.push({ id: call.from, confidence: call.confidence, line: call.line });
+    if (call.from === symbolId) callees.push({ id: call.to, confidence: call.confidence, line: call.line });
+  }
+  const sortById = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  callers.sort(sortById);
+  callees.sort(sortById);
+  return { symbol: known, callers, callees };
+}
+
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.floor(n);
+}
+
+module.exports = {
+  supported,
+  MAX_SOURCE_LINES,
+  MAX_BODY_LINES,
+  extractSymbols,
+  buildSymbolGraph,
+  callersOf,
+};
