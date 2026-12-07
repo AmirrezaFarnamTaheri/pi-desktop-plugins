@@ -554,7 +554,11 @@ function consumeNudge(root, rawConfig) {
 
 function buildFullInjection(root, rawConfig) {
   const own = buildInjection(root, rawConfig);
-  const repair = recall.consumeRepair(root);
+  // The repair nudge talks about the MEMORY snapshot above it, so it is only
+  // meaningful when the plugin and the memory store are both enabled. Otherwise it
+  // would be consumed and injected while describing a block that is not there.
+  const repairConfig = clampConfig(rawConfig || loadConfig(root));
+  const repair = repairConfig.enabled && repairConfig.memoryEnabled ? recall.consumeRepair(root) : "";
   const extra = loadSkillLearningNudge();
   const nudge = consumeNudge(root, rawConfig);
   // Order matters: the repair nudge tells the model to consult the MEMORY

@@ -16,7 +16,7 @@
 
 const TYPE_ONLY = /\.d\.ts$/i;
 const TEST_SEGMENTS = new Set(["test", "tests", "__tests__", "spec", "specs", "__mocks__", "fixtures"]);
-const TEST_BASENAME = /\.(?:test|spec)\.[a-z]+$/i;
+const TEST_BASENAME = /(?:\.(?:test|spec)\.[a-z]+|_test\.go)$/i;
 
 /** Confidence vocabulary, shared with the scanner. Serialised upper-case. */
 const CONFIDENCE = {

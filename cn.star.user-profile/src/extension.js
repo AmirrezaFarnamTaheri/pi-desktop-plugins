@@ -153,7 +153,10 @@ function userProfileExtension(pi) {
   pi.on("tool_execution_end", (event) => {
     noteTool(event);
     try {
-      store.noteToolOutcome(currentRoot(), {
+      const outcomeRoot = currentRoot();
+      // Disabled means disabled: no recall state, no repair file, matching
+      // applyAction, buildInjection and bumpToolCount.
+      if (currentConfig(outcomeRoot).enabled) store.noteToolOutcome(outcomeRoot, {
         name: String((event && (event.toolName || event.name)) || ""),
         failed: toolFailed(event),
         error: toolError(event),

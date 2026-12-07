@@ -453,6 +453,16 @@ async function onLoad(ctx) {
   if (p && p.events && typeof p.events.on === "function") {
     p.events.on("plugin:settingsChanged", () => {
       void syncLearningConfigFromSettings();
+      // The ranker mode is read once at load; re-read it here so toggling the
+      // setting takes effect on the next turn instead of after a restart.
+      try {
+        const sidecar = require("./src/extension.js");
+        if (sidecar && typeof sidecar.refreshRankerMode === "function") {
+          void sidecar.refreshRankerMode(p);
+        }
+      } catch {
+        /* fail off: the ranker stays as it was */
+      }
     });
   }
 

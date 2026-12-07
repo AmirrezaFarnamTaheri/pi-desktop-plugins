@@ -71,7 +71,20 @@ function selectRankedSkills(skills, payload) {
       description: skill.desc || "",
       body: skill.content || "",
     }));
-    const key = docs.map((doc) => `${doc.id}@${doc.body.length}`).sort().join("|");
+    // Fingerprint every field the index and the ranker read: a body edit that
+    // keeps the same length ("staging" -> "testing") must invalidate the cache.
+    const digest = (text) => {
+      let hash = 2166136261;
+      for (let i = 0; i < text.length; i += 1) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return (hash >>> 0).toString(36);
+    };
+    const key = docs
+      .map((doc) => `${doc.id}:${digest([doc.name, doc.description, doc.body].join("\u0000"))}`)
+      .sort()
+      .join("|");
     const index = skillIndexCache.get(key, () => rank.buildIndex(docs));
     // The gate must judge the same text the ranker scored: pass name, description
     // and body through, not just the id (aliases like "resumable backfill" live in
@@ -522,3 +535,15 @@ function skillHubExtension(pi) {
 
 module.exports = skillHubExtension;
 module.exports.default = skillHubExtension;
+
+/** Re-read `skillRanker` from the host; used by the settingsChanged handler. */
+module.exports.refreshRankerMode = async (pi) => {
+  try {
+    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
+      ? await pi.plugin.getSettings()
+      : null;
+    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+  } catch {
+    rankerModeFromHost = "off";
+  }
+};

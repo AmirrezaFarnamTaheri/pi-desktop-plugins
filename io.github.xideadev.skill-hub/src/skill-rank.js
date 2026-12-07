@@ -52,7 +52,6 @@ function tokenize(text) {
   for (const token of latin.split(/[^a-z0-9]+/)) {
     if (token.length < 2) continue;
     if (STOPWORDS.has(token)) continue;
-    if (tokens.includes(token)) continue;
     tokens.push(token);
   }
   return tokens;
