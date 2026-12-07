@@ -383,12 +383,31 @@ function buildSymbolGraph(entries, edges, options) {
     exportedNames.set(entry.id, names);
   }
 
-  const bodyOf = (symbol) => {
+  const bodyOf = (symbol, members) => {
     const lines = linesById.get(symbol.file) || [];
     const from = Math.max(0, symbol.line - 1);
     const to = Math.min(lines.length, Math.min(symbol.endLine || symbol.line, from + MAX_BODY_LINES));
+    // A class body must not inherit its members' calls, so member line ranges are
+    // blanked out before matching; code outside the members stays eligible.
+    const skip = new Set();
+    for (const member of members || []) {
+      const last = member.endLine || member.line;
+      for (let line = member.line; line <= last; line += 1) skip.add(line);
+    }
     // Comments and literals are stripped: a mention is not a call.
-    return lines.slice(from, to).map(stripNoise).join("\n");
+    return lines
+      .slice(from, to)
+      .map((line, index) => (skip.has(from + index + 1) ? "" : stripNoise(line)))
+      .join("\n");
+  };
+
+  // Declaration names per file, built once and reused by every symbol in it.
+  const ownNamesCache = new Map();
+  const ownNamesFor = (file) => {
+    if (!ownNamesCache.has(file)) {
+      ownNamesCache.set(file, (byFile.get(file) || []).map((record) => record.name));
+    }
+    return ownNamesCache.get(file);
   };
 
   const calls = [];
@@ -399,7 +418,7 @@ function buildSymbolGraph(entries, edges, options) {
     if (!imported || imported.size === 0) continue;
 
     const own = byFile.get(symbol.file) || [];
-    const shadow = new Set(own.map((record) => record.name));
+    const shadow = new Set(ownNamesFor(symbol.file));
     const declaration = (linesById.get(symbol.file) || [])[symbol.line - 1] || "";
     for (const name of parameterNames(declaration)) shadow.add(name);
 
@@ -427,7 +446,13 @@ function buildSymbolGraph(entries, edges, options) {
     }
     if (candidates.size === 0) continue;
 
-    const body = bodyOf(symbol);
+    // A call inside a method belongs to the method, not also to its class.
+    const members = symbol.kind === "class"
+      ? own.filter((record) => record !== symbol
+        && record.line > symbol.line
+        && (record.endLine || record.line) <= (symbol.endLine || symbol.line))
+      : [];
+    const body = bodyOf(symbol, members);
     for (const [localName, targets] of candidates) {
       if (!new RegExp(`\\b${escapeForWord(localName)}\\s*\\(`).test(body)) continue;
       // One observed target is only unique when discovery was not truncated: if the

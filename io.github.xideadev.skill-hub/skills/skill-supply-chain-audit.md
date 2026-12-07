@@ -114,14 +114,17 @@ improvisation is where an agent runs something unintended.
 - Does it have a Pitfalls section describing failures actually observed?
 - Is it specific enough to be wrong (named files, commands, values) or generic
   filler that could apply to anything?
-- Do near-duplicate siblings in the same collection share 70%+ of their text? That
-  is bulk generation, and it means nobody read them in context.
+- Do near-duplicate siblings share 70%+ of their text? Treat that as a reason to
+  inspect the variants side by side, not as proof they were bulk-generated or that
+  nobody reviewed them — two hand-written platform variants can be that similar, and
+  only independent evidence (commit history, provenance records, eval runs) supports
+  either claim.
 
 ### 7. Write the verdict
 
 One of, with the evidence attached:
 
-- **Install** — provenance resolved, a license file present and compatible, permissions 1:1 with documented steps, no hard block, verification present.
+- **Install** — provenance resolved, a license file present and compatible, permissions 1:1 with documented steps, no hard block, and no *reachable* execution outside those steps. An unreachable `curl` in a CI workflow the artifact never asks you to run is not a blocker; the same `curl` in a step you are told to run is.
 - **Install with restrictions** — usable, but disable the network path, the hook, or the one over-broad permission; say exactly which.
 - **Blocked** — provenance unresolved, license absent or incompatible, a hard block from step 5, or an unexplained credential/execution path.
 - **Skip** — safe enough but adds nothing over what is already installed; name the overlap.
