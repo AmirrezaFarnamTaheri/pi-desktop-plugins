@@ -192,13 +192,25 @@ function buildGraph(root, options) {
     }
     if (node.size > 0) node.loc = source.split("\n").length;
 
-    const seen = new Set();
-    // One edge per pair: whichever resolution reached the target first sets the
-    // confidence, so an exact match never gets downgraded to a guess.
+    // One edge per pair. A self-import is kept: the file graph view does not draw
+    // it, but cycle analysis needs it. A duplicate pair is upgraded to the
+    // strongest evidence instead of being dropped, so an exact match is never
+    // recorded as a guess just because a speculative import came first.
+    const seen = new Map();
+    const RANK = { extracted: 3, inferred: 2, ambiguous: 1 };
     const add = (target, kind) => {
-      if (!target || target.id === node.id || seen.has(target.id)) return;
-      seen.add(target.id);
-      edges.push({ from: node.id, to: target.id, kind, confidence: analysis.edgeConfidence(kind) });
+      if (!target) return;
+      const existing = seen.get(target.id);
+      if (existing) {
+        if ((RANK[kind] || 0) > (RANK[existing.kind] || 0)) {
+          existing.kind = kind;
+          existing.confidence = analysis.edgeConfidence(kind);
+        }
+        return;
+      }
+      const edge = { from: node.id, to: target.id, kind, confidence: analysis.edgeConfidence(kind) };
+      seen.set(target.id, edge);
+      edges.push(edge);
       node.imports++;
     };
     const extracted=languages.dependencies(source,file,index);
@@ -462,8 +474,11 @@ async function onPanelInvoke(channel, payload = {}) {
         };
       }
       case "graph.symbols": {
-        const built = await symbolData(payload);
+        const built = await symbolData({});
         if (!built.ok) return built;
+        if (payload.root && built.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
         return {
           ok: true,
           data: {
@@ -476,8 +491,13 @@ async function onPanelInvoke(channel, payload = {}) {
         };
       }
       case "graph.callers": {
-        const built = await symbolData(payload);
+        // Build from the active workspace, then reject a stale requested root: passing
+        // payload through would silently scan the previous project.
+        const built = await symbolData({});
         if (!built.ok) return built;
+        if (payload.root && built.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
         const found = symbols.callersOf(built, payload.symbol);
         if (!found) return { ok: false, error: `unknown symbol: ${payload.symbol}` };
         return { ok: true, data: { root: built.root, ...found } };
