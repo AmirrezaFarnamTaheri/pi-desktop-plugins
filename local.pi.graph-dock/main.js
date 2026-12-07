@@ -343,14 +343,36 @@ function collectSymbolSources(root) {
  * for an answer it only sometimes needs. Same 4 s window, separate cache entry.
  */
 async function symbolData(payload) {
-  const graph = await graphData(payload || {});
+  let graph = await graphData(payload || {});
   if (!graph.ok) return graph;
-  const root = graph.root;
+  let root = graph.root;
+  let entries = collectSymbolSources(root);
+
+  // The file graph may be up to CACHE_MS old. If any file we are about to parse
+  // changed since that scan, rebuild both halves instead of mixing snapshots:
+  // otherwise a call edge can name an import the file no longer has.
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const stale = entries.some((entry) => {
+    const node = byId.get(entry.id);
+    if (!node) return true;
+    try {
+      return Math.round(fs.statSync(path.join(root, entry.id)).mtimeMs) !== node.mtime;
+    } catch {
+      return true;
+    }
+  });
+  if (stale) {
+    cache = { root: null, at: 0, data: null };
+    graph = await graphData(payload || {});
+    if (!graph.ok) return graph;
+    root = graph.root;
+    entries = collectSymbolSources(root);
+  }
+
   const now = Date.now();
   if (symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
     return symbolCache.data;
   }
-  const entries = collectSymbolSources(root);
   const built = symbols.buildSymbolGraph(entries, graph.edges, {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,

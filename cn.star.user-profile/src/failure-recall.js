@@ -104,7 +104,13 @@ function saveState(root, state) {
   }
 }
 
-/** Pull the most useful code out of an error string or object. */
+/**
+ * Pull the most useful code out of an error string or object.
+ *
+ * Only a real code is returned. The earlier fallback was the message itself,
+ * which then got persisted to the profile and re-injected into the prompt — so a
+ * failed request carrying a token wrote that token into MEMORY. No code, no text.
+ */
 function errorCodeOf(error) {
   if (!error) return "";
   const text = typeof error === "string"
@@ -112,8 +118,7 @@ function errorCodeOf(error) {
     : String((error && (error.code || error.message)) || "");
   if (!text) return "";
   const match = ERROR_CODE.exec(text);
-  if (match) return match[1];
-  return text.replace(/\s+/g, " ").trim().slice(0, 64);
+  return match ? match[1] : "";
 }
 
 function failuresInWindow(state, name) {

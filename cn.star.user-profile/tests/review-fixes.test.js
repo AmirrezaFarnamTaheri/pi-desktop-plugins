@@ -1,0 +1,65 @@
+"use strict";
+
+/** Regressions for the review findings: each test names the defect it pins. */
+
+const { describe, it, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const store = require("../src/memory-store.js");
+const guard = require("../src/entry-guard.js");
+const recall = require("../src/failure-recall.js");
+
+const tempDirs = [];
+function tempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+});
+
+describe("redaction gaps found in review", () => {
+  it("redacts a short quoted password value", () => {
+    const out = guard.redactSecrets('db password="abc" host=localhost');
+    assert.ok(out.redactions.includes("assignment"));
+    assert.equal(out.text.includes('"abc"'), false);
+    assert.ok(out.text.includes("host=localhost"), "the rest of the line survives");
+  });
+
+  it("still redacts a long bare value", () => {
+    assert.ok(guard.redactSecrets("api_key=abcdef123456").redactions.includes("assignment"));
+  });
+});
+
+describe("error codes are not error messages", () => {
+  it("returns nothing rather than echoing a message that may hold a secret", () => {
+    assert.equal(recall.errorCodeOf("token rejected: ghp_aaaaaaaaaaaaaaaaaaaa"), "");
+    assert.equal(recall.errorCodeOf("plain failure with no code"), "");
+    assert.equal(recall.errorCodeOf("ENOENT: no such file"), "ENOENT");
+  });
+});
+
+describe("a failed read is not an empty store", () => {
+  it("refuses to write over an unreadable store", () => {
+    const root = tempDir("up-refuse-");
+    const cfg = store.saveConfig(root, {});
+    // A directory where USER.md belongs: it exists but cannot be read as a file.
+    fs.mkdirSync(store.fileFor(root, "user"), { recursive: true });
+
+    const result = store.applyAction(root, cfg, { action: "add", target: "user", content: "Likes dark themes" });
+    assert.equal(result.success, false);
+    assert.match(result.error, /refusing to overwrite/);
+    assert.equal(fs.statSync(store.fileFor(root, "user")).isDirectory(), true, "nothing was replaced");
+  });
+
+  it("still writes normally when the file is absent or readable", () => {
+    const root = tempDir("up-write-");
+    const cfg = store.saveConfig(root, {});
+    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "A fact" }).added, true);
+    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "Another fact" }).added, true);
+  });
+});

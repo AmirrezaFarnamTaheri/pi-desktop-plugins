@@ -250,6 +250,27 @@ function targetEnabled(config, target) {
   return config.userProfileEnabled;
 }
 
+/**
+ * Is it safe to write this store?
+ *
+ * A missing file is fine — that is a first write. An existing file that cannot be
+ * read is not: `readEntries` fails open so prompt injection never throws, and an
+ * `add` on top of that empty list would rewrite the file and lose its entries.
+ * The write path asks this question and refuses instead.
+ */
+function storeReadable(root, target) {
+  const file = fileFor(root, target);
+  try {
+    if (!fs.existsSync(file)) return true;
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return false;
+    fs.accessSync(file, fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function applyAction(root, rawConfig, params) {
   const config = clampConfig(rawConfig || loadConfig(root));
   const action = String(params?.action || "").trim();
@@ -274,6 +295,15 @@ function applyAction(root, rawConfig, params) {
     return { success: false, error: 'action must be "add", "replace", or "remove"' };
   }
 
+  if (!storeReadable(root, target)) {
+    // A read that fails is not an empty store: writing now would replace entries
+    // that exist but could not be parsed.
+    return {
+      success: false,
+      target,
+      error: `cannot read the existing ${target} store; refusing to overwrite it`,
+    };
+  }
   ensureDir(root);
   const before = snapshot(root, target, config);
   const entries = before.entries.slice();

@@ -73,7 +73,15 @@ function selectRankedSkills(skills, payload) {
     }));
     const key = docs.map((doc) => `${doc.id}@${doc.body.length}`).sort().join("|");
     const index = skillIndexCache.get(key, () => rank.buildIndex(docs));
-    const kept = gateEngine.gate(rank.rankSkills(docs, query, { limit: 5, index }), query, { maxSelect: 2 });
+    // The gate must judge the same text the ranker scored: pass name, description
+    // and body through, not just the id (aliases like "resumable backfill" live in
+    // the body, so id-only overlap rejected correct matches).
+    const byId = new Map(docs.map((doc) => [doc.id, doc]));
+    const candidates = rank.rankSkills(docs, query, { limit: 5, index }).map((entry) => {
+      const doc = byId.get(entry.id) || { name: "", description: "", body: "" };
+      return { ...entry, name: doc.name, description: doc.description, text: doc.body };
+    });
+    const kept = gateEngine.gate(candidates, query, { maxSelect: 2 });
 
     const picked = new Map();
     for (const entry of kept) {

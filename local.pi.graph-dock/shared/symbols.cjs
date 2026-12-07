@@ -253,6 +253,39 @@ function escapeForWord(name) {
  * this never touches the filesystem. `edges` is the import graph, used only to
  * know which files a symbol could be calling into.
  */
+/** Local import aliases: `import { helper as runHelper }` maps runHelper → helper. */
+function importAliases(source) {
+  const aliases = new Map();
+  for (const match of String(source || "").matchAll(/import\s+(?:\w+\s*,\s*)?\{([^}]*)\}\s*from/g)) {
+    for (const part of match[1].split(",")) {
+      const bits = part.trim().split(/\s+as\s+/);
+      if (bits.length === 2 && bits[0] && bits[1]) aliases.set(bits[1].trim(), bits[0].trim());
+    }
+  }
+  return aliases;
+}
+
+/** Parameter names on a declaration line; they shadow an import of the same name. */
+function parameterNames(line) {
+  const match = /\(([^)]*)\)/.exec(String(line || ""));
+  if (!match) return [];
+  return match[1]
+    .split(",")
+    .map((part) => part.trim().split(/[:=]/)[0].trim())
+    .filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
+}
+
+/**
+ * Symbols plus cross-file call edges.
+ *
+ * `entries` is `[{ id, source, ext }]` — sources are supplied by the caller so
+ * this never touches the filesystem. `edges` is the import graph, used only to
+ * know which files a symbol could be calling into.
+ *
+ * Three rules keep the edge set honest: a name must be imported (or aliased) to
+ * be a candidate, a local declaration or parameter shadows the import, and the
+ * body must actually call the name — comments and strings are stripped first.
+ */
 function buildSymbolGraph(entries, edges, options) {
   const maxFiles = positiveInt(options && options.maxFiles, 400);
   const maxSymbols = positiveInt(options && options.maxSymbols, 4000);
@@ -269,6 +302,8 @@ function buildSymbolGraph(entries, edges, options) {
   const symbols = [];
   const byFile = new Map();
   const exportedNames = new Map();
+  const aliasByFile = new Map();
+  const linesById = new Map();
   let skipped = 0;
   let files = 0;
 
@@ -286,13 +321,20 @@ function buildSymbolGraph(entries, edges, options) {
       continue;
     }
     files += 1;
+    aliasByFile.set(entry.id, importAliases(entry.source));
+    linesById.set(entry.id, entry.source.split(/\r?\n/));
 
     const extracted = extractSymbols(entry.source, entry.ext);
     const local = [];
+    const used = new Map();
     for (const symbol of extracted.symbols) {
       if (symbols.length >= maxSymbols) break;
+      // Two declarations may share a name in one file; the id must still be unique.
+      const base = `${entry.id}#${symbol.name}`;
+      const seen = used.get(base) || 0;
+      used.set(base, seen + 1);
       const record = {
-        id: `${entry.id}#${symbol.name}`,
+        id: seen === 0 ? base : `${base}#${seen + 1}`,
         file: entry.id,
         name: symbol.name,
         kind: symbol.kind,
@@ -313,65 +355,59 @@ function buildSymbolGraph(entries, edges, options) {
     exportedNames.set(entry.id, names);
   }
 
-  // Body text per symbol, sliced once and reused by every candidate comparison.
-  const bodyOf = (entry, symbol) => {
-    const lines = entry.source.split(/\r?\n/);
+  const bodyOf = (symbol) => {
+    const lines = linesById.get(symbol.file) || [];
     const from = Math.max(0, symbol.line - 1);
     const to = Math.min(lines.length, Math.min(symbol.endLine || symbol.line, from + MAX_BODY_LINES));
-    return lines.slice(from, to).join("\n");
+    // Comments and literals are stripped: a mention is not a call.
+    return lines.slice(from, to).map(stripNoise).join("\n");
   };
-  const sourceById = new Map();
-  for (const entry of list) {
-    if (entry && typeof entry.id === "string" && typeof entry.source === "string") {
-      sourceById.set(entry.id, entry);
-    }
-  }
 
   const calls = [];
   const seenCall = new Set();
 
   for (const symbol of symbols) {
-    const entry = sourceById.get(symbol.file);
-    if (!entry) continue;
     const imported = imports.get(symbol.file);
     if (!imported || imported.size === 0) continue;
 
     const own = byFile.get(symbol.file) || [];
-    const ownNames = new Set(own.map((record) => record.name));
+    const shadow = new Set(own.map((record) => record.name));
+    const declaration = (linesById.get(symbol.file) || [])[symbol.line - 1] || "";
+    for (const name of parameterNames(declaration)) shadow.add(name);
 
-    // Candidate names: exported symbols of the files this one imports.
+    const reverseAlias = new Map();
+    for (const [localName, original] of aliasByFile.get(symbol.file) || []) {
+      reverseAlias.set(original, localName);
+    }
+
     const candidates = new Map();
     let examined = 0;
     for (const targetFile of imported) {
       const names = exportedNames.get(targetFile);
       if (!names) continue;
-      for (const [name, record] of names) {
+      for (const [exported, record] of names) {
         if (examined >= MAX_CANDIDATES) break;
         examined += 1;
-        if (name === symbol.name) continue;
-        // A local declaration with the same name shadows the import.
-        if (ownNames.has(name)) continue;
-        if (!candidates.has(name)) candidates.set(name, []);
-        candidates.get(name).push(record);
+        // The body uses the local name; the alias decides which export that is.
+        const localName = reverseAlias.get(exported) || exported;
+        if (localName === symbol.name) continue;
+        if (shadow.has(localName)) continue;
+        if (!candidates.has(localName)) candidates.set(localName, []);
+        candidates.get(localName).push(record);
       }
       if (examined >= MAX_CANDIDATES) break;
     }
     if (candidates.size === 0) continue;
 
-    const body = bodyOf(entry, symbol);
-    for (const [name, targets] of candidates) {
-      if (!new RegExp(`\\b${escapeForWord(name)}\\b`).test(body)) continue;
+    const body = bodyOf(symbol);
+    for (const [localName, targets] of candidates) {
+      if (!new RegExp(`\\b${escapeForWord(localName)}\\s*\\(`).test(body)) continue;
       const confidence = targets.length === 1 ? "INFERRED" : "AMBIGUOUS";
       for (const target of targets) {
         const key = `${symbol.id}->${target.id}`;
         if (seenCall.has(key)) continue;
         seenCall.add(key);
-        calls.push({
-          from: symbol.id,
-          to: target.id,
-          confidence,
-          line: symbol.line,
-        });
+        calls.push({ from: symbol.id, to: target.id, confidence, line: symbol.line });
       }
     }
   }

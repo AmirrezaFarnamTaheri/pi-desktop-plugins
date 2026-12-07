@@ -59,7 +59,9 @@ const RULES = [
   },
   {
     id: "assignment",
-    re: /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|client[_-]?secret)\s*[:=]\s*["']?[^\s"',;]{6,}/gi,
+    // Quotes redact the whole value whatever its length; a bare value needs six
+    // characters so ordinary prose ("password policy") is not mangled.
+    re: /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|client[_-]?secret)\s*[:=]\s*(?:["'][^"'\r\n]*["']|[^\s"',;]{6,})/gi,
     mask: "[redacted credential]",
   },
 ];
