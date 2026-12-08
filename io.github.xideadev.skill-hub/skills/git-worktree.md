@@ -81,5 +81,3 @@ git branch -d task-branch
 - Delete merged worktrees to reclaim their files and dependencies.
 - Rebase or restart worktrees that have stalled for days.
 - Commit early and often. Deleting a worktree loses uncommitted work; commits remain in the shared repository.
-
-> Vendored from davidondrej/skills (MIT © 2026 David Ondrej). Licence text ships with this plugin in LICENSE.

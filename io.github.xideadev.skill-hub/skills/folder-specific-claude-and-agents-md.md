@@ -70,5 +70,3 @@ Do NOT stage or push unless the user says to. When the user does: `git add -A`, 
 - **No emojis unless the user uses them** (status markers ✅ 🟡 are the exception — they're already conventions).
 - **Symlink, not copy.** `AGENTS.md` must be a symlink so edits stay in sync.
 - **Flag gaps honestly.** If the user's edits introduce contradictions (e.g. "sell X" in one section and "never sell X" in another), call it out before he asks.
-
-> Vendored from davidondrej/skills (MIT © 2026 David Ondrej). Licence text ships with this plugin in LICENSE.

@@ -121,5 +121,3 @@ Correct or stop drift promptly.
 - **Missing goal command:** check support and setup for the installed agent and interface before suggesting updates or configuration changes.
 - **Will not start or continue:** inspect the actual error, goal status, authentication, and limits. Use that runtime's documented recovery steps.
 - **No saved goal:** verify the session and persistence behavior before creating a replacement.
-
-> Vendored from davidondrej/skills (MIT © 2026 David Ondrej). Licence text ships with this plugin in LICENSE.

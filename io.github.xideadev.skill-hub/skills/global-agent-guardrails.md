@@ -144,5 +144,3 @@ Don't break the others while adding one:
 ## Known false-positive class
 
 A harmless command whose argument text contains a dangerous-looking string (e.g. passing a prompt that mentions `git push --force` to a CLI) gets blocked. Workaround: put the text in a file and reference it.
-
-> Vendored from davidondrej/skills (MIT © 2026 David Ondrej). Licence text ships with this plugin in LICENSE.

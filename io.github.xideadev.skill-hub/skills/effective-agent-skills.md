@@ -282,5 +282,3 @@ Before publishing a skill:
 - [ ] Skill does one thing
 - [ ] Composes cleanly with related skills
 - [ ] Version controlled
-
-> Vendored from davidondrej/skills (MIT © 2026 David Ondrej). Licence text ships with this plugin in LICENSE.
