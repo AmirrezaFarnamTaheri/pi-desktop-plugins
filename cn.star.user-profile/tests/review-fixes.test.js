@@ -63,3 +63,24 @@ describe("a failed read is not an empty store", () => {
     assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "Another fact" }).added, true);
   });
 });
+
+describe("redaction classes added after review", () => {
+  it("redacts webhook URLs, npm tokens and Stripe keys", () => {
+    const webhook = guard.redactSecrets("hook https://hooks.slack.com/services/T000/B000/xxxx done");
+    assert.equal(webhook.redactions.includes("webhook-url"), true);
+    assert.equal(webhook.text.includes("hooks.slack.com"), false);
+
+    const npm = guard.redactSecrets("//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789");
+    assert.equal(npm.redactions.includes("npm-token"), true);
+
+    const stripe = guard.redactSecrets("key sk_live_abcdefghijklmnop1234");
+    assert.equal(stripe.redactions.includes("stripe-key"), true);
+    assert.equal(stripe.text.includes("sk_live_"), false);
+  });
+
+  it("leaves ordinary URLs and prose alone", () => {
+    const clean = guard.redactSecrets("Docs live at https://example.com/guide and the token budget is documented.");
+    assert.deepEqual(clean.redactions, []);
+    assert.equal(clean.text.includes("https://example.com/guide"), true);
+  });
+});

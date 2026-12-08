@@ -57,6 +57,14 @@ const RULES = [
     re: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@/gi,
     mask: "$1[redacted]@",
   },
+  // Webhook URLs are bearer credentials in disguise: whoever holds the URL can post.
+  {
+    id: "webhook-url",
+    re: /https:\/\/[^\s"']*(?:hooks\.slack\.com\/services|discord(?:app)?\.com\/api\/webhooks|webhook\.office\.com)[^\s"']*/gi,
+    mask: "[redacted webhook]",
+  },
+  { id: "npm-token", re: /\bnpm_[A-Za-z0-9]{36}\b/g, mask: "[redacted npm token]" },
+  { id: "stripe-key", re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, mask: "[redacted stripe key]" },
   {
     id: "assignment",
     // Quotes redact the whole value whatever its length; a bare value needs six
