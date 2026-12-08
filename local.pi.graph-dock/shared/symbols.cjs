@@ -235,20 +235,29 @@ function scanRust(lines, push) {
 /**
  * Names in an `export { … }` list mark declarations that were written privately.
  * The list may span lines, so the match is made across the whole source rather
- * than per line; `export { helper as runHelper }` exports `helper`.
+ * than per line; `export { helper as runHelper }` exports `helper` *and*
+ * `runHelper`, which is the only name any other file can see.
+ *
+ * Returns the alias map (`runHelper → helper`), so a call made through the alias
+ * can be resolved back to the declaration that holds the body.
  */
 function markNamedExports(source, symbols) {
+  const aliases = new Map();
   const names = new Set();
   for (const match of String(source || "").matchAll(/export\s*\{([^}]*)\}/g)) {
     for (const part of match[1].split(",")) {
-      const name = part.trim().split(/\s+as\s+/)[0].trim();
-      if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+      const bits = part.trim().split(/\s+as\s+/);
+      const name = bits[0].trim();
+      if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+      names.add(name);
+      const alias = bits.length === 2 ? bits[1].trim() : "";
+      if (/^[A-Za-z_$][\w$]*$/.test(alias) && alias !== name) aliases.set(alias, name);
     }
   }
-  if (names.size === 0) return;
   for (const symbol of symbols) {
     if (names.has(symbol.name)) symbol.exported = true;
   }
+  return aliases;
 }
 
 /**
@@ -257,7 +266,7 @@ function markNamedExports(source, symbols) {
  */
 function extractSymbols(source, ext) {
   const language = normalizeExt(ext);
-  const result = { symbols: [], truncated: false };
+  const result = { symbols: [], truncated: false, aliases: new Map() };
   if (!supported.has(language) || typeof source !== "string" || !source) return result;
 
   const lines = source.split(/\r?\n/);
@@ -278,7 +287,7 @@ function extractSymbols(source, ext) {
     // A pathological file must not fail the whole scan; keep what was found.
   }
 
-  if (language !== "py") markNamedExports(source, result.symbols);
+  if (language !== "py") result.aliases = markNamedExports(source, result.symbols);
   result.symbols.sort((a, b) => a.line - b.line || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return result;
 }
@@ -392,6 +401,13 @@ function buildSymbolGraph(entries, edges, options) {
     for (const record of local) {
       if (!record.exported) continue;
       if (!names.has(record.name)) names.set(record.name, record);
+    }
+    // A renamed export is reachable from other files only under its alias, so the
+    // map carries both; a declaration that genuinely owns the alias name wins.
+    for (const [alias, original] of extracted.aliases || []) {
+      if (names.has(alias)) continue;
+      const record = names.get(original);
+      if (record) names.set(alias, record);
     }
     exportedNames.set(entry.id, names);
   }

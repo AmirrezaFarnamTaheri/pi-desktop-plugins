@@ -144,6 +144,26 @@ test("a local declaration shadows the import, so no edge is invented", () => {
   assert.equal(built.calls.some((call) => call.from === "app.js#run" && call.to === "util.js#helper"), false);
 });
 
+test("a renamed export is still reachable under the name callers see", () => {
+  const renamed = {
+    id: "util.js",
+    ext: "js",
+    source: [
+      "function internal() {",
+      "  return 1;",
+      "}",
+      "export { internal as helper };",
+      "",
+    ].join("\n"),
+  };
+  const built = symbols.buildSymbolGraph([APP, renamed], [{ from: "app.js", to: "util.js" }]);
+  // The caller writes `helper()`; the body lives in `internal`, so the edge must
+  // land on the declaration rather than be dropped for a missing name.
+  assert.deepEqual(built.calls, [
+    { from: "app.js#run", to: "util.js#internal", confidence: "INFERRED", line: 2 },
+  ]);
+});
+
 test("files that are not imported are never call targets", () => {
   const built = symbols.buildSymbolGraph([APP, UTIL], []);
   assert.deepEqual(built.calls, []);
