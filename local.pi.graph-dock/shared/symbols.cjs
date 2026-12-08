@@ -48,9 +48,22 @@ function braceBlockEnd(lines, startLine) {
   let depth = 0;
   let opened = false;
   const first = stripNoise(lines[startLine] || "");
-  // Begin after the parameter list: a default parameter such as `opts = {}`
-  // closes a brace before the body ever opens.
-  const close = first.lastIndexOf(")");
+  // Begin after the declaration's own parameter list. `lastIndexOf(")")` is wrong:
+  // in `function run() { initialize();` it finds the call's paren, so the scan starts
+  // inside the body and misses the brace — and the body then reports no calls at all.
+  const open = first.indexOf("(");
+  let close = -1;
+  if (open !== -1) {
+    let depth = 0;
+    for (let i = open; i < first.length; i += 1) {
+      if (first[i] === "(") depth += 1;
+      else if (first[i] === ")") {
+        depth -= 1;
+        if (depth === 0) { close = i; break; }
+      }
+    }
+  }
+  // An unmatched paren means a multi-line signature; scan from the start instead.
   const start = close === -1 ? 0 : close + 1;
   const tail = first.slice(start);
   // An arrow with an expression body owns only its own line.

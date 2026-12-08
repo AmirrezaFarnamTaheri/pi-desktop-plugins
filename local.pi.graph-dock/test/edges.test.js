@@ -51,3 +51,15 @@ test("a later exact match upgrades an earlier inferred confidence", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a body that starts with a call still resolves to the declaration brace", () => {
+  const { extractSymbols } = require("../shared/symbols.cjs");
+  const source = [
+    "function run() { initialize();",
+    "  return helper();",
+    "}",
+    "",
+  ].join("\n");
+  const run = extractSymbols(source, "js").symbols.find((s) => s.name === "run");
+  assert.equal(run.endLine, 3, "the lastIndexOf bug ended the body on line 1");
+});
