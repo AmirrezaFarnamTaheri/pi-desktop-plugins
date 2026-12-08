@@ -199,3 +199,20 @@ describe("entry bounds and lifetime", () => {
     }
   });
 });
+
+  it("keeps payloads that differ only below the depth limit distinct", () => {
+    const nest = (depth, leaf) => {
+      let node = { leaf };
+      for (let i = 0; i < depth; i += 1) node = { child: node };
+      return node;
+    };
+    const first = { state: nest(14, "a") };
+    const second = { state: nest(14, "b") };
+    // Both used to canonicalise to "<deep>" at depth 12, so the gate treated the
+    // second request as a repeat of the first and let it through.
+    assert.notEqual(canonicalKey(first), canonicalKey(second));
+    const gate = createGate({ now: () => 1000 });
+    assert.equal(gate.request(first).state, "pending");
+    assert.equal(gate.request(second).state, "pending", "a different deep payload is not a repeat");
+    assert.equal(gate.request(first).state, "confirmed", "the first payload still confirms");
+  });

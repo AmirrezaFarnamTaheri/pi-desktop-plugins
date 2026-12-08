@@ -210,3 +210,28 @@ test("re-application stops after the cap", async () => {
   assert.match(capped.reason, /re-applied 8 times/);
   storage.disarm();
 });
+
+test("export redacts a credential nested inside an IndexedDB record", async () => {
+  const state = {
+    origin: "https://example.com",
+    indexedDB: [{
+      name: "app",
+      version: 1,
+      stores: [{
+        name: "auth",
+        keyPath: "id",
+        autoIncrement: false,
+        records: [{ key: "u1", value: { id: "u1", token: "live-secret", theme: "dark" } }],
+      }],
+    }],
+  };
+  const result = await storage.exportState(stubDeps({ evaluated: [state] }));
+  const record = result.state.indexedDB[0].stores[0].records[0];
+  // The primary key is opaque, which is the normal case — so keying redaction on it
+  // alone handed the token to the model.
+  assert.match(record.value.token, /redacted/);
+  assert.equal(record.value.theme, "dark", "a non-secret field survives, so the shape stays usable");
+
+  const raw = await storage.exportState(stubDeps({ evaluated: [state] }), { includeValues: true });
+  assert.equal(raw.state.indexedDB[0].stores[0].records[0].value.token, "live-secret");
+});

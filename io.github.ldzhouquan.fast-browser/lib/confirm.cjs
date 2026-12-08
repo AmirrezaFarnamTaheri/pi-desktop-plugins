@@ -22,10 +22,13 @@ const { createHash } = require("node:crypto");
 const DEFAULT_MAX_ENTRIES = 32;
 const DEFAULT_TTL_MS = 120000;
 
-/** Longest key kept verbatim; see canonicalKey for what truncation costs. */
+/** Longest key kept verbatim; a longer canonical text is hashed instead. */
 const MAX_KEY_CHARS = 512;
 
-/** Nesting past which an action is summarised instead of walked. */
+/**
+ * Nesting past which a subtree is digested instead of walked. The digest keeps two
+ * deep payloads distinct; only what JSON itself cannot render shares a marker.
+ */
 const MAX_DEPTH = 12;
 
 /**
@@ -67,7 +70,21 @@ function encode(value, depth, seen) {
   if (type === "symbol") return '"<symbol>"';
   if (type !== "object") return `"<${type}>"`;
   if (seen.includes(value)) return '"<circular>"';
-  if (depth >= MAX_DEPTH) return '"<deep>"';
+  if (depth >= MAX_DEPTH) {
+    // A bare marker made every payload that differed below this depth collapse to
+    // the same key, so a destructive request could be confirmed by a different one.
+    // These payloads arrived as JSON in the first place, and JSON has no depth
+    // limit, so the marker carries a digest of the whole subtree instead. The catch
+    // covers what JSON cannot render — a cycle, a BigInt, a throwing getter — where
+    // the marker is shared between unrenderable subtrees by necessity, not design.
+    let digest = "unrenderable";
+    try {
+      digest = createHash("sha256").update(JSON.stringify(value) ?? "null", "utf8").digest("hex").slice(0, 16);
+    } catch {
+      digest = "unrenderable";
+    }
+    return `"<deep:${digest}>"`;
+  }
   seen.push(value);
   let text;
   if (Array.isArray(value)) {

@@ -119,9 +119,13 @@ instead.
 
 `canonicalKey(action)` sorts object keys at every depth, so a request built in
 another key order still counts as identical, while `5`, `"5"` and `[5]` stay
-distinct. The key is capped at 512 characters so a huge payload cannot occupy the
-store; the price is that two actions identical over those 512 characters share a
-key, and the second one confirms.
+distinct. A canonical text longer than 512 characters is hashed rather than
+truncated: truncation made correctness depend on where the difference fell, so two
+states agreeing over the first 512 characters shared a key and the second one
+confirmed an action nobody had seen. Below the depth limit the same reasoning
+applies — a subtree that deep is digested, not replaced by a marker, so two
+payloads differing only at depth 14 stay distinct. The only values that share a
+marker are those JSON itself cannot render: a cycle, a `BigInt`, a throwing getter.
 
 `createGate({ maxEntries = 32, ttlMs = 120000, now = Date.now })` returns
 `{ request, reset, size }`. Expired entries are deleted on the way past, so `size()`

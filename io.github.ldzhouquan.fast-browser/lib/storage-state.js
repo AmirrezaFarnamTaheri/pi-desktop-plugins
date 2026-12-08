@@ -290,6 +290,21 @@ function summarize(state) {
   };
 }
 
+/**
+ * Redact credential-shaped properties *inside* a value, not only the value's own key.
+ * IndexedDB records arrive as `{ key, value }`, and the secret is almost never the
+ * key — keying on the primary key alone let `{ key: "u1", value: { token } }` through.
+ */
+function redactDeep(value) {
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const [name, item] of Object.entries(value)) {
+    out[name] = SECRET_KEY.test(name) ? redactValue(toText(item)) : redactDeep(item);
+  }
+  return out;
+}
+
 /** Replace secret-looking values; the key stays, so the shape is still visible. */
 function redactState(state, includeValues) {
   if (includeValues) return state;
@@ -300,11 +315,16 @@ function redactState(state, includeValues) {
   }
   for (const database of copy.indexedDB) {
     for (const store of database.stores) {
-      store.records = store.records.map((record) => (
-        SECRET_KEY.test(toText(record.key))
-          ? { key: record.key, value: redactValue(toText(record.value)) }
-          : record
-      ));
+      store.records = store.records.map((record) => {
+        const primary = toText(record.key);
+        // A record's secret usually sits under an opaque primary key —
+        // `{ key: "u1", value: { token: "…" } }` — so the key's name alone is not
+        // enough evidence to decide whether the value is safe to hand over.
+        if (SECRET_KEY.test(primary)) {
+          return { key: record.key, value: redactValue(toText(record.value)) };
+        }
+        return { ...record, value: redactDeep(record.value) };
+      });
     }
   }
   return copy;
