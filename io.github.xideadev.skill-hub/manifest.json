@@ -29,7 +29,16 @@
       "skills/skill-supply-chain-audit.md",
       "skills/lit-review-loop.md",
       "skills/behaviour-file-eval.md",
-      "skills/data-cleaning-pass.md"
+      "skills/data-cleaning-pass.md",
+      "skills/effective-agent-skills.md",
+      "skills/git-worktree.md",
+      "skills/goal-loop.md",
+      "skills/global-agent-guardrails.md",
+      "skills/review-animations.md",
+      "skills/folder-specific-claude-and-agents-md.md",
+      "skills/writing-fragments.md",
+      "skills/writing-shape.md",
+      "skills/writing-beats.md"
     ],
     "commands": [
       {
