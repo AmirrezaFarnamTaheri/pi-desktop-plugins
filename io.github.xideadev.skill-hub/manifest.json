@@ -26,7 +26,8 @@
     "skills": [
       "skills/skill-learning.md",
       "skills/code-search-recall.md",
-      "skills/skill-supply-chain-audit.md"
+      "skills/skill-supply-chain-audit.md",
+      "skills/lit-review-loop.md"
     ],
     "commands": [
       {
@@ -132,8 +133,7 @@
         "title": "Review model (providerId/modelId, empty = first available)",
         "type": "string",
         "default": ""
-      }
-,
+      },
       {
         "key": "skillRanker",
         "title": "Rank skills per turn (local BM25 + RRF; off = full index)",
