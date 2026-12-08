@@ -2,8 +2,9 @@
   "schemaVersion": 1,
   "id": "cn.star.user-profile",
   "name": "User Profile",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Hermes-style USER.md / MEMORY.md profile: bounded local facts injected each turn.",
+  "changelog": "0.3.0: Bounded eviction policy — an over-budget admission result now names the entry to retire first (up to 5 candidates, each with an id, a score and a one-line reason, plus one sentence of advice) instead of only saying \"consolidate\". The order comes from a decay score, salience·e^(−λ·age) + σ·ln(1+accessCount)·e^(−μ·daysSinceAccess)·breadth with λ = ln2/halfLifeDays; the idea is taken from ai-memory (MIT) and the code is a JavaScript re-implementation, nothing copied and no new dependency. Defaults: halfLifeDays 35, σ 0.6, μ 0.04, w 0.25, coldThreshold 0.2, hardDeleteAfterDays 180, all overridable. Missing metadata is never read as zero — an entry with no timestamps scores as fresh — and nothing is deleted automatically: the caller decides. Every pre-existing verdict is unchanged. 0.2.0: admission control (exact NO_INGEST sentinel, near-duplicate rejection, pre-write budget check).",
   "author": "TheFlareStar",
   "license": "MIT",
   "i18n": {

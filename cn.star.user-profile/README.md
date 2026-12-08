@@ -42,10 +42,34 @@ python scripts/pack-piplug.py
 
 命令面板 **User Profile: Status** 会 toast 当前容量。第 3 条是注入是否生效的硬标准。
 
+## 淘汰策略（eviction）
+
+预算满了以后只说「自己看着办」是一句废话。`src/retention.cjs` 给出一个**顺序**：哪一条该先走。纯函数，无 I/O、无定时器、不看系统时钟（`now` 一律由调用方传入），不新增依赖。
+
+打分（沿用 `ai-memory`（MIT）衰减模型的**思路**，JS 重写实现，未复制其代码）：
+
+```
+score = salience · exp(−λ · ageDays)
+      + σ · ln(1 + accessCount) · exp(−μ · daysSinceAccess) · breadth
+λ = ln2 / halfLifeDays       breadth = 1 + w · ln(1 + distinctActors)
+```
+
+默认值（全部可经 `options` 覆盖）：`halfLifeDays 35`、`σ 0.6`、`μ 0.04`、`w 0.25`、`salience 1`、`coldThreshold 0.2`、`hardDeleteAfterDays 180`。
+
+- 缺失的元数据**不当 0**：`salience` 缺失算 1，`accessCount` 缺失算 0，`lastAccessAt` 依次回退 `updatedAt` → `createdAt` → `now`。一条没有任何时间戳的记录按「刚写过」计分，因为「先删最新的」是最坏的失败。
+- 未来时间戳按 0 天算（时钟偏移不奖励）。
+- `evictionOrder` 由冷到热排序；`retireable` 只留低于 `coldThreshold` 或超过 `hardDeleteAfterDays` 的条目。
+
+**没有任何东西会自动被删除。** 这两个函数只回答「谁该先走」，删不删、合并成什么，由调用方决定。
+
+`admission.evaluate` 只在「超预算」这一种结果上附加 `candidates`（最多 5 条，各带 `id`、`score`、一句 `reason`）和 `suggestion`（点名第一条）；没有可淘汰的条目时直接说没有，不编造候选。其它判定（太短、`NO_INGEST`、重复、近似重复、通过）一字未变。
+
+注意：`USER.md` / `MEMORY.md` 目前不存**每条**的时间戳，所以插件自己的写入路径传的仍是纯字符串——此时诚实的答案是「暂时没有可淘汰的」。保留元数据的调用方（条目传 `{ id, text, createdAt, accessCount, … }`，或把 `options.now` 固定成某个时间）才能拿到有意义的顺序。
+
 ## 单测
 
 ```bash
-node --test src/memory-store.test.js
+node --test tests/admission.test.js tests/retention.test.js
 ```
 
 ## P0 未做
