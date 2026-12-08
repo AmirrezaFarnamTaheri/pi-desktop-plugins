@@ -118,7 +118,11 @@ function errorCodeOf(error) {
     ? error
     : String((error && (error.code || error.message)) || "");
   if (!text) return "";
-  const match = ERROR_CODE.exec(text);
+  // A credential can look exactly like an error code: `password=SUMMER_SECRET_2026`
+  // matches the ALL_CAPS branch. Strip credential assignments before matching, so a
+  // failing tool cannot write a secret into recall-state.json and then into a prompt.
+  const scrubbed = text.replace(/\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*("[^"]*"|'[^']*'|\S+)/gi, " ");
+  const match = ERROR_CODE.exec(scrubbed);
   return match ? match[1] : "";
 }
 
@@ -162,6 +166,12 @@ function noteToolOutcome(root, outcome) {
     } else if (state.pending.name === name) {
       state.pending = { ...state.pending, code: code || state.pending.code, count: failing };
     }
+  }
+  // The window keeps moving after a crossing: report the count the window holds now,
+  // or the repair text claims four failures when two of them have aged out.
+  if (state.pending) {
+    const live = failuresInWindow(state, state.pending.name);
+    if (live >= THRESHOLD) state.pending = { ...state.pending, count: live };
   }
   saveState(root, state);
 

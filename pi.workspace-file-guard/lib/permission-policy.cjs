@@ -29,7 +29,7 @@ const DEFAULT_MODE = "observe";
 
 /** Stores whose contents are credentials, whatever the verb that reads them. */
 const CREDENTIAL_PATHS = [
-  /(?:^|[\\/\s'"])(?:~|\$HOME|\$env:USERPROFILE)?[\\/]?\.ssh[\\/]/i,
+  /(?:^|[\\/\s'"])(?:~|\$HOME|\$env:USERPROFILE)?[\\/]?\.ssh(?:[\\/]|\s|$)/i,
   /\.aws[\\/]credentials/i,
   /(?:^|[\\/\s'"])(?:~|\$HOME)?[\\/]?\.gnupg[\\/]/i,
   /\.kube[\\/]config/i,

@@ -57,6 +57,9 @@ function vote(graph, seeds) {
 
   for (const edge of graph.edges || []) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    // A self-import is kept in the graph for cycle detection, but it must not vote:
+    // otherwise one file doubles its own score with no evidence from anywhere else.
+    if (edge.from === edge.to) continue;
     if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
     if (!adjacency.has(edge.to)) adjacency.set(edge.to, []);
     adjacency.get(edge.from).push({ id: edge.to, weight: weightOf(edge) });

@@ -20,7 +20,7 @@
 const DENY = [
   { re: /^(?:ba|z|k|da|fi)?sh$|^(?:pwsh|powershell)(?:\.exe)?$/i, why: "spawns another interpreter, so the rest of the line is opaque" },
   { re: /^(?:cmd|cmd\.exe)$/i, why: "spawns cmd.exe" },
-  { re: /^(?:invoke-expression|iex|eval|source|\\.)$/i, why: "evaluates a string as code" },
+  { re: /^(?:invoke-expression|iex|eval|source|\.)$/i, why: "evaluates a string as code" },
   { re: /^(?:curl|wget|iwr|invoke-webrequest|invoke-restmethod)$/i, why: "fetches remote content" },
   { re: /^(?:ssh|scp|sftp|rsync|telnet|nc|ncat|nltest)$/i, why: "moves data to another host" },
   { re: /^(?:dig|nslookup|host)$/i, why: "probes DNS, a common exfil channel" },
@@ -117,6 +117,18 @@ function classifyLeaf(leaf) {
     if (rule.re.test(name)) return { decision: "deny", reason: `${name}: ${rule.why}`, command: leaf };
   }
 
+  // `find`, `git` and `sort` are read-only only in their ordinary forms: `find . -delete`
+  // deletes, `git branch -D` drops a branch and `sort -o` writes a file.
+  if (name === "find" && /(?:^|\s)-(?:delete|exec|execdir|fprint|fprintf|fls|ok|okdir)\b/i.test(leaf)) {
+    return { decision: "deny", reason: "find: destructive or executing option", command: leaf };
+  }
+  if (name === "git" && /\s(?:-[A-Za-z]*[Ddf]|clean|reset|checkout|restore|stash|push|branch\s+-[Dd])\b/.test(leaf)) {
+    return { decision: "ask", reason: "git: sub-command mutates state or is destructive", command: leaf };
+  }
+  if (name === "sort" && /(?:^|\s)-o\b/i.test(leaf)) {
+    return { decision: "ask", reason: "sort: -o writes a file", command: leaf };
+  }
+
   for (const rule of ALLOW) {
     if (!rule.re.test(name)) continue;
     const args = argumentsOf(leaf);
@@ -145,7 +157,8 @@ function assess(command) {
 
   // Redirection hides where output goes, so it always asks even when the leaf is allowed.
   const redirected = /(?:^|[^>])>{1,2}(?!&)/.test(raw) || /\|\s*(?:tee|out-file|set-content)\b/i.test(raw);
-  if (redirected) {
+  // Deny first: `rm -rf build > out.txt` is a deletion with a redirect, not a redirect.
+  if (redirected && !results.some((result) => result.decision === "deny")) {
     return { decision: "ask", reasons: [...reasons, "redirects output: the destination is not the terminal"], leaves };
   }
 

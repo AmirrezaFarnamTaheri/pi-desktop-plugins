@@ -385,6 +385,8 @@ async function symbolData(payload) {
   });
   if (stale) {
     cache = { root: null, at: 0, data: null };
+    // The symbol payload is keyed to the same snapshot, so it goes stale with it.
+    symbolCache = { root: null, at: 0, data: null };
     graph = await graphData(payload || {});
     if (!graph.ok) return graph;
     root = graph.root;
