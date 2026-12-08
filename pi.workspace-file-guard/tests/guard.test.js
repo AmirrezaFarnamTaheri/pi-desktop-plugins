@@ -74,7 +74,8 @@ describe("pi.workspace-file-guard plugin lifecycle & tools", () => {
 
     try {
       await plugin.onLoad();
-      assert.deepEqual([...tools.keys()].sort(), ["check_path", "project_root", "temp_env", "tmp_layout"]);
+      // registerTool gained assess_command: the tool set is part of the contract.
+      assert.deepEqual([...tools.keys()].sort(), ["assess_command", "check_path", "project_root", "temp_env", "tmp_layout"]);
 
       const rootRes = await tools.get("project_root").execute({});
       assert.equal(rootRes.ok, true);

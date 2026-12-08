@@ -18,7 +18,8 @@ const {
   tmpLayout,
 } = require("./guard");
 
-const TOOLS = ["project_root", "check_path", "temp_env", "tmp_layout"];
+const TOOLS = ["project_root", "check_path", "temp_env", "tmp_layout", "assess_command",
+];
 
 async function workspacePath() {
   try {
@@ -102,6 +103,25 @@ async function toolTmpLayout(args) {
     hint:
       "Create these folders only when needed. Put throwaway files in Temp or scratch; keep durable source in the project tree.",
   });
+}
+
+const commandGuard = require("./lib/command-guard.cjs");
+
+/**
+ * Advisory answer to "what would this command line do?".
+ * The plugin cannot intercept tool calls, so this is pre-flight advice, not
+ * enforcement: it decomponses the line and labels the decision with reasons.
+ */
+async function toolAssessCommand(args) {
+  const command = args && typeof args.command === "string" ? args.command : "";
+  const result = commandGuard.assess(command);
+  return {
+    ok: true,
+    decision: result.decision,
+    reasons: result.reasons,
+    leaves: result.leaves,
+    note: "Advisory only: this plugin cannot intercept tool calls. deny means do not run it without asking the user.",
+  };
 }
 
 async function onLoad() {
@@ -194,6 +214,25 @@ async function onLoad() {
       execute: (args) => toolTmpLayout(args),
     });
     registered.push("tmp_layout");
+
+    await pi.agent.registerTool({
+      name: "assess_command",
+      description:
+        "Advisory: classify a shell command line before running it. Decomposes &&, ||, ;, | and $( ) into leaves, then returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a redirection was found. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
+      risk: "low",
+      schema: {
+        type: "object",
+        properties: {
+          command: {
+            type: "string",
+            description: "The exact command line you are about to run",
+          },
+        },
+        required: ["command"],
+      },
+      execute: (args) => toolAssessCommand(args),
+    });
+    registered.push("assess_command");
   } catch (error) {
     for (const name of registered.reverse()) {
       try {
@@ -216,4 +255,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, toolCheckPath, toolProjectRoot, toolTempEnv, toolTmpLayout };
+module.exports = { onLoad, onUnload, toolCheckPath, toolProjectRoot, toolTempEnv, toolTmpLayout, toolAssessCommand };
