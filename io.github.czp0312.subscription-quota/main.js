@@ -14,6 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createAuth } = require("./lib/oauth");
 const { recommendAccounts } = require("./lib/recommendations");
+const { nextDelayMs } = require("./lib/refresh-policy.cjs");
 
 const REQUEST_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 60_000;
@@ -49,6 +50,7 @@ const DEFAULT_SETTINGS = {
   autoDetect: true,
   demoMode: false,
   refreshSeconds: 300,
+  adaptiveRefresh: false,
   credentials: {},
   sources: [],
   accounts: [],
@@ -83,6 +85,7 @@ async function getSettings() {
     autoDetect: raw.autoDetect !== false,
     demoMode: raw.demoMode === true,
     refreshSeconds,
+    adaptiveRefresh: raw.adaptiveRefresh === true,
     credentials: credentials && typeof credentials === "object" ? credentials : {},
     sources: Array.isArray(sources) ? sources : [],
     accounts: Array.isArray(accounts) ? accounts : [],
@@ -1018,12 +1021,54 @@ function errorAccount(vendor, error) {
   };
 }
 
+/**
+ * Next poll delay for the whole panel. The panel polls every account on one
+ * timer, so the most urgent per-account plan wins. Only consulted when the
+ * `adaptiveRefresh` setting is on; `refreshSeconds` stays the user's cadence and
+ * is passed in as the base interval rather than being overridden elsewhere.
+ */
+function refreshPlanFor(accounts, now, refreshSeconds) {
+  const baseIntervalMs = Math.max(MIN_REFRESH_SECONDS, num(refreshSeconds) ?? 0) * 1000;
+  let plan = null;
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!Array.isArray(account?.windows) || !account.windows.length) continue;
+    let candidate;
+    try {
+      // `refresh-policy` caps the short interval by the base and keeps hostile
+      // input away from the arithmetic, so nothing here may throw.
+      candidate = nextDelayMs(
+        { windows: account.windows, active: account.status === "ok" },
+        now,
+        { baseIntervalMs },
+      );
+    } catch {
+      continue;
+    }
+    if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
+  }
+  return plan ?? { delayMs: baseIntervalMs, reason: "base" };
+}
+
+function refreshPlanOf(settings, accounts, now) {
+  return settings.adaptiveRefresh
+    ? refreshPlanFor(accounts, now, settings.refreshSeconds)
+    : null;
+}
+
 async function buildSnapshot({ force = false } = {}) {
   const now = Date.now();
   const snapshotEpoch = cacheEpoch;
   const settings = await getSettings();
   if (!force && cache && cache.snapshot?.demo === settings.demoMode && now - cache.at < CACHE_TTL_MS) {
-    return { ...cache.snapshot, accounts: recommendAccounts(cache.snapshot.accounts, now), cached: true };
+    const cachedAccounts = recommendAccounts(cache.snapshot.accounts, now);
+    // The plan is cheap arithmetic over the cached windows, so it is re-derived
+    // for this `now` instead of reusing a stale delay.
+    return {
+      ...cache.snapshot,
+      accounts: cachedAccounts,
+      refreshPlan: refreshPlanOf(settings, cachedAccounts, now),
+      cached: true,
+    };
   }
 
   const accounts = [];
@@ -1062,13 +1107,17 @@ async function buildSnapshot({ force = false } = {}) {
     for (const account of manualAccounts(settings.accounts)) accounts.push(account);
   }
 
+  const recommended = recommendAccounts(accounts);
   const snapshot = {
     ok: true,
     generatedAt: new Date().toISOString(),
     demo: settings.demoMode,
     autoDetect: settings.autoDetect,
     refreshSeconds: settings.refreshSeconds,
-    accounts: recommendAccounts(accounts),
+    // Null unless `adaptiveRefresh` is on, so the default fixed cadence is
+    // reported exactly as before.
+    refreshPlan: refreshPlanOf(settings, recommended, now),
+    accounts: recommended,
   };
   if (snapshotEpoch !== cacheEpoch) {
     // Refresh/login/logout occurred while fetching: never cache another epoch.

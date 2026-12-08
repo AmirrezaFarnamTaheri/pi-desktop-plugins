@@ -7,7 +7,7 @@
   "categories": [
     "productivity"
   ],
-  "changelog": "Release 0.5.0: custom sources may POST a JSON body and may read a remaining fraction (remainingField / remainingScale) instead of a used percentage — enough to map a local language-server quota endpoint such as Antigravity's GetUserStatus, whose remainingFraction would otherwise be shown upside down. 127.0.0.1 joins the network allowlist for that case. Release 0.4.2: account notes removed; the account name now comes from the detected identity (ChatGPT uses the profile claim name, Claude reads /api/oauth/profile) and the email is shown as a chip on the card.",
+  "changelog": "Release 0.6.0: an opt-in adaptive polling cadence (adaptiveRefresh, default off). An exhausted account (>=99.5% used) sleeps until that window's reset plus a 60 s grace, an account that is nearly exhausted (>=85%) or resetting within 30 minutes is polled every 5 minutes, an idle account at most every 60 minutes otherwise, and the fixed Auto-refresh interval stays the base — with ±10% jitter on a 30 s floor. The panel receives the choice as refreshPlan { delayMs, reason } and the field is null when the setting is off, so nothing changes by default. Only the scheduling arithmetic was re-implemented in JS from SwitchAI-Account-Manager's auto_refresh.rs (MIT); no client-impersonation or region-related code was ported. No new domain and no new permission — this makes no network calls. Release 0.5.0: custom sources may POST a JSON body and may read a remaining fraction (remainingField / remainingScale) instead of a used percentage — enough to map a local language-server quota endpoint such as Antigravity's GetUserStatus, whose remainingFraction would otherwise be shown upside down. 127.0.0.1 joins the network allowlist for that case. Release 0.4.2: account notes removed; the account name now comes from the detected identity (ChatGPT uses the profile claim name, Claude reads /api/oauth/profile) and the email is shown as a chip on the card.",
   "contributes": {
     "commands": [
       {
@@ -46,6 +46,13 @@
         "key": "refreshSeconds",
         "title": "Auto-refresh interval (seconds)",
         "type": "number"
+      },
+      {
+        "default": false,
+        "description": "Opt-in arithmetic over quota already collected: an exhausted account (≥99.5 % used) waits until its window resets (plus a 60 s grace), one that is nearly exhausted (≥85 %) or resetting within 30 minutes polls every 5 minutes, an idle account at most every 60 minutes, otherwise the base interval — the Auto-refresh interval above. Jitter of ±10 % on a 30 s floor. The panel receives the choice as refreshPlan { delayMs, reason }; off means the fixed cadence exactly as before. Makes no network calls.",
+        "key": "adaptiveRefresh",
+        "title": "Adapt the polling cadence to quota state",
+        "type": "boolean"
       },
       {
         "default": {},
@@ -130,5 +137,5 @@
     "title": "Subscription Quotas",
     "width": 540
   },
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

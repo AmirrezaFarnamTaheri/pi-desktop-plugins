@@ -1260,10 +1260,12 @@
 
         function schedulePoll() {
           if (pollTimer) clearTimeout(pollTimer);
-          const seconds = Math.max(
-            30,
-            Number(snapshot && snapshot.refreshSeconds) || 300,
-          );
+          // `refreshPlan` only exists when the adaptiveRefresh setting is on;
+          // otherwise the fixed refreshSeconds cadence is used exactly as before.
+          const planMs = Number(snapshot && snapshot.refreshPlan && snapshot.refreshPlan.delayMs);
+          const seconds = Number.isFinite(planMs) && planMs > 0
+            ? Math.max(30, planMs / 1000)
+            : Math.max(30, Number(snapshot && snapshot.refreshSeconds) || 300);
           pollTimer = setTimeout(() => {
             void load({ silent: true });
           }, seconds * 1000);
