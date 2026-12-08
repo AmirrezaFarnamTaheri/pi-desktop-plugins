@@ -59,8 +59,8 @@ describe("a failed read is not an empty store", () => {
   it("still writes normally when the file is absent or readable", () => {
     const root = tempDir("up-write-");
     const cfg = store.saveConfig(root, {});
-    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "A fact" }).added, true);
-    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "Another fact" }).added, true);
+    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "User files tickets in Linear" }).added, true);
+    assert.equal(store.applyAction(root, cfg, { action: "add", target: "user", content: "User prefers pnpm over npm" }).added, true);
   });
 });
 

@@ -11,6 +11,7 @@ const os = require("node:os");
 const path = require("node:path");
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
+const admission = require("./admission.cjs");
 
 const DEFAULT_USER_LIMIT = 1375;
 const DEFAULT_MEMORY_LIMIT = 2200;
@@ -320,6 +321,12 @@ function applyAction(root, rawConfig, params) {
         ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
       });
     }
+    // Admission runs before the write and before the budget check: a near-duplicate
+    // is a merge instruction, not an addition, and saying so is more useful than
+    // letting the store fill up first. The length limit stays with the budget check
+    // below so its message keeps naming the store it is about.
+    const verdict = admission.evaluate(next, entries);
+    if (!verdict.admit) return fail(before, verdict.reason);
     const proposed = serializeEntries(entries.concat([next]));
     const used = charCount(proposed);
     if (used > limit) {
