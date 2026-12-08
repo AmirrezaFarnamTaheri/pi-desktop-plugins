@@ -240,7 +240,9 @@ function renderMarkdown(payload, options) {
     if (!chunk) continue;
     if (used + chunk.length > maxChars) {
       cut = true;
-      const room = maxChars - used;
+      // One character goes to the ellipsis itself; without reserving it the returned
+      // markdown could be one character over the budget the caller asked for.
+      const room = maxChars - used - 1;
       if (room > 40) out.push(`${chunk.slice(0, room)}…`);
       break;
     }

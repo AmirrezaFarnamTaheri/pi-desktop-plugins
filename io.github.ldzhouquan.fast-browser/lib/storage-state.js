@@ -41,6 +41,22 @@ function redactValue(value) {
   return text ? `<redacted ${text.length} chars>` : "<redacted>";
 }
 
+/** Hostname of an origin, or "" when it cannot be parsed. */
+function hostOf(origin) {
+  try {
+    return new URL(String(origin || "")).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** A cookie domain applies to a host when it is that host or one of its parents. */
+function hostMatches(domain, host) {
+  const bare = String(domain || "").replace(/^\./, "").toLowerCase();
+  if (!bare) return false;
+  return host === bare || host.endsWith(`.${bare}`);
+}
+
 /**
  * Page script: read the current origin's storage into a plain JSON object.
  * Every read is guarded — a page with a poisoned `localStorage` getter or an
@@ -341,19 +357,29 @@ async function exportState(deps, options) {
   const raw = await deps.evaluate(exportScript());
   const { state, notes } = normalizeState(raw);
   if (!state) return { ok: false, error: "Page returned no storage state", notes };
+  if (!state.origin && raw && typeof raw.origin === "string") state.origin = raw.origin;
   // Cookies with flags (HttpOnly, domain, expiry) only exist on the Network side;
   // document.cookie is the fallback and cannot see the HttpOnly ones.
   let httpOnly = false;
   try {
     const response = await deps.cdp({ method: "Network.getAllCookies", params: {} });
     if (Array.isArray(response && response.cookies)) {
-      state.cookies = response.cookies.map((cookie) => ({ ...cookie, httpOnly: cookie.httpOnly === true }));
+      // getAllCookies answers for the whole browser, not for this page, so an
+      // unfiltered set would hand the agent another site's session. Keep only what a
+      // request to this origin would actually send.
+      const pageHost = hostOf(state.origin);
+      const scoped = pageHost
+        ? response.cookies.filter((cookie) => hostMatches(cookie.domain, pageHost))
+        : response.cookies;
+      if (pageHost && scoped.length !== response.cookies.length) {
+        notes.push(`dropped ${response.cookies.length - scoped.length} cookie(s) belonging to other sites`);
+      }
+      state.cookies = scoped.map((cookie) => ({ ...cookie, httpOnly: cookie.httpOnly === true }));
       httpOnly = true;
     }
   } catch {
     notes.push("Network.getAllCookies unavailable: HttpOnly cookies were not captured");
   }
-  if (!state.origin && raw && typeof raw.origin === "string") state.origin = raw.origin;
   const includeValues = settings.includeValues === true;
   return {
     ok: true,
@@ -373,6 +399,24 @@ async function importState(rawState, deps, options) {
   const settings = options || {};
   const { state, notes } = normalizeState(rawState);
   if (!state) return { ok: false, error: "state is not an object", notes };
+  // A state is scoped to one origin, and writing it into a page on another origin
+  // hands that site's scripts every exported value. Ask the page what it is first,
+  // unless the caller already knows and passed it in.
+  let pageOrigin = settings.pageOrigin == null ? "" : String(settings.pageOrigin);
+  if (!pageOrigin && settings.allowCrossOrigin !== true) {
+    try {
+      pageOrigin = String((await deps.evaluate("location.origin")) || "");
+    } catch {
+      pageOrigin = "";
+    }
+  }
+  if (state.origin && pageOrigin && state.origin !== pageOrigin && settings.allowCrossOrigin !== true) {
+    return {
+      ok: false,
+      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first, or pass allowCrossOrigin to override.`,
+      notes: [...notes, "origin guard refused the import"],
+    };
+  }
   const cookieResult = { written: 0, skipped: 0 };
   let refused = "";
   for (const cookie of state.cookies) {
@@ -455,7 +499,7 @@ async function syncFrom(url, deps) {
   if (applied >= MAX_REAPPLY) {
     return { ok: false, origin, reason: "re-applied " + MAX_REAPPLY + " times; not again until the state is re-armed", notes: [] };
   }
-  const result = await importState(armed, deps, { clear: false });
+  const result = await importState(armed, deps, { clear: false, pageOrigin: origin });
   lastUrl = href;
   applied += 1;
   return { ...result, reapplied: true };

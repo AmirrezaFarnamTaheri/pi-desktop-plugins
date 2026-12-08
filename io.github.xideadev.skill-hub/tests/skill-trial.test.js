@@ -109,8 +109,11 @@ describe("runTrial", () => {
     }
 
     assert.equal(result.decision.mean, 0.5, "group-balanced mean");
-    assert.ok(result.decision.se > 0);
-    assert.equal(result.decision.lower, result.decision.mean - 2 * result.decision.se);
+    // Every query in a group shares that group's delta, so there is genuinely no
+    // variance to report. The old pooled formula produced a non-zero SE here only
+    // because it mixed two groups whose means differ — an artefact, not evidence.
+    assert.equal(result.decision.se, 0, "a unanimous set has no variance");
+    assert.equal(result.decision.lower, result.decision.mean, "with no variance the bound is the mean");
     assert.ok(result.decision.lower > result.decision.margin);
     assert.equal(result.decision.trainVerdict, "Accept");
     assert.equal(result.decision.heldOutVerdict, "Accept");
@@ -237,5 +240,38 @@ describe("runTrial", () => {
     assert.equal(trial.normalizeExpect("NO_TRIGGER"), "no-trigger");
     assert.equal(trial.normalizeExpect("no trigger"), "no-trigger");
     assert.equal(trial.normalizeExpect("sometimes"), null);
+  });
+});
+
+describe("regressions the review found", () => {
+  it("duplicate query text does not corrupt the split", () => {
+    const queries = [
+      { text: "deploy the service to production today", expect: "trigger" },
+      { text: "deploy the service to production today", expect: "no-trigger" },
+      { text: "run the resumable database migration backfill", expect: "trigger" },
+      { text: "rewrite the marketing copy paragraph", expect: "no-trigger" },
+    ];
+    const result = trial.runTrial({ queries, incumbent: DEPLOY_DESC, candidate: MIXED_DESC });
+    assert.equal(result.overall.count, 4);
+    // Keying records by text folded the duplicate onto the last one, so the two
+    // split counts summed to fewer queries than the set contained.
+    assert.equal(result.work.trainCount + result.work.heldOutCount, 4);
+  });
+
+  it("the standard error follows the group-balanced mean", () => {
+    const record = (expect, delta, incumbentTriggered, candidateTriggered) => ({
+      expect,
+      delta,
+      incumbentTriggered,
+      candidateTriggered,
+    });
+    const trigger = [record("trigger", 1, 0, 1), record("trigger", 0, 1, 1)];
+    const unanimous = [record("no-trigger", 1, 1, 1)];
+    const small = trial.summarize([...trigger, ...unanimous], trial.DEFAULTS);
+    const big = trial.summarize([...trigger, ...unanimous, ...unanimous, ...unanimous], trial.DEFAULTS);
+    // Adding unanimous no-trigger queries cannot change a group-balanced mean, so it
+    // must not change its standard error either. A pooled SE over every query did.
+    assert.equal(small.mean, big.mean, "the balanced mean is unchanged");
+    assert.equal(small.se, big.se, "and the standard error follows it");
   });
 });

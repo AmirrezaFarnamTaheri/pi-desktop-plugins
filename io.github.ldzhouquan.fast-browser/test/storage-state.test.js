@@ -122,16 +122,16 @@ test("export refuses a page that returns nothing", async () => {
 
 test("import writes cookies over CDP when allowed", async () => {
   const deps = stubDeps({
-    evaluated: [{ localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }],
+    evaluated: ["https://example.com", { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }],
     cdpImpl: () => ({}),
   });
   const result = await storage.importState(PAGE_STATE, deps);
   assert.equal(result.ok, true);
   assert.equal(result.cookies.written, 1);
   assert.equal(deps.calls.cdp[0].method, "Network.setCookie");
-  assert.equal(deps.calls.evaluate.length, 1, "only the page script runs when CDP accepted the cookie");
-  assert.match(deps.calls.evaluate[0], /setItem/);
-  assert.match(deps.calls.evaluate[0], /createObjectStore/);
+  assert.equal(deps.calls.evaluate.length, 2, "origin lookup, then the page script - CDP accepted the cookie");
+  assert.match(deps.calls.evaluate[1], /setItem/);
+  assert.match(deps.calls.evaluate[1], /createObjectStore/);
 });
 
 test("import falls back to document.cookie and counts what it could not write", async () => {
@@ -144,6 +144,7 @@ test("import falls back to document.cookie and counts what it could not write", 
   };
   const deps = stubDeps({
     evaluated: [
+      "https://example.com", // origin lookup
       { written: ["prefs"], skipped: ["sid"] }, // cookie fallback
       { localStorage: 0, sessionStorage: 0, indexedDB: 0, notes: ["indexedDB:db:open-failed"] },
     ],
@@ -154,7 +155,7 @@ test("import falls back to document.cookie and counts what it could not write", 
   assert.equal(result.cookies.skipped, 1);
   assert.ok(result.notes.some((note) => note.includes("HttpOnly cookies skipped")));
   assert.ok(result.notes.some((note) => note.includes("open-failed")));
-  assert.equal(deps.calls.evaluate.length, 2);
+  assert.equal(deps.calls.evaluate.length, 3, "origin lookup, cookie fallback, then the page script");
 });
 
 test("import never throws on a hostile state", async () => {
@@ -166,9 +167,9 @@ test("import never throws on a hostile state", async () => {
 });
 
 test("import passes clear through to the page script", async () => {
-  const deps = stubDeps({ evaluated: [{ notes: [] }] });
+  const deps = stubDeps({ evaluated: ["https://example.com", { notes: [] }] });
   await storage.importState({ origin: "https://example.com" }, deps, { clear: true });
-  assert.match(deps.calls.evaluate[0], /const clear = true/);
+  assert.match(deps.calls.evaluate[1], /const clear = true/);
 });
 
 /* ------------------------------------------------------------- re-apply */
@@ -234,4 +235,26 @@ test("export redacts a credential nested inside an IndexedDB record", async () =
 
   const raw = await storage.exportState(stubDeps({ evaluated: [state] }), { includeValues: true });
   assert.equal(raw.state.indexedDB[0].stores[0].records[0].value.token, "live-secret");
+});
+
+test("export keeps only the cookies this page would send", async () => {
+  const cookies = [
+    { name: "sid", value: "ours", httpOnly: true, domain: "example.com", path: "/" },
+    { name: "other", value: "theirs", httpOnly: false, domain: ".other.test", path: "/" },
+    { name: "parent", value: "ours", httpOnly: false, domain: ".example.com", path: "/" },
+  ];
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => ({ cookies }) });
+  const result = await storage.exportState(deps, { includeValues: true });
+  // getAllCookies answers for the whole browser, so an unfiltered set would hand the
+  // agent another site's session.
+  assert.deepEqual(result.state.cookies.map((cookie) => cookie.name), ["sid", "parent"]);
+  assert.ok(result.notes.some((note) => note.includes("belonging to other sites")));
+});
+
+test("import refuses a state captured on a different origin", async () => {
+  const deps = stubDeps({ evaluated: ["https://elsewhere.test"] });
+  const result = await storage.importState({ origin: "https://example.com", localStorage: [["a", "b"]] }, deps);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /captured on https:\/\/example\.com but the attached page is https:\/\/elsewhere\.test/);
+  assert.equal(deps.calls.cdp.length, 0, "nothing is written when the guard refuses");
 });

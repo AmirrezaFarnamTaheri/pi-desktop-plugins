@@ -75,8 +75,8 @@ test("maxChars cuts on a block boundary and says it did", () => {
   assert.equal(result.truncated, true);
   assert.equal(result.markdown.includes("b".repeat(600)), false, "the second block is cut short, not silently kept");
   const small = readability.renderMarkdown(long, { maxChars: 50 });
+  assert.ok(small.markdown.length <= 50, "the cap is respected, ellipsis included");
   assert.equal(small.markdown.endsWith("…"), true, "a stub plus an ellipsis, not a silent overrun");
-  assert.ok(small.markdown.length <= 51, "the cap is respected");
 });
 
 test("truncation flagged by the page script survives rendering", () => {

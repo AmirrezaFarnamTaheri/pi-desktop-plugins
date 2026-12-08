@@ -341,13 +341,23 @@ function collectSymbolSources(root) {
     try {
       stat = fs.statSync(file);
     } catch {
+      // A supported file we cannot stat is a hole in the symbol set, not a complete
+      // scan of what happened to be visible.
+      partial = true;
       continue;
     }
-    if (!stat.isFile() || stat.size > MAX_SYMBOL_BYTES) continue;
+    if (!stat.isFile()) continue;
+    if (stat.size > MAX_SYMBOL_BYTES) {
+      // Same reasoning as above: skipping a supported file silently let the response
+      // claim completeness while declarations were missing.
+      partial = true;
+      continue;
+    }
     let source;
     try {
       source = fs.readFileSync(file, "utf8");
     } catch {
+      partial = true;
       continue;
     }
     entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });

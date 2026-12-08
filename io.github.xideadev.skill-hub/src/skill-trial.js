@@ -285,9 +285,18 @@ function summarize(records, opts) {
     .map((entry) => entry.meanDelta);
   const balanced = groupMeans.length ? groupMeans.reduce((total, value) => total + value, 0) / groupMeans.length : null;
 
-  const deltas = records.map((record) => record.delta);
-  const pooled = mean(deltas);
-  const se = records.length ? stdDev(deltas, pooled) / Math.sqrt(records.length) : null;
+  const groupSe = (list) => {
+    if (!list.length) return null;
+    const values = list.map((record) => record.delta);
+    return stdDev(values, mean(values)) / Math.sqrt(values.length);
+  };
+  const seParts = [groupSe(trigger), groupSe(noTrigger)].filter((value) => value !== null);
+  // The mean is balanced across groups, so the standard error has to be balanced the
+  // same way: pooling every query's variance while reporting a group-balanced mean
+  // made the bounds describe a different quantity than the point estimate.
+  const se = seParts.length
+    ? Math.sqrt(seParts.reduce((total, value) => total + value * value, 0)) / seParts.length
+    : null;
   const lower = balanced === null || se === null ? null : balanced - opts.z * se;
   const upper = balanced === null || se === null ? null : balanced + opts.z * se;
 
@@ -328,9 +337,12 @@ function runTrial(input) {
     };
   });
 
-  const byText = new Map(records.map((record) => [record.text, record]));
-  const trainRecords = split.train.map((query) => byText.get(query.text)).filter(Boolean);
-  const heldOutRecords = split.heldOut.map((query) => byText.get(query.text)).filter(Boolean);
+  // Records are built from split.queries in order, and train/held-out are slices of
+  // that same array — so position identifies a query. Keying by text instead folded
+  // duplicate queries onto the last record, which silently swapped labels between
+  // the two splits and reported rates for queries that were not in them.
+  const trainRecords = records.slice(0, split.cut);
+  const heldOutRecords = records.slice(split.cut);
 
   const train = summarize(trainRecords, opts);
   const heldOut = summarize(heldOutRecords, opts);
@@ -447,5 +459,6 @@ module.exports = {
   normalizeQueries,
   splitQueries,
   verdictFor,
+  summarize,
   runTrial,
 };

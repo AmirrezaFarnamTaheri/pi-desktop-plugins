@@ -330,10 +330,14 @@ function applyAction(root, rawConfig, params) {
     const proposed = serializeEntries(entries.concat([next]));
     const used = charCount(proposed);
     if (used > limit) {
+      // The store's limit is measured over serialized text, so the order is asked for
+      // directly rather than through evaluate's own budget accounting: two different
+      // measures of "full" would disagree and the advice would attach to neither.
+      const advice = admission.evictionAdvice(entries, {});
       return fail(
         before,
-        `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. Consolidate now: use replace to merge overlapping entries or remove stale ones (see current_entries), then retry this add.`,
-        { would_be: `${used}/${limit}` },
+        `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. ${advice.suggestion}`,
+        { would_be: `${used}/${limit}`, ...advice },
       );
     }
     writeEntries(root, target, entries.concat([next]));

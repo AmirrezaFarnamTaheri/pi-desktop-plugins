@@ -84,3 +84,16 @@ describe("redaction classes added after review", () => {
     assert.equal(clean.text.includes("https://example.com/guide"), true);
   });
 });
+
+describe("bare token assignments", () => {
+  it("redacts token=value but not the word in prose", () => {
+    // The rule listed api_key / access_token / refresh_token but not a bare `token`,
+    // which is the most common way people write one down.
+    const out = guard.redactSecrets("token=abcdef123456");
+    assert.ok(out.redactions.includes("assignment"));
+    assert.equal(out.text.includes("abcdef123456"), false);
+
+    const prose = guard.redactSecrets("the token budget is documented");
+    assert.equal(prose.redactions.includes("assignment"), false);
+  });
+});
