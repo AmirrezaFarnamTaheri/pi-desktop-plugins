@@ -139,15 +139,28 @@ function hasFetch() {
   return typeof pi?.net?.fetch === "function";
 }
 
-async function httpJson(url, headers) {
+async function httpJson(url, headers, init) {
   if (!hasFetch()) {
     const error = new Error("宿主未提供 net.fetch");
     error.code = "UNSUPPORTED";
     throw error;
   }
+  const options = init && typeof init === "object" ? init : {};
+  const method = typeof options.method === "string" && options.method ? options.method.toUpperCase() : "GET";
+  const request = { url, method, headers, timeoutMs: REQUEST_TIMEOUT_MS };
+  if (options.body !== undefined) {
+    // A body is sent as text, and only for a non-GET request; a GET carrying a body
+    // is rejected by the host, and silently dropping it would look like an empty
+    // response rather than a misconfiguration.
+    if (method === "GET") throw Object.assign(new Error("GET 请求不能携带 body"), { code: "UNSUPPORTED" });
+    request.body = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
+    if (!headers || !Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+      request.headers = { ...(headers || {}), "content-type": "application/json" };
+    }
+  }
   let response;
   try {
-    response = await pi.net.fetch({ url, method: "GET", headers, timeoutMs: REQUEST_TIMEOUT_MS });
+    response = await pi.net.fetch(request);
   } catch {
     throw Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
   }
@@ -495,11 +508,21 @@ function mappedWindows(data, specs) {
       const resetField = spec.resetField ?? "reset_at";
       const resetRaw = item[resetField];
       const resetsAt = /seconds|_in_|_after_/.test(resetField) ? resetRelativeToNow(resetRaw) : resetRaw;
+      // A quota may be published as what is *left* rather than what was used.
+      // Antigravity's language server reports remainingFraction, so reading it as
+      // "used" would render the card exactly backwards.
+      const remainingRaw = spec.remainingField ? pickPath(item, spec.remainingField) : undefined;
+      let usedPercent = item[spec.usedField ?? "used_percent"];
+      // `num(null)` is 0, so a missing field must be excluded before the numeric test.
+      if (usedPercent == null && remainingRaw != null && num(remainingRaw) !== null) {
+        const scale = num(spec.remainingScale) ?? 1;
+        usedPercent = (1 - num(remainingRaw) / scale) * 100;
+      }
       const built = windowFrom({
         period,
         labelKey: PERIOD_LABEL_KEY[period],
         windowMinutes: minutes,
-        usedPercent: item[spec.usedField ?? "used_percent"],
+        usedPercent,
         resetsAt,
         used: item[spec.usedCountField ?? "used"] ?? null,
         limit: item[spec.limitField ?? "limit"] ?? null,
@@ -529,7 +552,10 @@ async function collectGeneric(settings, vendor) {
   const headers = { accept: "application/json", ...(source.headers ?? {}) };
   const token = (typeof source.token === "string" && source.token) || settingsToken(settings, vendor.id);
   if (token) headers.authorization = `${source.authScheme ?? "Bearer"} ${token}`;
-  const response = await httpJson(source.url, headers);
+  const response = await httpJson(source.url, headers, {
+    method: typeof source.method === "string" ? source.method : undefined,
+    body: source.body,
+  });
   if (response.status < 200 || response.status >= 300) {
     throw httpError(source.label || vendor.name, response);
   }
@@ -1117,4 +1143,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke };
+module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric };

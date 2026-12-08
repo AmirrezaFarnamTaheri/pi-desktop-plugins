@@ -88,3 +88,70 @@ test('quota.setDemo and quota.snapshot return deterministic demo accounts and in
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('a custom source can POST a body and read a remaining fraction as used percent', async () => {
+  const prevPi = globalThis.pi;
+  let captured = null;
+  globalThis.pi = {
+    net: {
+      fetch: async (request) => {
+        captured = request;
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            userStatus: {
+              cascades: [
+                { label: 'Gemini 3 Pro', quotaInfo: { remainingFraction: 0.25, resetTime: '2031-01-01T00:00:00Z' } },
+                { label: 'Gemini 3 Flash', quotaInfo: { remainingFraction: 1 } },
+              ],
+            },
+          }),
+        };
+      },
+    },
+  };
+  try {
+    const settings = {
+      sources: [{
+        vendor: 'antigravity',
+        label: 'Antigravity (language server)',
+        url: 'http://127.0.0.1:9123/exa.language_server_pb.LanguageServerService/GetUserStatus',
+        method: 'POST',
+        headers: { 'X-Codeium-Csrf-Token': 'csrf', 'Connect-Protocol-Version': '1' },
+        body: { wrapper_data: {} },
+        windows: [{
+          path: 'userStatus.cascades',
+          remainingField: 'quotaInfo.remainingFraction',
+          resetField: 'quotaInfo.resetTime',
+          period: 'session',
+        }],
+      }],
+    };
+    const account = await quota.collectGeneric(settings, { id: 'antigravity', name: 'Antigravity' });
+    assert.equal(captured.method, 'POST');
+    assert.equal(captured.body, '{"wrapper_data":{}}');
+    assert.equal(captured.headers['X-Codeium-Csrf-Token'], 'csrf');
+    assert.equal(captured.headers['content-type'], 'application/json');
+    assert.equal(account.status, 'ok');
+    // 0.25 remaining is 75 used; 1 remaining is 0 used. Reading the fraction as
+    // "used" would have produced 25 and 100 instead.
+    assert.equal(account.windows.some((w) => Math.round(w.usedPercent) === 75), true);
+    assert.equal(account.windows.every((w) => Math.round(w.usedPercent) !== 25), true);
+  } finally {
+    globalThis.pi = prevPi;
+  }
+});
+
+test('a GET source that carries a body is rejected rather than sent without it', async () => {
+  const prevPi = globalThis.pi;
+  globalThis.pi = { net: { fetch: async () => ({ status: 200, bodyText: '{}' }) } };
+  try {
+    const settings = { sources: [{ vendor: 'demo', url: 'https://example.com/quota', body: { q: 1 } }] };
+    await assert.rejects(
+      () => quota.collectGeneric(settings, { id: 'demo', name: 'Demo' }),
+      (error) => error.code === 'UNSUPPORTED',
+    );
+  } finally {
+    globalThis.pi = prevPi;
+  }
+});

@@ -7,7 +7,7 @@
   "categories": [
     "productivity"
   ],
-  "changelog": "Release 0.4.2: account notes removed; the account name now comes from the detected identity (ChatGPT uses the profile claim name, Claude reads /api/oauth/profile) and the email is shown as a chip on the card.",
+  "changelog": "Release 0.5.0: custom sources may POST a JSON body and may read a remaining fraction (remainingField / remainingScale) instead of a used percentage — enough to map a local language-server quota endpoint such as Antigravity's GetUserStatus, whose remainingFraction would otherwise be shown upside down. 127.0.0.1 joins the network allowlist for that case. Release 0.4.2: account notes removed; the account name now comes from the detected identity (ChatGPT uses the profile claim name, Claude reads /api/oauth/profile) and the email is shown as a chip on the card.",
   "contributes": {
     "commands": [
       {
@@ -56,7 +56,7 @@
       },
       {
         "default": [],
-        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, token?, headers?, windows?: [{ path, period?, usedField?, resetField?, minutesField? }] }.",
+        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, method?, body?, token?, headers?, windows?: [{ path, period?, usedField?, remainingField?, remainingScale?, resetField?, minutesField? }] }.",
         "key": "sources",
         "title": "Custom quota sources (JSON array)",
         "type": "json"
@@ -88,7 +88,7 @@
     "en": {
       "name": "Subscription Quotas",
       "description": "Visualize the remaining quota of your subscription accounts in the work panel — Anthropic (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter and more — as 5-hour / weekly / monthly / credit windows with remaining percentage, reset countdown and a progress bar (green = remaining, grey = used). Only accounts signed in on this machine are shown.",
-      "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist; shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
+      "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist, which includes loopback (127.0.0.1) so a quota source can address a language server running on this machine; that entry is only usable by a source you configure yourself, and shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
     },
     "zh-CN": {
       "name": "订阅配额监控",
@@ -102,6 +102,7 @@
   "name": "Subscription Quotas",
   "net": {
     "domains": [
+      "127.0.0.1",
       "auth.openai.com",
       "platform.claude.com",
       "github.com",
@@ -129,5 +130,5 @@
     "title": "Subscription Quotas",
     "width": 540
   },
-  "version": "0.4.2"
+  "version": "0.5.0"
 }
