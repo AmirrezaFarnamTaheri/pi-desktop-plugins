@@ -21,6 +21,7 @@
 const languages=require("./shared/languages.cjs");
 const analysis = require("./shared/analysis.cjs");
 const symbols = require("./shared/symbols.cjs");
+const graphRecall = require("./shared/recall.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
@@ -481,6 +482,16 @@ async function onPanelInvoke(channel, payload = {}) {
             edgeConfidence: graph.analysis.edgeConfidence,
           },
         };
+      }
+      case "graph.recall": {
+        const graph = await graphData({});
+        if (!graph.ok) return graph;
+        if (payload.root && graph.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        const query = typeof payload.query === "string" ? payload.query : "";
+        if (!query.trim()) return { ok: false, error: "A query is required." };
+        return { ok: true, data: graphRecall.recall(graph, query, { limit: 10 }) };
       }
       case "graph.symbols": {
         const built = await symbolData({});
