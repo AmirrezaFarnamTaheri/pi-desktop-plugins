@@ -13,9 +13,9 @@
       "safetyNotes": "Manages skill files strictly under ~/.agents/skills and <project>/.agents/skills. Enforces skill ID validation, read-before-write patching, and non-destructive archiving. Background learning uses agent.complete with tools disabled."
     },
     "zh-CN": {
-      "name": "Skill Hub æŠ€èƒ½ä¸­å¿ƒ",
-      "description": "ç»Ÿä¸€ç®¡ç†ç”¨æˆ·ä¸Žé¡¹ç›®çº§ Agent æŠ€èƒ½ï¼ˆæµè§ˆã€ç¼–è¾‘ã€å¼€å…³ã€å¸¸é©»æ³¨å…¥ï¼‰ï¼Œå¹¶åœ¨é•¿å¯¹è¯ç»“æŸåŽè‡ªåŠ¨æç‚¼ä¸Žè¯„å®¡å¯å¤ç”¨æŠ€èƒ½ã€‚",
-      "safetyNotes": "ä»…è®¿é—®ç”¨æˆ·ä¸Žå·¥ä½œåŒºæŠ€èƒ½ç›®å½•ï¼ˆ~/.agents/skills ä¸Ž .agents/skillsï¼‰ã€‚å†™å…¥ä¸Žåˆ é™¤ä¸¥æ ¼æ ¡éªŒ ID å¹¶åœ¨åŒçº§ç›®å½•å†…å½’æ¡£ï¼ŒåŽå°è¯„å®¡é€šè¿‡ç¦ç”¨å·¥å…·çš„å•è½®æ¨¡åž‹å®Œæˆï¼Œä¸å¤–ä¼ å¯†é’¥æˆ–å‡­æ®ã€‚"
+      "name": "Skill Hub 技能中心",
+      "description": "统一管理用户与项目级 Agent 技能（浏览、编辑、开关、常驻注入），并在长对话结束后自动提炼与评审可复用技能。",
+      "safetyNotes": "仅访问用户与工作区技能目录（~/.agents/skills 与 .agents/skills）。写入与删除严格校验 ID 并在同级目录内归档，后台评审通过禁用工具的单轮模型完成，不外传密钥或凭据。"
     }
   },
   "main": "main.js",

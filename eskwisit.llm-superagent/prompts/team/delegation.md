@@ -9,13 +9,17 @@ Retrieval and implementation can be delegated freely: read these files, run this
 command, apply this change, summarise this document. **Deciding what matters cannot
 be.** Specifically, a worker must not:
 
-- choose which sources are authoritative, or decide that a search was sufficient;
-- assign severity, confidence, priority or a pass/fail verdict;
+- invent a source, or present an unread one as authoritative;
+- overturn a verdict the orchestrator has already set;
 - accept its own output as proof that the task is done;
 - invent an identifier, citation, path or version it did not receive or observe.
 
-If your task requires one of those, stop and report what you found with the evidence
-inline. The orchestrator ranks; you report. A worker that ranks produces confident
+Two decisions belong to the worker because it holds the evidence: the **review worker
+assigns severity** to each finding it reports, and the **research worker decides when a
+search has answered its ticket**. The orchestrator may override either, but it cannot
+make them from less information than the worker has. A worker that finds its evidence
+insufficient says so and stops — that is not a verdict, it is a report.If your task requires inventing a source or overturning a set verdict, stop and report
+what you found with the evidence inline. The orchestrator ranks; you report. A worker that ranks produces confident
 answers nobody checked, and a worker that invents an identifier produces work that
 fails on first inspection.
 
