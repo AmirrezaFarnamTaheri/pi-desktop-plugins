@@ -147,3 +147,72 @@ describe("createIndexCache", () => {
     assert.equal(cache.has("a"), false, "oldest evicted");
   });
 });
+
+describe("absolute relevance", () => {
+  const top = (query, docs, options) => rank.absoluteScore(query, docs, options)[0];
+
+  it("scores an on-topic query well above the floor and an off-topic one near zero", () => {
+    const onTopic = top("how do I deploy staging", DOCS);
+    assert.equal(onTopic.id, "deploy");
+    assert.ok(onTopic.relevance > rank.DEFAULTS.relevanceFloor, `${onTopic.relevance} > floor`);
+    assert.equal(rank.isRelevant(onTopic), true);
+    assert.equal(rank.isRelevant(onTopic.relevance), true);
+
+    // Same corpus, a query about nothing in it: every candidate scores 0, so a
+    // router can say "nothing here is about this turn" instead of ranking noise.
+    const offTopic = rank.absoluteScore("zebra banjo", DOCS);
+    assert.equal(offTopic.length, 3);
+    assert.deepEqual(offTopic.map((entry) => entry.relevance), [0, 0, 0]);
+    assert.equal(rank.isRelevant(offTopic[0]), false);
+  });
+
+  it("is bounded per document and does not throw when nothing matches", () => {
+    const one = rank.absoluteScore("deploy staging cluster", [DOCS[0]]);
+    assert.equal(one.length, 1);
+    assert.ok(one[0].relevance > 0 && one[0].relevance <= 1, `${one[0].relevance} is in 0..1`);
+    assert.equal(rank.absoluteScore("zebra", [DOCS[0]])[0].relevance, 0);
+
+    assert.deepEqual(rank.absoluteScore("zebra banjo", DOCS), [
+      { id: "deploy", relevance: 0 },
+      { id: "migrate", relevance: 0 },
+      { id: "theme", relevance: 0 },
+    ], "nothing matching is 0, not an error");
+    assert.deepEqual(rank.absoluteScore("", DOCS).map((entry) => entry.relevance), [0, 0, 0]);
+    assert.deepEqual(rank.absoluteScore("deploy", []), []);
+    assert.deepEqual(rank.absoluteScore("deploy", [null, {}, { id: "x" }]), [{ id: "x", relevance: 0 }]);
+    assert.doesNotThrow(() => rank.absoluteScore(undefined, undefined));
+  });
+
+  it("is deterministic and unaffected by document order for the same corpus", () => {
+    const once = rank.absoluteScore("deploy staging cluster", DOCS);
+    const twice = rank.absoluteScore("deploy staging cluster", DOCS);
+    assert.deepEqual(twice, once);
+
+    const reversed = rank.absoluteScore("deploy staging cluster", [...DOCS].reverse());
+    assert.deepEqual(
+      reversed.map((entry) => entry.id),
+      once.map((entry) => entry.id),
+      "same order, same scores: the sort is total",
+    );
+    assert.deepEqual(reversed.map((entry) => entry.relevance), once.map((entry) => entry.relevance));
+  });
+
+  it("rides alongside RRF without changing its order", () => {
+    const plain = rank.rankSkills(DOCS, "how do I deploy staging", { limit: 2 });
+    const scored = rank.rankSkills(DOCS, "how do I deploy staging", { limit: 2, absolute: true });
+
+    assert.deepEqual(scored.map((hit) => hit.id), plain.map((hit) => hit.id), "order is still RRF's");
+    assert.deepEqual(scored.map((hit) => hit.score), plain.map((hit) => hit.score), "fused score unchanged");
+    assert.equal(typeof scored[0].relevance, "number");
+    assert.ok(scored[0].relevance > rank.DEFAULTS.relevanceFloor);
+
+    const withHits = rank.rankSkills(DOCS, "how do I deploy staging", { limit: 2 });
+    assert.equal("relevance" in withHits[0], false, "opt-in only");
+    assert.equal(rank.DEFAULTS.relevanceFloor, 0.15);
+    assert.equal(rank.isRelevant({ relevance: 0.9 }), true);
+    assert.equal(rank.isRelevant({ relevance: 0.01 }), false);
+    assert.equal(rank.isRelevant({ score: 0.99 }), false, "the fused score is not a relevance");
+    assert.equal(rank.isRelevant(null), false);
+  });
+});
+

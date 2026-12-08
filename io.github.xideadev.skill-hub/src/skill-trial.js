@@ -32,7 +32,10 @@
  *      reported as `Inconclusive`.
  *
  * Pure: no I/O, no clock, no randomness, nothing written. Bounded: at most
- * `maxQueries` queries are scored and truncation is reported.
+ * `maxQueries` queries are scored and truncation is reported. The one thing that
+ * can outlive a call is the optional strike ledger (`createLedger`), which lives
+ * in the process, is never persisted, and only annotates the answer — passing
+ * one opts into reading the clock for expiry, unless `options.now` supplies it.
  */
 
 const crypto = require("node:crypto");
@@ -126,6 +129,9 @@ function resolveOptions(options) {
     regressionTolerance: Math.max(0, finiteOr(opts.regressionTolerance, DEFAULTS.regressionTolerance)),
     skillId: typeof opts.skillId === "string" && opts.skillId ? opts.skillId : DEFAULTS.skillId,
     skillName: typeof opts.skillName === "string" && opts.skillName ? opts.skillName : DEFAULTS.skillName,
+    ledger: options && options.ledger && typeof options.ledger.isCooled === "function" ? options.ledger : null,
+    now: Number.isFinite(Number(options && options.now)) ? Number(options.now) : null,
+    shape: options && options.shape !== undefined ? options.shape : null,
     distractors: Array.isArray(opts.distractors) ? opts.distractors : HUB_DISTRACTORS,
   };
 }
@@ -133,6 +139,210 @@ function resolveOptions(options) {
 /** Stable order key. Same text, same position, every run. */
 function stableHash(text) {
   return crypto.createHash("sha256").update(String(text), "utf8").digest("hex");
+}
+/* ------------------------------------------------------------ strike ledger */
+
+/**
+ * A rejected proposal should cost something.
+ *
+ * Without memory, the same failed description edit is resubmitted at full cost
+ * forever, and there is no window after which it becomes retryable. The ledger
+ * is the smallest thing that fixes that: a process-local, in-memory count of
+ * rejections keyed by the *shape* of the change, with an expiry.
+ *
+ * The key is the shape, not the text: the set of `(field, target)` pairs the
+ * proposal touches, sorted and deduped, plus a digest of the candidate text. A
+ * description trial therefore collapses to
+ * `[["description", <skill>], ["candidate-digest", <sha256>]]`, and a
+ * re-ordered presentation of the same proposal lands on the same entry.
+ *
+ * Rules: `Accept` clears the shape, `Reject` is a strike, `Inconclusive`
+ * records nothing — an inconclusive trial is not evidence of harm. Nothing is
+ * persisted and nothing is blocked; the ledger only annotates an answer.
+ */
+const LEDGER_DEFAULTS = {
+  /** Entries expire this long after their last strike. */
+  windowMs: 24 * 60 * 60 * 1000,
+  /** Rejections of the same shape before resubmitting it is pointless. */
+  strikesBeforeCooling: 3,
+};
+
+/** Accepts an epoch number, a `Date`, an ISO string, or junk (→ NaN). */
+function toTime(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : Number.NaN;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : Number.NaN;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+/** "Accept" | "Reject" | "Inconclusive", case-insensitive; null otherwise. */
+function normalizeOutcome(outcome) {
+  const key = String(outcome === null || outcome === undefined ? "" : outcome).trim().toLowerCase();
+  if (key === "accept") return "Accept";
+  if (key === "reject") return "Reject";
+  if (key === "inconclusive") return "Inconclusive";
+  return null;
+}
+
+/** One `(field, target)` pair, from an array, an object, or a bare string. */
+function shapePair(entry) {
+  if (Array.isArray(entry) && entry.length >= 2) {
+    const field = textOf(entry[0]).trim().toLowerCase();
+    const target = textOf(entry[1]).trim();
+    return field && target ? [field, target] : null;
+  }
+  if (entry && typeof entry === "object") {
+    const field = textOf(entry.field !== undefined ? entry.field : entry.key).trim().toLowerCase();
+    const raw = entry.target !== undefined
+      ? entry.target
+      : entry.value !== undefined
+        ? entry.value
+        : entry.name;
+    const target = textOf(raw).trim();
+    return field && target ? [field, target] : null;
+  }
+  if (typeof entry === "string" && entry.trim()) return ["shape", entry.trim()];
+  return null;
+}
+
+/** Sorted, deduped `(field, target)` pairs. Order of the input never matters. */
+function normalizeShape(shape) {
+  const list = Array.isArray(shape) ? shape : shape === null || shape === undefined ? [] : [shape];
+  const pairs = new Map();
+  for (const entry of list) {
+    const pair = shapePair(entry);
+    if (!pair) continue;
+    pairs.set(`${pair[0]}\u0000${pair[1]}`, pair);
+  }
+  return [...pairs.values()].sort(
+    (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0),
+  );
+}
+
+/** The ledger key for a shape: the normalised pairs, serialised. */
+function shapeKey(shape) {
+  return JSON.stringify(normalizeShape(shape));
+}
+
+/** The shape of a description proposal: what it touched, and what it said. */
+function descriptionShape(skillName, candidateText) {
+  return [
+    ["description", textOf(skillName).trim() || DEFAULTS.skillName],
+    ["candidate-digest", stableHash(textOf(candidateText))],
+  ];
+}
+
+/**
+ * The ledger itself. Pure and in-memory: the caller supplies the clock, so the
+ * same sequence of calls always produces the same answers.
+ */
+function createLedger(options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const windowMs = Number.isFinite(Number(opts.windowMs)) && Number(opts.windowMs) >= 0
+    ? Number(opts.windowMs)
+    : LEDGER_DEFAULTS.windowMs;
+  const strikesBeforeCooling = positiveInt(opts.strikesBeforeCooling, LEDGER_DEFAULTS.strikesBeforeCooling);
+  const entries = new Map();
+
+  /** The live entry for a key, or null once it has aged out of the window. */
+  function live(key, now) {
+    const entry = entries.get(key);
+    if (!entry) return null;
+    const at = toTime(now);
+    // With no usable clock the age cannot be judged, so what is stored stands.
+    if (!Number.isFinite(at)) return entry;
+    if (at - entry.lastAt >= windowMs) {
+      entries.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  function status(shape, now) {
+    const entry = live(shapeKey(shape), now);
+    const strikes = entry ? entry.strikes : 0;
+    const lastAt = entry ? entry.lastAt : null;
+    return {
+      cooled: strikes >= strikesBeforeCooling,
+      strikes,
+      strikesBeforeCooling,
+      windowMs,
+      lastAt,
+      expiresAt: lastAt === null ? null : lastAt + windowMs,
+    };
+  }
+
+  function record(shape, outcome, now) {
+    const normalized = normalizeOutcome(outcome);
+    // Inconclusive is not evidence of harm, and an unknown verdict is not
+    // evidence of anything: neither moves the ledger.
+    if (normalized === null || normalized === "Inconclusive") return ledger;
+
+    const key = shapeKey(shape);
+    if (normalized === "Accept") {
+      entries.delete(key);
+      return ledger;
+    }
+
+    const existing = live(key, now);
+    const at = toTime(now);
+    entries.set(key, {
+      strikes: (existing ? existing.strikes : 0) + 1,
+      lastAt: Number.isFinite(at) ? at : existing ? existing.lastAt : 0,
+    });
+    return ledger;
+  }
+
+  function isCooled(shape, now) {
+    return status(shape, now).cooled;
+  }
+
+  function reset(shape) {
+    entries.delete(shapeKey(shape));
+    return ledger;
+  }
+
+  const ledger = { record, isCooled, reset, status, windowMs, strikesBeforeCooling };
+  return ledger;
+}
+
+/**
+ * Annotate a finished trial with the ledger's read on its shape. Read-only:
+ * the verdict is not blocked, changed, or gated — the note explains why
+ * resubmitting the same proposal would be pointless.
+ *
+ * The answer describes the state *before* this trial's own outcome is recorded,
+ * so the run that reaches the threshold is the last annotated "not cooled".
+ */
+function annotateWithLedger(result, context) {
+  const ctx = context && typeof context === "object" ? context : {};
+  const ledger = ctx.ledger;
+  if (!ledger || typeof ledger.isCooled !== "function") return result;
+
+  // The tool opts into the ledger, so it opts into the clock; a caller that
+  // passes `now` keeps the whole exchange deterministic.
+  const hasClock = ctx.now !== null && ctx.now !== undefined && Number.isFinite(Number(ctx.now));
+  const now = hasClock ? Number(ctx.now) : Date.now();
+  const shape = ctx.shape === undefined || ctx.shape === null
+    ? descriptionShape(ctx.skillName, ctx.candidate)
+    : ctx.shape;
+  const status = typeof ledger.status === "function"
+    ? ledger.status(shape, now)
+    : { cooled: Boolean(ledger.isCooled(shape, now)), strikes: null, strikesBeforeCooling: null, windowMs: null, expiresAt: null };
+
+  const cooled = Boolean(status.cooled);
+  result.cooled = cooled;
+  result.cooledReason = cooled
+    ? `this proposal's shape is cooled: ${status.strikes} strike(s) within a ${status.windowMs} ms window ` +
+      `(threshold ${status.strikesBeforeCooling}), so resubmitting it cannot change the verdict` +
+      (status.expiresAt === null ? "" : ` until ${new Date(status.expiresAt).toISOString()}`)
+    : null;
+
+  if (typeof ledger.record === "function") ledger.record(shape, ctx.verdict, now);
+  return result;
 }
 
 /**
@@ -417,7 +627,7 @@ function runTrial(input) {
       `upper ${overall.upper === null ? "n/a" : overall.upper.toFixed(3)}, margin ${opts.margin})`;
   }
 
-  return {
+  const result = {
     ok: true,
     verdict,
     gate: gates.length ? gates[0].gate : null,
@@ -448,6 +658,17 @@ function runTrial(input) {
     },
     writes: false,
   };
+
+  // Read-only annotation: the verdict above is final, the ledger only says
+  // whether resubmitting this shape would tell anyone anything new.
+  return annotateWithLedger(result, {
+    ledger: opts.ledger,
+    now: opts.now,
+    shape: opts.shape,
+    skillName: opts.skillName,
+    candidate: payload.candidate,
+    verdict,
+  });
 }
 
 module.exports = {
@@ -461,4 +682,10 @@ module.exports = {
   verdictFor,
   summarize,
   runTrial,
+  LEDGER_DEFAULTS,
+  createLedger,
+  descriptionShape,
+  normalizeShape,
+  shapeKey,
+  normalizeOutcome,
 };

@@ -10,6 +10,13 @@ const rank = require("./skill-rank.js");
 const trial = require("./skill-trial.js");
 const gateEngine = require("./skill-gate.js");
 
+/**
+ * Process-local strike ledger for `skill_trial`. Deliberately not persisted:
+ * it only annotates an answer ("this shape was already rejected N times"), and
+ * a restart is allowed to forget. Nothing is blocked either way.
+ */
+const trialLedger = trial.createLedger();
+
 const PLUGIN_ID = "io.github.xideadev.skill-hub";
 const PLUGIN_VERSION = "0.3.0";
 const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
@@ -404,7 +411,7 @@ function skillHubExtension(pi) {
       name: "skill_trial",
       label: "Skill trial",
       description:
-        "Measure a proposed skill description against the current one instead of guessing. Runs a paired comparison over a caller-supplied labelled query set using the local ranker only (no model call, nothing written): deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, then a three-way verdict. Accept requires the lower confidence bound to clear the margin on both splits; a candidate that fires more false triggers or loses true triggers is rejected with the gate named.",
+        "Measure a proposed skill description against the current one instead of guessing. Runs a paired comparison over a caller-supplied labelled query set using the local ranker only (no model call, nothing written): deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, then a three-way verdict. Accept requires the lower confidence bound to clear the margin on both splits; a candidate that fires more false triggers or loses true triggers is rejected with the gate named. A proposal whose shape was already rejected repeatedly within this process comes back with cooled: true and a reason — the trial still runs to completion and nothing is persisted.",
       parameters: buildTrialParameters(),
       async execute(_id, params) {
         try {
@@ -430,6 +437,11 @@ function skillHubExtension(pi) {
               regressionTolerance: params && params.regressionTolerance,
               maxQueries: params && params.maxQueries,
               skillName: params && typeof params.name === "string" && params.name ? params.name : undefined,
+              // Read-only annotation: the ledger never blocks or changes a
+              // verdict, it only says whether this shape was already rejected
+              // enough times to make resubmitting it pointless.
+              ledger: trialLedger,
+              now: Date.now(),
             },
           });
           return textResult({ tool: "skill_trial", incumbentSource, ...result });

@@ -26,6 +26,29 @@ const STOPWORDS = new Set([
   "there", "these", "this", "to", "was", "when", "where", "which", "who", "why",
   "will", "with", "you", "your", "use", "used", "using", "can", "should", "must",
 ]);
+/**
+ * Tunables, named once.
+ *
+ * `relevanceFloor` is the line between "the best hit is about this turn" and
+ * "the ranker only returned the least irrelevant row". It is deliberately not
+ * wired into ranking or gating yet: RRF still decides the order, and the
+ * absolute score only says whether that order means anything.
+ */
+const DEFAULTS = {
+  relevanceFloor: 0.15,
+};
+
+function clamp01(value) {
+  if (!Number.isFinite(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function finiteOr(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 /**
  * Tokens for matching: lower-case, camelCase and snake_case split, CJK bigrams
@@ -163,7 +186,95 @@ function rrf(lists, options) {
   return fused;
 }
 
-/** Rank skills for one query: three field searches, fused by position. */
+/**
+ * One document's whole text, as the single field BM25 runs over for the
+ * absolute score. `buildIndex` reads fields off the document, so the
+ * concatenation is handed back through the `description` slot and everything
+ * else is left empty — the corpus stays a plain array of plain objects.
+ */
+function fullTextDocs(docs) {
+  const out = [];
+  for (const doc of Array.isArray(docs) ? docs : []) {
+    if (!doc || typeof doc.id !== "string" || !doc.id) continue;
+    const parts = [doc.name, doc.description, doc.body, doc.desc, doc.text, doc.content]
+      .filter((value) => typeof value === "string" && value);
+    out.push({ id: doc.id, name: "", description: parts.join("\n"), body: "" });
+  }
+  return out;
+}
+
+/**
+ * Absolute relevance in `0..1`: the document's BM25 divided by the BM25 a
+ * perfect document could have reached for the same query —
+ * `Σ_terms idf(term) · (k1 + 1)`, the per-term ceiling of
+ * `idf · tf(k1+1) / (tf + k1·norm)`.
+ *
+ * The IDF is recomputed over `docs` itself, so a corpus of three skills
+ * spreads across the range instead of collapsing: the score answers "is this
+ * hit about the query at all", which a fused rank cannot answer.
+ *
+ * Returns `[{ id, relevance }]` for every id-bearing document, `relevance` 0
+ * when no query term matched, sorted by relevance then id. Bounded work: one
+ * index build over the candidates the caller already holds.
+ */
+function absoluteScore(query, docs, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const k1 = finiteOr(opts.k1, 1.2);
+  const b = finiteOr(opts.b, 0.75);
+
+  const index = buildIndex(fullTextDocs(docs));
+  const ids = [...index.docs.keys()];
+  if (index.n === 0) return [];
+
+  const bucket = index.fields.description;
+  const terms = [...new Set(tokenize(query))];
+  const idfs = new Map();
+  let ceiling = 0;
+  for (const term of terms) {
+    const df = bucket.df.get(term) || 0;
+    if (df === 0) continue; // a term no candidate contains cannot be matched
+    // The same IDF the ranker uses, but recomputed over this candidate set only.
+    const idf = Math.log(1 + (index.n - df + 0.5) / (df + 0.5));
+    idfs.set(term, idf);
+    ceiling += idf * (k1 + 1);
+  }
+
+  const scored = ids.map((id) => {
+    const length = bucket.lengths.get(id) || 0;
+    const norm = bucket.avgLength > 0 ? 1 - b + (b * length) / bucket.avgLength : 1;
+    let raw = 0;
+    for (const [term, idf] of idfs) {
+      const tf = bucket.tf.get(`${id}\u0000${term}`) || 0;
+      if (tf === 0) continue;
+      raw += idf * ((tf * (k1 + 1)) / (tf + k1 * norm));
+    }
+    return { id, relevance: ceiling > 0 ? clamp01(raw / ceiling) : 0 };
+  });
+
+  scored.sort((a, b2) => (b2.relevance - a.relevance) || (a.id < b2.id ? -1 : a.id > b2.id ? 1 : 0));
+  return scored;
+}
+
+/**
+ * Does this hit mean anything? Accepts a bare relevance number, or a hit from
+ * `rankSkills(..., { absolute: true })` — which carries `relevance`. It
+ * deliberately does not read `score`: that is the fused rank, comparable only
+ * within one query, and treating it as a relevance would be a category error.
+ */
+function isRelevant(hit, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const floor = finiteOr(opts.relevanceFloor, DEFAULTS.relevanceFloor);
+  const value = typeof hit === "number" ? hit : hit && typeof hit === "object" ? Number(hit.relevance) : Number.NaN;
+  return Number.isFinite(value) && value >= floor;
+}
+
+/**
+ * Rank skills for one query: three field searches, fused by position.
+ *
+ * With `{ absolute: true }` every hit also carries `relevance` — the absolute
+ * score above, computed over the same candidate set. Order is still RRF's:
+ * the field is added for the caller, it does not influence the ranking.
+ */
 function rankSkills(docs, query, options) {
   const opts = options && typeof options === "object" ? options : {};
   const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0
@@ -180,15 +291,25 @@ function rankSkills(docs, query, options) {
 
   const fused = rrf(lists, { k, limit });
   const byId = index.docs;
+  const wantAbsolute = opts.absolute === true || opts.relevance === true;
+  const relevanceById = wantAbsolute
+    ? new Map(
+        absoluteScore(query, Array.isArray(docs) ? docs : [], { k1: opts.k1, b: opts.b })
+          .map((entry) => [entry.id, entry.relevance]),
+      )
+    : null;
+
   return fused.map((entry) => {
     const meta = byId.get(entry.id) || { id: entry.id, path: "", name: "" };
-    return {
+    const hit = {
       id: entry.id,
       path: meta.path,
       name: meta.name,
       score: Math.round(entry.score * 1000000) / 1000000,
       fieldRanks: {},
     };
+    if (relevanceById) hit.relevance = relevanceById.get(entry.id) || 0;
+    return hit;
   });
 }
 
@@ -260,5 +381,8 @@ module.exports = {
   rrf,
   rankSkills,
   resolveRefs,
+  DEFAULTS,
+  absoluteScore,
+  isRelevant,
   createIndexCache,
 };

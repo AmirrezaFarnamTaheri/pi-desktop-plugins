@@ -32,7 +32,7 @@
       },
       {
         "name": "skill_trial",
-        "description": "Measure a proposed skill description against the current one instead of guessing. Paired comparison over a caller-supplied labelled query set ({ text, expect: trigger|no-trigger }) using the local ranker only: deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, real standard error, then a three-way verdict (Accept / Reject / Inconclusive). Accept requires the lower confidence bound to clear the margin on both splits; disagreement between splits is Inconclusive. No model call and nothing written to disk.",
+        "description": "Measure a proposed skill description against the current one instead of guessing. Paired comparison over a caller-supplied labelled query set ({ text, expect: trigger|no-trigger }) using the local ranker only: deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, real standard error, then a three-way verdict (Accept / Reject / Inconclusive). Accept requires the lower confidence bound to clear the margin on both splits; disagreement between splits is Inconclusive. A proposal shape already rejected repeatedly within this process (in-memory strike ledger, default 3 rejections inside 24 h) comes back annotated with cooled: true and a reason; the trial still runs and nothing is written to disk.",
         "planSafeActions": [
           "skill_trial"
         ],
