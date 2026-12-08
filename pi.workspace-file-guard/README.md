@@ -86,6 +86,15 @@ The credential tier (`~/.ssh`, `~/.aws/credentials`, `.npmrc`, `.pgpass`,
 `cat` is read-only right up until the file is an RSA key. `allowCredentialRead: true`
 is the explicit opt-in, so a legitimate key read is a decision, not an accident.
 
+Every decision also carries an ordered **stage trace** — `classify`, `credential`,
+`mode`, then `decision` — capped at twelve stages with a `traceTruncated` flag, and
+`assess_command` returns it. A verdict alone cannot be audited: when the guard
+allows something surprising, the useful question is which stage allowed it and
+which stages never ran. `decide()` is pure, so the same command line replays the
+same trace. (The shape is taken from prodex's `route_decision` — the ordering and
+the explicit truncation accounting are the value; the code is ours, since prodex
+is a Rust and Mojo proxy behind a resident daemon.)
+
 **Not yet wired to enforcement.** `decide()` returns `{ block, reason }` in the shape a
 `tool_call` hook expects, but this plugin declares no `agentExtensions` entry today, so
 nothing calls it automatically — `assess_command` remains advisory. Wiring it means one
@@ -93,3 +102,36 @@ nothing calls it automatically — `assess_command` remains advisory. Wiring it 
 as `pi.thinkrail` does) calling `pi.on("tool_call", …)` and returning the decision. That
 was left undone on purpose: an interceptor that misfires in front of every tool call is
 worse than none, and its runtime contract should be confirmed against a live host first.
+
+## Two-call confirmation gate
+
+`lib/confirm.cjs` is the confirmation for actions that cannot be undone.
+`clear: true` on fast-browser's `storage_import` is its first caller: that option
+empties the page's storage before writing, and a tool call has nowhere inside it to
+ask "are you sure" — so the protocol asks the model to say the same thing twice
+instead.
+
+| Request | Result |
+|---|---|
+| first sighting of a key | `{ state: "pending", key, expiresAt }` — nothing is performed |
+| the same key again inside the window | `{ state: "confirmed", key, expiresAt: null }` — the caller performs the action |
+| the same key after the window | pending again, because an expired entry is dropped rather than reused |
+
+`canonicalKey(action)` sorts object keys at every depth, so a request built in
+another key order still counts as identical, while `5`, `"5"` and `[5]` stay
+distinct. The key is capped at 512 characters so a huge payload cannot occupy the
+store; the price is that two actions identical over those 512 characters share a
+key, and the second one confirms.
+
+`createGate({ maxEntries = 32, ttlMs = 120000, now = Date.now })` returns
+`{ request, reset, size }`. Expired entries are deleted on the way past, so `size()`
+cannot grow forever, and overflow evicts the oldest *insertion* — FIFO, not LRU:
+the key that keeps arriving is the one being repeated, so refreshing its position
+would keep an armed action alive while the ones nobody confirms fall out. The
+module is pure on purpose — no timers, no I/O, no persistence — because an armed
+destructive action surviving a reload is the failure mode nobody wants.
+
+`tests/confirm.test.js` covers the gate. `io.github.ldzhouquan.fast-browser/lib/confirm.cjs`
+is a byte-identical copy, since plugins install independently and cannot require
+across plugin directories; `scripts/audit-plugins.cjs` declares the pair, so
+`npm test` fails if the two drift.
