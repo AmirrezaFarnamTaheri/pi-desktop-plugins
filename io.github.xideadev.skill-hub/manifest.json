@@ -39,7 +39,11 @@
       "skills/writing-fragments.md",
       "skills/writing-shape.md",
       "skills/writing-beats.md",
-      "skills/processize.md"
+      "skills/processize.md",
+      "skills/skill-creator.md",
+      "skills/cli-creator.md",
+      "skills/security-threat-model.md",
+      "skills/frontend-design.md"
     ],
     "commands": [
       {
