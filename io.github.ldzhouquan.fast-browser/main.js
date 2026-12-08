@@ -10,6 +10,8 @@
  *   jev_act      — execute one action (manual stepping / debugging)
  *   jev_run      — full autonomous loop (returns runId immediately)
  *   jev_wait     — poll a run to completion / timeout
+ *   storage_export — cookies + localStorage/sessionStorage/IndexedDB, out
+ *   storage_import — write a state back; keep:true re-applies after navigation
  *   jev_cancel   — stop a run and release the browser
  *
  * Runs live in-process (RunManager) as fire-and-forget promises, so tool calls
@@ -21,8 +23,16 @@
 
 const policy = require("./lib/policy.js");
 const executor = require("./lib/executor.js");
+const cdp = require("./lib/cdp.js");
+const storage = require("./lib/storage-state.js");
 const { RunManager } = require("./lib/loop.js");
 
+
+/** The two host surfaces storage-state.js needs, resolved per call. */
+const storageDeps = () => ({
+  evaluate: cdp.evaluate,
+  cdp: (args) => pi.browser.cdp(args),
+});
 const manager = new RunManager();
 
 // ---------------------------------------------------------------------------
@@ -66,6 +76,14 @@ function renderTable(elements, controls, maxElements = 60) {
 // ---------------------------------------------------------------------------
 
 async function doObserve(includeText = true, maxElements = 60) {
+  // An armed storage state is re-applied here: this plugin has no navigation event,
+  // so the next tool call is the earliest point that knows the URL.
+  let storageSync = null;
+  try {
+    storageSync = await storage.syncFrom(info.url, storageDeps());
+  } catch (error) {
+    storageSync = { ok: false, error: String((error && error.message) || error) };
+  }
   const info = await executor.observe();
   const { elements, targets, controls } = policy.actionSpace(info.actions || []);
   const result = {
@@ -80,6 +98,7 @@ async function doObserve(includeText = true, maxElements = 60) {
     elementTable: renderTable(elements, controls, maxElements),
     pageChangedMarkers: { actions: (info.actions || []).length, omitted: info.omitted_actions ?? 0 },
   };
+  if (storageSync) result.storageSync = storageSync;
   if (includeText) {
     const text = String(info.text || "");
     result.pageTextPreview =
@@ -293,10 +312,68 @@ async function onLoad() {
       return { ok: true, runId, canceled };
     },
   });
+
+  await pi.agent.registerTool({
+    name: "storage_export",
+    description:
+      "Read cookies, localStorage, sessionStorage and IndexedDB from the work-panel page as one " +
+      "storage state object. Values are redacted by default — cookie values and credential-shaped " +
+      "keys — so pass includeValues only when the state is about to be re-imported, and treat the " +
+      "result as live credentials when you do. HttpOnly cookies need Network.getAllCookies; when " +
+      "that domain is not permitted the result says they were not captured.",
+    risk: "medium",
+    schema: {
+      type: "object",
+      properties: {
+        includeValues: {
+          type: "boolean",
+          description: "Return real values instead of redactions (default false).",
+        },
+      },
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before exporting storage.");
+      }
+      return storage.exportState(storageDeps(), { includeValues: args?.includeValues === true });
+    },
+  });
+
+  await pi.agent.registerTool({
+    name: "storage_import",
+    description:
+      "Write a storage state into the work-panel page: cookies through Network.setCookie (falling " +
+      "back to document.cookie, which cannot set HttpOnly ones), then localStorage, sessionStorage " +
+      "and IndexedDB through one page script. keep:true re-applies the state on later navigations " +
+      "of the same origin; clear:true empties localStorage/sessionStorage first.",
+    risk: "high",
+    schema: {
+      type: "object",
+      properties: {
+        state: { type: "object", description: "A state object as returned by storage_export." },
+        clear: { type: "boolean", description: "Clear localStorage/sessionStorage before writing." },
+        keep: { type: "boolean", description: "Re-apply the state on navigations of the same origin." },
+      },
+      required: ["state"],
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before importing storage.");
+      }
+      const state = args?.state;
+      const result = await storage.importState(state, storageDeps(), { clear: args?.clear === true });
+      // A plain import also disarms anything left over from an earlier one.
+      if (args?.keep !== true) {
+        storage.disarm();
+        return result;
+      }
+      return { ...result, reapply: storage.arm(state) };
+    },
+  });
 }
 
 async function onUnload() {
-  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel"]) {
+  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import"]) {
     try {
       await pi.agent.unregisterTool(tool);
     } catch {
