@@ -56,7 +56,7 @@ One checkable test.
 
 ## Make it testable
 
-A skill that cannot be checked decays. Ship `test-prompts.json` beside `SKILL.md`:
+A skill that cannot be checked decays. Ship the fixture at `references/test-prompts.json` — `skill_manage` writes only under `references/`, `templates/` and `scripts/`, so a root-level file cannot be created by the supported tooling:
 
 ```json
 [{ "id": "happy-path", "prompt": "user phrasing that should trigger it",

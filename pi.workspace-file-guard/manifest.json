@@ -103,7 +103,7 @@
       },
       {
         "name": "assess_command",
-        "description": "Advisory: classify a shell command line before running it. Decomposes &&, ||, ;, | and $( ) into leaves and returns allow/ask/deny with a reason per leaf. Cannot intercept tool calls; the answer is advice, not enforcement.",
+        "description": "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf; redirection asks, and $( ) is not decomposed so it asks. Cannot intercept tool calls; the answer is advice, not enforcement.",
         "risk": "low",
         "schema": {
           "type": "object",

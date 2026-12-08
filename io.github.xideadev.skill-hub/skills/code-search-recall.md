@@ -43,9 +43,9 @@ You cannot recognise an unmatched file without the list of files. Take it once,
 bounded, and keep it:
 
 ```
-rg --files <scope> | head -200 > /tmp/scope.txt     # respects .gitignore
+rg --files <scope> > /tmp/scope.txt          # complete inventory; respects .gitignore
 # or, without ripgrep:
-find <scope> -type f -not -path '*/node_modules/*' -not -path '*/.git/*' | head -200
+find <scope> -type f -not -path '*/node_modules/*' -not -path '*/.git/*' > /tmp/scope.txt
 ```
 
 State the languages you are searching, and make the filter match the repository —

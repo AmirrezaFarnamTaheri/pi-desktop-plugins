@@ -218,7 +218,7 @@ async function onLoad() {
     await pi.agent.registerTool({
       name: "assess_command",
       description:
-        "Advisory: classify a shell command line before running it. Decomposes &&, ||, ;, | and $( ) into leaves, then returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a redirection was found. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
+        "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a destructive option was found. Output redirection asks (unless a denied leaf already makes the line deny). Subshell syntax $( ) is not decomposed and asks. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
       risk: "low",
       schema: {
         type: "object",
