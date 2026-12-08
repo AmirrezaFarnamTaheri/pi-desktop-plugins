@@ -28,7 +28,8 @@
       "skills/code-search-recall.md",
       "skills/skill-supply-chain-audit.md",
       "skills/lit-review-loop.md",
-      "skills/behaviour-file-eval.md"
+      "skills/behaviour-file-eval.md",
+      "skills/data-cleaning-pass.md"
     ],
     "commands": [
       {

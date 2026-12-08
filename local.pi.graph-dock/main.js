@@ -368,6 +368,12 @@ async function symbolData(payload) {
   let graph = await graphData(payload || {});
   if (!graph.ok) return graph;
   let root = graph.root;
+  // Check the cache before collecting: otherwise every poll re-reads up to 400 files
+  // (~25 MiB) and throws the result away on the next line.
+  const hitAt = Date.now();
+  if (symbolCache.data && symbolCache.root === root && hitAt - symbolCache.at < CACHE_MS) {
+    return symbolCache.data;
+  }
   let entries = collectSymbolSources(root);
 
   // The file graph may be up to CACHE_MS old. If any file we are about to parse
