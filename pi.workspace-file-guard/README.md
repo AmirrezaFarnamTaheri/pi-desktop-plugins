@@ -66,3 +66,30 @@ python scripts/security_audit.py --check-packages
 | 网络 / 剪贴板 / 后台服务 | 无 | 不申请、不使用 |
 
 失败路径：没有打开工作区且未传 `root` 时工具返回 `ok: false`，不会回退到插件安装目录或 cwd。桌面、下载、文档、系统临时目录即使 `explicit=true` 也拒绝。
+
+## Command permission policy
+
+`lib/command-guard.cjs` classifies a shell line; `lib/permission-policy.cjs` turns that
+classification into a decision, because a classifier nobody consults stops nothing.
+
+Three modes, defaulting to the one that cannot break a session:
+
+| Mode | Blocks |
+|---|---|
+| `observe` (default) | nothing — returns the decision and the reasons |
+| `deny` | a denied leaf (interpreter, remote fetch, deletion, persistence) and any read of a credential store |
+| `strict` | `deny`, plus anything the classifier could only answer `ask` |
+
+The credential tier (`~/.ssh`, `~/.aws/credentials`, `.npmrc`, `.pgpass`,
+`.git-credentials`, `.kube/config`, `.docker/config.json`, `state.vscdb`,
+`google_accounts.json`, `oauth_creds.json`) exists because verbs cannot see intent:
+`cat` is read-only right up until the file is an RSA key. `allowCredentialRead: true`
+is the explicit opt-in, so a legitimate key read is a decision, not an accident.
+
+**Not yet wired to enforcement.** `decide()` returns `{ block, reason }` in the shape a
+`tool_call` hook expects, but this plugin declares no `agentExtensions` entry today, so
+nothing calls it automatically — `assess_command` remains advisory. Wiring it means one
+`.mjs` under `extensions/` (the host loads `contributes.agentExtensions: ["extensions/x.mjs"]`,
+as `pi.thinkrail` does) calling `pi.on("tool_call", …)` and returning the decision. That
+was left undone on purpose: an interceptor that misfires in front of every tool call is
+worse than none, and its runtime contract should be confirmed against a live host first.

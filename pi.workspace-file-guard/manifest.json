@@ -118,6 +118,28 @@
           ]
         }
       }
+    ],
+    "settings": [
+      {
+        "key": "commandPolicy",
+        "title": "Shell command policy (advisory until wired to tool_call)",
+        "type": "select",
+        "default": "observe",
+        "enum": [
+          {
+            "label": "Observe (report only)",
+            "value": "observe"
+          },
+          {
+            "label": "Deny (block denied commands and credential reads)",
+            "value": "deny"
+          },
+          {
+            "label": "Strict (also block unclassified commands)",
+            "value": "strict"
+          }
+        ]
+      }
     ]
   },
   "permissions": [
