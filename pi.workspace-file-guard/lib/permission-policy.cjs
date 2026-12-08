@@ -71,48 +71,79 @@ function usesReadVerb(command) {
 }
 
 /**
+ * Bounded, ordered record of the stages a decision passed through.
+ *
+ * A decision that only reports its own verdict cannot be audited: when a guard
+ * allows something surprising, the useful question is which stage allowed it and
+ * which stages never ran. The cap is deliberate — a trace that can grow without
+ * bound is a log, and this rides along on every assessment — so truncation is
+ * recorded rather than silently dropping stages.
+ */
+const MAX_TRACE_STAGES = 12;
+
+function traceSink(limit) {
+  const stages = [];
+  let truncated = false;
+  return {
+    record(stage, outcome, detail) {
+      if (stages.length >= limit) {
+        truncated = true;
+        return;
+      }
+      stages.push({ stage, outcome: String(outcome), detail: detail == null ? "" : String(detail) });
+    },
+    stages: () => stages,
+    truncated: () => truncated,
+  };
+}
+
+/**
  * The decision for one command line.
- * Returns `{ block, reason, mode, decision, credential }`; `block` is what the tool_call
- * hook should return, and `reason` is written for the model, not for a log.
+ * Returns `{ block, reason, mode, decision, credential, trace, traceTruncated }`;
+ * `block` is what the tool_call hook should return, and `reason` is written for
+ * the model, not for a log. The function is pure — no cache, no counters — so the
+ * same input replays the same trace, which is what makes it safe to explain.
  */
 function decide(command, options) {
   const opts = options && typeof options === "object" ? options : {};
   const mode = normalizeMode(opts.mode);
+  const trace = traceSink(MAX_TRACE_STAGES);
+
   const assessment = commandGuard.assess(command);
+  trace.record("classify", assessment.decision, assessment.reasons.join("; "));
+
   const store = credentialRead(command);
   const reads = store !== null && (usesReadVerb(command) || assessment.decision !== "allow");
+  trace.record("credential", store ? "found" : "none", store || "");
 
   const base = { mode, decision: assessment.decision, credential: store, leaves: assessment.leaves };
+  const finish = (block, reason) => {
+    trace.record("decision", block ? "block" : "allow", reason);
+    return { ...base, block, reason, trace: trace.stages(), traceTruncated: trace.truncated() };
+  };
 
   if (mode === "observe") {
-    return { ...base, block: false, reason: assessment.reasons.join("; ") };
+    trace.record("mode", "observe", "never blocks");
+    return finish(false, assessment.reasons.join("; "));
   }
 
   if (reads && opts.allowCredentialRead !== true) {
-    return {
-      ...base,
-      block: true,
-      reason: `reads a credential store (${store}). Ask the user for the value you need instead of reading it, or rephrase so no credential file is touched.`,
-    };
+    trace.record("mode", mode, "credential read without allowCredentialRead");
+    return finish(true, `reads a credential store (${store}). Ask the user for the value you need instead of reading it, or rephrase so no credential file is touched.`);
   }
 
   if (assessment.decision === "deny") {
-    return {
-      ...base,
-      block: true,
-      reason: `denied command: ${assessment.reasons.join("; ")}. Break the line into the specific read or edit you need, or ask the user to run it.`,
-    };
+    trace.record("mode", mode, "denied leaf");
+    return finish(true, `denied command: ${assessment.reasons.join("; ")}. Break the line into the specific read or edit you need, or ask the user to run it.`);
   }
 
   if (mode === "strict" && assessment.decision === "ask") {
-    return {
-      ...base,
-      block: true,
-      reason: `unclassified command (${assessment.reasons.join("; ")}). State exactly what you need to run and why, or use a read-only form.`,
-    };
+    trace.record("mode", mode, "unclassified command");
+    return finish(true, `unclassified command (${assessment.reasons.join("; ")}). State exactly what you need to run and why, or use a read-only form.`);
   }
 
-  return { ...base, block: false, reason: assessment.reasons.join("; ") };
+  trace.record("mode", mode, "no blocking stage matched");
+  return finish(false, assessment.reasons.join("; "));
 }
 
 module.exports = { MODES, DEFAULT_MODE, CREDENTIAL_PATHS, normalizeMode, credentialRead, usesReadVerb, decide };

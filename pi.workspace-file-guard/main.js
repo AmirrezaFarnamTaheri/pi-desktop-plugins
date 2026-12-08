@@ -106,21 +106,37 @@ async function toolTmpLayout(args) {
 }
 
 const commandGuard = require("./lib/command-guard.cjs");
+const permissionPolicy = require("./lib/permission-policy.cjs");
 
 /**
  * Advisory answer to "what would this command line do?".
  * The plugin cannot intercept tool calls, so this is pre-flight advice, not
- * enforcement: it decomponses the line and labels the decision with reasons.
+ * enforcement: it decomposes the line and labels the decision with reasons.
+ *
+ * The trace is the part the classifier alone cannot give — which stage produced
+ * the verdict, in order, and which stages were never reached — and it is bounded,
+ * so a long line cannot make the answer grow without limit.
  */
 async function toolAssessCommand(args) {
   const command = args && typeof args.command === "string" ? args.command : "";
   const result = commandGuard.assess(command);
+  let policy;
+  try {
+    const settings = await pi.plugin.getSettings();
+    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+  } catch {
+    // No settings surface: still explain the decision, in the default mode.
+    policy = permissionPolicy.decide(command);
+  }
   return {
     ok: true,
     decision: result.decision,
     reasons: result.reasons,
     leaves: result.leaves,
-    note: "Advisory only: this plugin cannot intercept tool calls. deny means do not run it without asking the user.",
+    policy: { mode: policy.mode, block: policy.block, reason: policy.reason },
+    trace: policy.trace,
+    traceTruncated: policy.traceTruncated,
+    note: "Advisory only: this plugin cannot intercept tool calls, so policy.block reflects the configured commandPolicy mode and is advice too. deny means do not run it without asking the user.",
   };
 }
 
