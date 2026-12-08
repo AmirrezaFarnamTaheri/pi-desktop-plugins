@@ -101,7 +101,7 @@ If you are wiring an agent onto these tools, read [`skills/jev-browser-use/SKILL
 | `jev_wait` | Waits for a run to finish or returns its latest state after a timeout. | Tracking progress using a `runId`. |
 | `jev_cancel` | Marks a running loop for cancellation. | Taking back control of the shared browser. |
 | `storage_export` | Reads cookies, localStorage, sessionStorage and IndexedDB from the current page. Cookie values and credential-shaped keys are redacted unless `includeValues` is set. | Capturing a signed-in session to resume later. |
-| `storage_import` | Writes a state back — cookies over CDP, then the storage APIs by page script — and with `keep` re-applies it on later navigations of the same origin. | Resuming a session, or seeding a test origin. |
+| `storage_import` | Writes a state back — cookies over CDP, then the storage APIs by page script — and with `keep` re-applies it on later navigations of the same origin. `clear` is destructive: the first call only returns `pending` and writes nothing. | Resuming a session, or seeding a test origin. |
 | `page_markdown` | Extracts the readable part of the page as markdown — headings, paragraphs, lists, code fences, quotes, tables, links — plus title and meta, dropping chrome. | Turning an article into text an agent can read. |
 
 ### Manual example
@@ -141,6 +141,7 @@ Jev Browser Use is deliberately designed for **visible, DOM-backed browser work*
 - Click and select targets must still be visible and unobscured when execution begins.
 - The agent does not generate selectors, coordinate clicks, shell commands, or executable page scripts.
 - The plugin does not invent missing personal data for form fields.
+- `storage_import` with `clear` takes two identical calls. The match is a canonical serialization truncated at 512 characters, so two states that agree over their first 512 characters count as the same request.
 - CAPTCHA challenges, controls that are not exposed as supported DOM actions, and workflows requiring a human judgment or authorization may leave a run `blocked`.
 
 As with any browser automation, review consequential actions—especially submissions, purchases, account changes, and messages—before initiating them.
@@ -163,6 +164,7 @@ lib/executor.js      Observation, freshness checks, visibility checks, execution
 lib/policy.js        Jev decision request/validation and host-model text helper
 lib/loop.js          Background run queue, state machine, history, cancellation
 lib/storage-state.js Cookies + localStorage/sessionStorage/IndexedDB, in and out
+lib/confirm.cjs      Two identical calls before a destructive action (kept copy)
 lib/readability.js   Page → block list → markdown, no defuddle/jsdom needed
 ```
 
@@ -181,6 +183,7 @@ node test/fast-browser.test.js && node test/storage-state.test.js && node test/r
 ```
 
 The tests cover the indexed action space, strict decision validation, retry behavior, text-model selection, and an end-to-end `RunManager` loop with a stubbed browser. The storage-state suite covers state normalization, credential redaction, the CDP-to-`document.cookie` fallbacks, and origin-scoped re-application. The readability suite covers block rendering and the length cap, which is why the renderer lives in Node rather than in the page script. None of them require CDP, a network connection, or a PI Desktop host.
+The two-call confirmation behind `clear` is tested in `pi.workspace-file-guard/tests/confirm.test.js` against the reference module; this plugin carries a byte-identical copy at `lib/confirm.cjs`, and the repository audit (`npm run audit:plugins`) fails when the two drift.
 
 ## License
 

@@ -1,5 +1,5 @@
 /**
- * Jev Browser Use (io.github.ldzhouquan.fast-browser) — v0.2.1
+ * Jev Browser Use (io.github.ldzhouquan.fast-browser) — v0.5.0
  *
  * Jev-powered browser agent for PI-Desktop. One TypeSafe request per decision,
  * work-panel browser via the host's allowlisted CDP surface, session-model text
@@ -11,7 +11,8 @@
  *   jev_run      — full autonomous loop (returns runId immediately)
  *   jev_wait     — poll a run to completion / timeout
  *   storage_export — cookies + localStorage/sessionStorage/IndexedDB, out
- *   storage_import — write a state back; keep:true re-applies after navigation
+ *   storage_import — write a state back; keep:true re-applies after navigation,
+ *                    clear:true takes two identical calls to confirm
  *   jev_cancel   — stop a run and release the browser
  *
  * Runs live in-process (RunManager) as fire-and-forget promises, so tool calls
@@ -27,6 +28,7 @@ const cdp = require("./lib/cdp.js");
 const storage = require("./lib/storage-state.js");
 const readability = require("./lib/readability.js");
 const { RunManager } = require("./lib/loop.js");
+const confirm = require("./lib/confirm.cjs");
 
 
 /** The two host surfaces storage-state.js needs, resolved per call. */
@@ -35,6 +37,12 @@ const storageDeps = () => ({
   cdp: (args) => pi.browser.cdp(args),
 });
 const manager = new RunManager();
+
+// clear:true empties the page's storage before writing, so the previous contents
+// are gone for good. No point inside a tool call can ask the model "are you
+// sure", so that form is gated instead: the first request only arms the action,
+// and the identical resubmission inside the window performs it.
+const clearGate = confirm.createGate();
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -346,7 +354,8 @@ async function onLoad() {
       "Write a storage state into the work-panel page: cookies through Network.setCookie (falling " +
       "back to document.cookie, which cannot set HttpOnly ones), then localStorage, sessionStorage " +
       "and IndexedDB through one page script. keep:true re-applies the state on later navigations " +
-      "of the same origin; clear:true empties localStorage/sessionStorage first.",
+      "of the same origin; clear:true is destructive and needs two identical calls: the first " +
+      "returns pending and writes nothing.",
     risk: "high",
     schema: {
       type: "object",
@@ -362,13 +371,32 @@ async function onLoad() {
         throw new Error("A jev_run is active; cancel it or wait before importing storage.");
       }
       const state = args?.state;
-      const result = await storage.importState(state, storageDeps(), { clear: args?.clear === true });
+      const clear = args?.clear === true;
+      // clear:true destroys what the page currently has stored, and a tool call has
+      // no place to ask "are you sure", so the gate answers instead: the first
+      // identical request arms the action, the second one performs it.
+      const decision = clear ? clearGate.request({ clear: true, state }) : null;
+      if (decision && decision.state !== "confirmed") {
+        return {
+          ok: true,
+          confirmed: false,
+          pending: true,
+          clear: true,
+          expiresAt: decision.expiresAt,
+          message:
+            "clear:true destroys the page's current localStorage/sessionStorage before writing and cannot be undone. " +
+            "Nothing was cleared and nothing was written. Resubmit the identical call (same state, same clear flag) " +
+            "before expiresAt to proceed; any other request does not confirm this one.",
+        };
+      }
+      const result = await storage.importState(state, storageDeps(), { clear });
+      const outcome = decision ? { ...result, confirmed: true } : result;
       // A plain import also disarms anything left over from an earlier one.
       if (args?.keep !== true) {
         storage.disarm();
-        return result;
+        return outcome;
       }
-      return { ...result, reapply: storage.arm(state) };
+      return { ...outcome, reapply: storage.arm(state) };
     },
   });
   await pi.agent.registerTool({

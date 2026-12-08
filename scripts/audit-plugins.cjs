@@ -41,6 +41,14 @@ const SHARED_TARGETS = [
       'cn.star.user-profile/src/prompt-compose.js',
     ],
   },
+  {
+    // Not under shared/: the reference implementation belongs to the plugin that
+    // documents it, and fast-browser needs the same file because plugins install
+    // independently and cannot require across plugin directories.
+    name: 'confirm.cjs',
+    canonical: 'pi.workspace-file-guard/lib/confirm.cjs',
+    copies: ['io.github.ldzhouquan.fast-browser/lib/confirm.cjs'],
+  },
 ];
 
 const OVERLAP_GROUPS = [
