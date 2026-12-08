@@ -25,6 +25,7 @@ const policy = require("./lib/policy.js");
 const executor = require("./lib/executor.js");
 const cdp = require("./lib/cdp.js");
 const storage = require("./lib/storage-state.js");
+const readability = require("./lib/readability.js");
 const { RunManager } = require("./lib/loop.js");
 
 
@@ -370,10 +371,34 @@ async function onLoad() {
       return { ...result, reapply: storage.arm(state) };
     },
   });
+  await pi.agent.registerTool({
+    name: "page_markdown",
+    description:
+      "Extract the readable part of the work-panel page as markdown: headings, paragraphs, lists, " +
+      "code fences, quotes, tables and image links, plus title and page meta. Navigation, footers, " +
+      "cookie banners and other chrome are dropped. Content longer than maxChars is cut with an " +
+      "ellipsis and the result says so.",
+    risk: "medium",
+    schema: {
+      type: "object",
+      properties: {
+        maxChars: {
+          type: "number",
+          description: "Cap the returned markdown (default 20000, max 120000).",
+        },
+      },
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before extracting markdown.");
+      }
+      return readability.pageToMarkdown({ evaluate: cdp.evaluate }, { maxChars: args?.maxChars });
+    },
+  });
 }
 
 async function onUnload() {
-  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import"]) {
+  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import", "page_markdown"]) {
     try {
       await pi.agent.unregisterTool(tool);
     } catch {

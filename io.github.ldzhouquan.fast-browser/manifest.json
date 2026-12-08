@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.ldzhouquan.fast-browser",
   "name": "Jev Browser Use",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Drives the work-panel browser with a Jev agent, exposing observe, act, run, wait and cancel tools over CDP.",
   "i18n": {
     "en": {
@@ -20,7 +20,7 @@
     "developer-tools",
     "community"
   ],
-  "changelog": "0.3.0: storage_export / storage_import — cookies plus localStorage, sessionStorage and IndexedDB over the allowlisted CDP surface; credential values redacted unless asked for; keep:true re-applies after navigation. Technique from steel-dev/steel-browser (Apache-2.0), reimplemented without its CDP domains or native deps. 0.2.1: renamed to Jev Browser Use; skill doc moved to skills/jev-browser-use; test loader no longer uses dynamic code evaluation; dropped unused bus.subscribe permission. 0.2.0: full Jev loop (jev_observe / jev_act / jev_run / jev_wait / jev_cancel), page-freshness guards, host-model text fill, run progress events.",
+  "changelog": "0.4.0: page_markdown — dependency-free readability extraction (article container scoring, chrome removal, tables/links/code preserved) that renders to markdown in Node, so the renderer is testable without a browser; defuddle-class output without defuddle or jsdom. 0.3.0: storage_export / storage_import — cookies plus localStorage, sessionStorage and IndexedDB over the allowlisted CDP surface; credential values redacted unless asked for; keep:true re-applies after navigation. Technique from steel-dev/steel-browser (Apache-2.0), reimplemented without its CDP domains or native deps. 0.2.1: renamed to Jev Browser Use; skill doc moved to skills/jev-browser-use; test loader no longer uses dynamic code evaluation; dropped unused bus.subscribe permission. 0.2.0: full Jev loop (jev_observe / jev_act / jev_run / jev_wait / jev_cancel), page-freshness guards, host-model text fill, run progress events.",
   "author": "ldzhouquan",
   "license": "MIT",
   "main": "main.js",
@@ -70,6 +70,10 @@
       {
         "name": "storage_import",
         "description": "Import a storage state into the work-panel page: cookies via Network.setCookie with a document.cookie fallback, then localStorage/sessionStorage/IndexedDB by page script. keep:true re-applies it on later navigations of the same origin."
+      },
+      {
+        "name": "page_markdown",
+        "description": "Extract the readable part of the work-panel page as markdown — headings, paragraphs, lists, code fences, quotes, tables, image links — with title and page meta, dropping navigation and other chrome. Reports truncation when the cap is reached."
       }
     ],
     "bus": {
