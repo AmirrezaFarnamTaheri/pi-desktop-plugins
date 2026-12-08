@@ -27,7 +27,8 @@
       "skills/skill-learning.md",
       "skills/code-search-recall.md",
       "skills/skill-supply-chain-audit.md",
-      "skills/lit-review-loop.md"
+      "skills/lit-review-loop.md",
+      "skills/behaviour-file-eval.md"
     ],
     "commands": [
       {
