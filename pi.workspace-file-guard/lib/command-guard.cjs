@@ -125,6 +125,18 @@ function classifyLeaf(leaf) {
   if (name === "git" && /\s(?:-[A-Za-z]*[Ddf]|clean|reset|checkout|restore|stash|push|branch\s+-[Dd])\b/.test(leaf)) {
     return { decision: "ask", reason: "git: sub-command mutates state or is destructive", command: leaf };
   }
+  if (name === "sed" && /(?:^|\s)-i\b|--in-place/i.test(leaf)) {
+    return { decision: "ask", reason: "sed: -i rewrites the file in place", command: leaf };
+  }
+  if (name === "awk" && /system\s*\(|\|\s*(?:sh|bash)\b/i.test(leaf)) {
+    return { decision: "deny", reason: "awk: executes a shell command", command: leaf };
+  }
+  if (/^(?:chmod|chown|dd|mkfifo|tee)$/i.test(name)) {
+    return { decision: "ask", reason: `${name}: writes, replaces or changes permissions`, command: leaf };
+  }
+  if (name === "tar" && /(?:^|\s)(?:-x|x|--extract)/i.test(leaf)) {
+    return { decision: "ask", reason: "tar: extracts a tree over the filesystem", command: leaf };
+  }
   if (name === "sort" && /(?:^|\s)-o\b/i.test(leaf)) {
     return { decision: "ask", reason: "sort: -o writes a file", command: leaf };
   }

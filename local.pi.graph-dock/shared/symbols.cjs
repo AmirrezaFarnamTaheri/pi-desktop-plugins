@@ -491,6 +491,9 @@ function buildSymbolGraph(entries, edges, options) {
       symbols: symbols.length,
       calls: calls.length,
       skipped,
+      // The cap can cut the last file in half, so the caller must not read `skipped`
+      // alone as the completeness signal.
+      truncated: symbols.length >= maxSymbols,
     },
   };
 }

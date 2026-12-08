@@ -407,7 +407,13 @@ async function symbolData(payload) {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,
   });
-  const data = { ok: true, root, partial: entries.partial === true, ...built, scannedAt: now };
+  const data = {
+    ok: true,
+    root,
+    partial: entries.partial === true || built.truncated === true,
+    ...built,
+    scannedAt: now,
+  };
   symbolCache = { root, at: now, data };
   return data;
 }

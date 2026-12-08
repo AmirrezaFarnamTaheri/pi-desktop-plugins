@@ -344,8 +344,11 @@ function skillHubExtension(pi) {
     });
   }
 
-  pi.on("before_agent_start", (payload, ctx) => {
+  pi.on("before_agent_start", async (payload, ctx) => {
     resetTurn(ctx);
+    // The agent sidecar holds its own copy of the mode, set once at load. Without
+    // this the setting only takes effect after the extension reloads.
+    await refreshRankerMode(pi);
     try {
       const cfg = readConfigSafe();
       const workspace = (ctx && ctx.cwd) || process.cwd();
