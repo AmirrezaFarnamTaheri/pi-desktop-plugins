@@ -66,6 +66,13 @@ comparison). The title pass is what catches the same paper arriving from two
 sources; the identifier pass is what prevents merging two actually different papers
 that share a title.
 
+### 4b. A title is not an identity
+
+Never merge two records on title alone. When their identifiers differ, keep them
+apart even if the titles match — the title pass exists to catch one paper arriving
+from two sources, not to fuse two papers into one. Merge only when a second field
+(authors, year, venue) corroborates the match, and record which field decided it.
+
 ### 5. Cite only what you observed
 
 Every reference in the output must map to an entry in the observation log. If you
