@@ -188,3 +188,16 @@ test("caps are honoured and the skipped count stays honest", () => {
   assert.equal(built.stats.files, 1);
   assert.equal(built.stats.skipped, 2);
 });
+
+test("a capped build reports partial coverage through isPartial", () => {
+  const built = symbols.buildSymbolGraph([APP, UTIL], [], { maxSymbols: 1 });
+  assert.equal(built.stats.truncated, true, "the builder reports the cap inside stats");
+  // The response read a top-level `truncated`, which the builder never sets, so a
+  // capped scan claimed to be complete. isPartial is the single place that knows.
+  assert.equal(symbols.isPartial(false, built), true);
+  assert.equal(symbols.isPartial(true, built), true);
+  assert.equal(symbols.isPartial(true, null), true, "a truncated collection is enough on its own");
+  assert.equal(symbols.isPartial(false, { stats: { truncated: false } }), false);
+  assert.equal(symbols.isPartial(false, null), false);
+  assert.equal(symbols.isPartial(false, { truncated: true }), true, "an older shape is still honoured");
+});

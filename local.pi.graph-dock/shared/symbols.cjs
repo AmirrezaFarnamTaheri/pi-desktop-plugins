@@ -532,6 +532,19 @@ function callersOf(graph, symbolId) {
   return { symbol: known, callers, callees };
 }
 
+/**
+ * Coverage flag for a symbol response: the collection was cut short, or the
+ * builder hit its symbol cap. The builder reports the cap inside `stats`, so
+ * reading a top-level `truncated` said "complete" exactly when it was not.
+ */
+function isPartial(collectedTruncated, built) {
+  if (collectedTruncated === true) return true;
+  if (!built || typeof built !== "object") return false;
+  const stats = built.stats;
+  if (stats && typeof stats === "object" && stats.truncated === true) return true;
+  return built.truncated === true;
+}
+
 function positiveInt(value, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return fallback;
@@ -545,4 +558,5 @@ module.exports = {
   extractSymbols,
   buildSymbolGraph,
   callersOf,
+  isPartial,
 };

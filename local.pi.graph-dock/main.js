@@ -410,7 +410,7 @@ async function symbolData(payload) {
   const data = {
     ok: true,
     root,
-    partial: entries.partial === true || built.truncated === true,
+    partial: symbols.isPartial(entries.partial, built),
     ...built,
     scannedAt: now,
   };

@@ -85,15 +85,17 @@ function renderTable(elements, controls, maxElements = 60) {
 // ---------------------------------------------------------------------------
 
 async function doObserve(includeText = true, maxElements = 60) {
-  // An armed storage state is re-applied here: this plugin has no navigation event,
-  // so the next tool call is the earliest point that knows the URL.
+  const info = await executor.observe();
+  // The armed storage state is re-applied here, after the page is known: this
+  // plugin has no navigation event, so the next tool call is the earliest point
+  // that can name the URL. Reading it before `observe()` returned was the bug —
+  // the reference threw, the catch swallowed it, and the state was never applied.
   let storageSync = null;
   try {
     storageSync = await storage.syncFrom(info.url, storageDeps());
   } catch (error) {
     storageSync = { ok: false, error: String((error && error.message) || error) };
   }
-  const info = await executor.observe();
   const { elements, targets, controls } = policy.actionSpace(info.actions || []);
   const result = {
     ok: true,
