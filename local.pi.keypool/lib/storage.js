@@ -18,6 +18,24 @@
  * The files are created with mode 0600. This is plaintext at rest: the plugin has
  * no access to the OS keychain, and the README says so plainly rather than
  * implying encryption that does not exist.
+ *
+ * Two shapes below are borrowed from SwitchAI-Account-Manager (re-implemented,
+ * not copied) because a Windows store file is not the quiet thing a POSIX one is:
+ *
+ *   - **Quarantine and recover.** A pool file that will not parse is renamed to
+ *     `<name>.corrupt-<timestamp>`, then `<name>.bak` is tried, and only then
+ *     does the reader settle for an empty document. One bad byte must not take
+ *     the pool out of service until somebody repairs the file by hand — and the
+ *     reader reports which of the three paths it took.
+ *   - **Retry the replace.** Windows indexers, antivirus and backup agents open
+ *     a file to read it and hold it open for a moment. Renaming onto a file held
+ *     that way fails with `EPERM`, `EACCES` or `EBUSY` (access denied, sharing
+ *     violation, lock violation) for no reason the operator can act on, so the
+ *     rename is retried a bounded number of times with a short delay before the
+ *     original error is reported. One `.bak` of the file being replaced is kept
+ *     beforehand, which is what makes the recovery path above reachable.
+ *
+ * No dependency, no child process, and no file handle is held open across calls.
  */
 
 const fs = require("node:fs");
@@ -27,7 +45,35 @@ const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 
+/** Windows holds files open briefly; five tries at 50 ms covers one indexer pass. */
+const RENAME_RETRY_ATTEMPTS = 5;
+const RENAME_RETRY_DELAY_MS = 50;
+/** EPERM/EACCES = access denied, EBUSY = sharing or lock violation. */
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/** Suffix constants, exported so a test can name a file without re-deriving it. */
+const BACKUP_SUFFIX = ".bak";
+const CORRUPT_SUFFIX = ".corrupt-";
+
 let tempCounter = 0;
+
+/** Observable counters: "the write succeeded" is not enough to diagnose Windows. */
+const stats = {
+  writes: 0,
+  renameRetries: 0,
+  renameFailures: 0,
+  backups: 0,
+  quarantined: 0,
+  recoveries: 0,
+};
+
+function getStats() {
+  return { ...stats };
+}
+
+function resetStats() {
+  for (const name of Object.keys(stats)) stats[name] = 0;
+}
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
@@ -46,38 +92,219 @@ function poolFile(dir, providerId) {
   return path.join(dir, `${id}.json`);
 }
 
-function readJson(file) {
-  let raw;
+/* ----------------------------------------------------------- windows helpers */
+
+/**
+ * Sleep without a dependency and without spawning anything.
+ *
+ * `Atomics.wait` is a real sleep: unlike a spin loop it yields the thread, so the
+ * indexer or scanner that is holding the file open can actually finish. The spin
+ * is only reached if `SharedArrayBuffer` were ever unavailable.
+ */
+function sleepSync(ms) {
   try {
-    raw = fs.readFileSync(file, "utf8");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  } catch {
+    /* fall through to the bounded spin below */
+  }
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    /* last resort */
+  }
+}
+
+/**
+ * Rename, retrying the three codes a Windows lock produces.
+ *
+ * Returns the number of retries it took (0 when the first attempt worked). A
+ * code that is not retryable, or a fifth failure, rethrows the original error
+ * untouched: the caller must be able to report what the filesystem said, not a
+ * wrapped guess.
+ */
+function renameWithRetry(from, to) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= RENAME_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return attempt - 1;
+    } catch (error) {
+      lastError = error;
+      const code = error && error.code;
+      if (!RETRYABLE_RENAME_CODES.has(code) || attempt === RENAME_RETRY_ATTEMPTS) break;
+      stats.renameRetries += 1;
+      sleepSync(RENAME_RETRY_DELAY_MS);
+    }
+  }
+  stats.renameFailures += 1;
+  throw lastError;
+}
+
+/**
+ * Flush one path to disk. Open, flush, close — a handle is never held across
+ * calls, and a platform that refuses the flush (a directory on Windows, an
+ * unknown code page on some mounts) is reported by returning false rather than
+ * failing a write whose data is already in place.
+ */
+function fsyncPath(target, flags) {
+  let handle = null;
+  try {
+    handle = fs.openSync(target, flags);
+    fs.fsyncSync(handle);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (handle !== null) {
+      try {
+        fs.closeSync(handle);
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+}
+
+/** Best-effort directory flush: Windows does not allow opening a directory. */
+function fsyncDirectory(dir) {
+  return fsyncPath(dir, "r");
+}
+
+/* ----------------------------------------------------------- read and repair */
+
+function readTextFile(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
   } catch (error) {
     if (error && error.code === "ENOENT") return null;
     throw error;
   }
-  if (Buffer.byteLength(raw, "utf8") > MAX_FILE_BYTES) {
-    throw new Error(`${path.basename(file)} is larger than ${MAX_FILE_BYTES} bytes; refusing to load it.`);
+}
+
+function backupPathFor(file) {
+  return `${file}${BACKUP_SUFFIX}`;
+}
+
+/**
+ * `<name>.corrupt-<timestamp>`, with the timestamp in a form Windows accepts:
+ * `:` and `.` are illegal in a file name there, so an ISO string is flattened
+ * rather than trimmed to something ambiguous.
+ */
+function quarantinePathFor(file, date) {
+  const stamp = (date instanceof Date ? date : new Date()).toISOString().replace(/[:.]/g, "-");
+  const base = `${file}${CORRUPT_SUFFIX}${stamp}`;
+  if (!fs.existsSync(base)) return base;
+  // Two corruptions inside one millisecond must not overwrite each other.
+  for (let attempt = 2; attempt < 100; attempt += 1) {
+    const candidate = `${base}-${attempt}`;
+    if (!fs.existsSync(candidate)) return candidate;
   }
+  return `${base}-${process.pid}`;
+}
+
+/** Move an unreadable file out of the way so the pool keeps working. */
+function quarantineFile(file, date) {
+  const target = quarantinePathFor(file, date);
   try {
-    return JSON.parse(raw);
-  } catch (cause) {
-    // Name the file: "Unexpected end of JSON input" on its own cannot be acted on,
-    // and a corrupt pool file is the one error an operator has to find by path.
-    throw new Error(
-      `${path.basename(file)} is not valid JSON: ${cause instanceof Error ? cause.message : String(cause)}`,
-    );
+    renameWithRetry(file, target);
+    stats.quarantined += 1;
+    return { path: target, error: null };
+  } catch (error) {
+    return { path: null, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
+/**
+ * Read one JSON document, repairing what can be repaired.
+ *
+ * Returns `{ value, source, file, quarantined, backup, reason }`:
+ *
+ *   `source: "absent"`   — no file yet: an empty document, nothing to report.
+ *   `source: "file"`     — the pool file parsed.
+ *   `source: "backup"`   — the pool file was corrupt, was quarantined, and the
+ *                          `.bak` copy of the previous save was used instead.
+ *   `source: "empty"`    — the pool file was corrupt and there is no usable
+ *                          `.bak`: an empty document, reported as such.
+ *
+ * A structural problem (an absurdly large file) still throws: that is not a
+ * corruption to route around, it is a file this plugin must not load.
+ */
+function readJsonReported(file) {
+  const raw = readTextFile(file);
+  if (raw === null) {
+    return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
+  }
+  if (Buffer.byteLength(raw, "utf8") > MAX_FILE_BYTES) {
+    throw new Error(`${path.basename(file)} is larger than ${MAX_FILE_BYTES} bytes; refusing to load it.`);
+  }
+
+  let reason = null;
+  try {
+    return { value: JSON.parse(raw), source: "file", file, quarantined: null, backup: null, reason: null };
+  } catch (cause) {
+    reason = cause instanceof Error ? cause.message : String(cause);
+  }
+
+  const quarantine = quarantineFile(file);
+  const backup = backupPathFor(file);
+  const backupRaw = (() => {
+    try {
+      return readTextFile(backup);
+    } catch {
+      return null;
+    }
+  })();
+
+  if (backupRaw !== null) {
+    if (Buffer.byteLength(backupRaw, "utf8") <= MAX_FILE_BYTES) {
+      try {
+        const value = JSON.parse(backupRaw);
+        stats.recoveries += 1;
+        return { value, source: "backup", file, quarantined: quarantine.path, backup, reason, quarantineError: quarantine.error };
+      } catch {
+        /* the backup is corrupt too: fall through to an empty document */
+      }
+    }
+  }
+
+  return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
+}
+
+/** The parsed document only (see `readJsonReported` for the path taken). */
+function readJson(file) {
+  return readJsonReported(file).value;
+}
+
+/* ---------------------------------------------------------------- writing */
+
 function writeJsonAtomic(file, value) {
   const payload = `${JSON.stringify(value, null, 2)}\n`;
-  if (Buffer.byteLength(payload, "utf8") > MAX_FILE_BYTES) {
+  const bytes = Buffer.byteLength(payload, "utf8");
+  if (bytes > MAX_FILE_BYTES) {
     throw new Error(`${path.basename(file)} would exceed ${MAX_FILE_BYTES} bytes; refusing to save it.`);
   }
+
+  // One `.bak` of the file being replaced, taken before anything else moves. Best
+  // effort: a failed backup must not fail a save whose data is fine.
+  let backedUp = false;
+  if (fs.existsSync(file)) {
+    try {
+      fs.copyFileSync(file, backupPathFor(file));
+      backedUp = true;
+      stats.backups += 1;
+    } catch {
+      backedUp = false;
+    }
+  }
+
   tempCounter += 1;
   const temp = `${file}.${process.pid}.${tempCounter}.tmp`;
+  let retries = 0;
   try {
     fs.writeFileSync(temp, payload, { encoding: "utf8", mode: FILE_MODE });
-    fs.renameSync(temp, file);
+    // Flush the bytes the rename is about to publish, then publish them.
+    fsyncPath(temp, "r+");
+    retries = renameWithRetry(temp, file);
   } catch (error) {
     // Never leave a half-written temp file behind on failure.
     try {
@@ -94,25 +321,54 @@ function writeJsonAtomic(file, value) {
   } catch {
     /* chmod is best effort outside POSIX; Windows has no POSIX mode bits */
   }
+  fsyncPath(file, "r+");
+  fsyncDirectory(path.dirname(file));
+  stats.writes += 1;
+  return { file, bytes, retries, backedUp };
 }
 
-function createStore(dir) {
+/* ------------------------------------------------------------------- store */
+
+function createStore(dir, options) {
   ensureDir(dir);
+  const settings = options && typeof options === "object" ? options : {};
+  const onReport = typeof settings.onReport === "function" ? settings.onReport : null;
+  const notify = (report) => {
+    if (!onReport) return;
+    if (report.source === "file" || report.source === "absent") return;
+    try {
+      onReport(report);
+    } catch {
+      /* a broken reporter must not break the read */
+    }
+  };
+
   return {
     dir,
     file: (providerId) => poolFile(dir, providerId),
+    /** The parsed document; an unreadable file is quarantined, not thrown. */
     read(providerId) {
-      return readJson(poolFile(dir, providerId));
+      const report = readJsonReported(poolFile(dir, providerId));
+      notify(report);
+      return report.value;
+    },
+    /** The same read, with the path it took: file / backup / empty / absent. */
+    readReported(providerId) {
+      const report = readJsonReported(poolFile(dir, providerId));
+      notify(report);
+      return report;
     },
     write(providerId, value) {
-      writeJsonAtomic(poolFile(dir, providerId), value);
+      return writeJsonAtomic(poolFile(dir, providerId), value);
     },
     remove(providerId) {
       const file = poolFile(dir, providerId);
-      try {
-        fs.unlinkSync(file);
-      } catch (error) {
-        if (!error || error.code !== "ENOENT") throw error;
+      for (const target of [file, backupPathFor(file)]) {
+        try {
+          fs.unlinkSync(target);
+        } catch (error) {
+          if (!error || error.code !== "ENOENT") throw error;
+        }
       }
     },
     listFiles() {
@@ -133,8 +389,21 @@ module.exports = {
   ensureDir,
   writeJsonAtomic,
   readJson,
+  readJsonReported,
+  renameWithRetry,
+  backupPathFor,
+  quarantinePathFor,
   poolFile,
   safeId,
+  getStats,
+  resetStats,
+  sleepSync,
   FILE_MODE,
+  DIR_MODE,
   MAX_FILE_BYTES,
+  RENAME_RETRY_ATTEMPTS,
+  RENAME_RETRY_DELAY_MS,
+  RETRYABLE_RENAME_CODES,
+  BACKUP_SUFFIX,
+  CORRUPT_SUFFIX,
 };

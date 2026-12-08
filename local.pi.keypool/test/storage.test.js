@@ -1,0 +1,240 @@
+"use strict";
+
+/**
+ * Persistence checks: quarantine-and-recover, and the retrying atomic replace.
+ *
+ * Everything here runs against a throwaway directory. The Windows rename failure
+ * is simulated by replacing `fs.renameSync` for the duration of one test, which
+ * is the only way to exercise EPERM/EBUSY deterministically on a machine that
+ * happens to have an idle disk.
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const storage = require("../lib/storage");
+
+function tempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "keypool-storage-"));
+}
+
+function names(dir) {
+  return fs.readdirSync(dir).sort();
+}
+
+function corruptFile(file, text) {
+  fs.writeFileSync(file, text, "utf8");
+}
+
+const CORRUPT = '{ "version": 1, "keys": [ { "id": "k1"';
+
+/* ------------------------------------------------------- quarantine and recover */
+
+test("a corrupt pool file is quarantined with a timestamp and recovered from .bak", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "openai");
+  const previous = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "sk-old" }] };
+  const newer = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "sk-new" }] };
+
+  // Two saves: the second leaves the first in `openai.json.bak`.
+  storage.writeJsonAtomic(file, previous);
+  const second = storage.writeJsonAtomic(file, newer);
+  assert.equal(second.retries, 0, "an uncontended rename needs no retry");
+  assert.equal(second.backedUp, true, "the replaced file was copied to .bak");
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${file}.bak`, "utf8")), previous);
+
+  corruptFile(file, CORRUPT);
+
+  const report = storage.readJsonReported(file);
+  assert.equal(report.source, "backup", "the reader falls back to .bak instead of throwing");
+  assert.deepEqual(report.value, previous, "the recovered document is the previous save");
+  assert.ok(report.reason && report.reason.length > 0, "the parse failure is reported, not swallowed");
+
+  // The bad copy is moved aside, never deleted, and its name carries a timestamp.
+  const quarantined = path.basename(report.quarantined);
+  assert.match(quarantined, /^openai\.json\.corrupt-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/);
+  assert.equal(fs.readFileSync(report.quarantined, "utf8"), CORRUPT, "the bad bytes are kept for inspection");
+  assert.ok(!fs.existsSync(file), "the corrupt file no longer occupies the pool path");
+  assert.ok(fs.existsSync(`${file}.bak`), "the backup survives the recovery");
+  assert.ok(storage.getStats().recoveries >= 1, "the recovery is counted");
+});
+
+test("with no .bak a corrupt file is quarantined and the reader starts empty, saying so", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "groq");
+  corruptFile(file, CORRUPT);
+
+  const report = storage.readJsonReported(file);
+  assert.equal(report.source, "empty");
+  assert.equal(report.value, null, "an empty document, not an exception");
+  assert.match(report.reason, /JSON/);
+  assert.match(path.basename(report.quarantined), /^groq\.json\.corrupt-/);
+  assert.ok(fs.existsSync(report.quarantined));
+
+  // Through the store, the same read yields "no pool yet" rather than dying.
+  const store = storage.createStore(dir);
+  assert.equal(store.read("groq"), null);
+});
+
+test("the store reports which recovery path it took, and stays quiet on a clean read", () => {
+  const dir = tempDir();
+  const reports = [];
+  const store = storage.createStore(dir, { onReport: (report) => reports.push(report) });
+
+  store.write("openai", { version: 1, providerId: "openai", keys: [] });
+  assert.deepEqual(store.read("openai"), { version: 1, providerId: "openai", keys: [] });
+  assert.equal(reports.length, 0, "a readable file is not an incident");
+
+  corruptFile(store.file("openai"), CORRUPT);
+  assert.equal(store.read("openai"), null);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].source, "empty");
+  assert.match(reports[0].reason, /JSON/, "the parse message travels with the report");
+});
+
+test("a quarantine never overwrites an earlier one", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "xai");
+  const stamp = new Date("2024-05-01T12:00:00.000Z");
+  const first = storage.quarantinePathFor(file, stamp);
+  fs.writeFileSync(first, "{}", "utf8");
+  const second = storage.quarantinePathFor(file, stamp);
+  assert.notEqual(first, second);
+  assert.ok(second.startsWith(first));
+  assert.match(second, /-2$/);
+});
+
+/* ------------------------------------------------------------ retrying replace */
+
+test("a rename that fails once and then succeeds returns success and counts the retry", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "mistral");
+  const original = fs.renameSync;
+  let attempts = 0;
+
+  storage.resetStats();
+  fs.renameSync = (from, to) => {
+    attempts += 1;
+    if (attempts === 1) {
+      const error = new Error("EBUSY: resource busy or locked, rename");
+      error.code = "EBUSY";
+      throw error;
+    }
+    return original(from, to);
+  };
+  let result;
+  try {
+    result = storage.writeJsonAtomic(file, { version: 1, providerId: "mistral", keys: [{ id: "k1" }] });
+  } finally {
+    fs.renameSync = original;
+  }
+
+  assert.equal(attempts, 2, "the rename was attempted twice");
+  assert.equal(result.retries, 1, "the retry count is reported to the caller");
+  assert.equal(storage.getStats().renameRetries, 1, "and accumulated where a log can see it");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    version: 1,
+    providerId: "mistral",
+    keys: [{ id: "k1" }],
+  });
+  assert.deepEqual(
+    names(dir).filter((name) => name.endsWith(".tmp")),
+    [],
+    "no temp file survives a write that eventually worked",
+  );
+});
+
+test("exhausting the retries surfaces the original error and leaves no temp file", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "deepseek");
+  storage.writeJsonAtomic(file, { version: 1, providerId: "deepseek", keys: [] });
+  const before = fs.readFileSync(file, "utf8");
+
+  const original = fs.renameSync;
+  let attempts = 0;
+  const failure = new Error("EBUSY: resource busy or locked, rename");
+  failure.code = "EBUSY";
+  fs.renameSync = () => {
+    attempts += 1;
+    throw failure;
+  };
+  storage.resetStats();
+  try {
+    assert.throws(
+      () => storage.writeJsonAtomic(file, { version: 1, providerId: "deepseek", keys: [{ id: "k9" }] }),
+      (error) => {
+        // The error the filesystem produced, not a wrapper: the operator has to be
+        // able to read the real reason out of the log.
+        assert.equal(error, failure);
+        assert.equal(error.code, "EBUSY");
+        return true;
+      },
+    );
+  } finally {
+    fs.renameSync = original;
+  }
+
+  assert.equal(attempts, storage.RENAME_RETRY_ATTEMPTS, "it tried exactly the declared number of times");
+  assert.equal(storage.getStats().renameRetries, storage.RENAME_RETRY_ATTEMPTS - 1);
+  assert.equal(storage.getStats().renameFailures, 1);
+  assert.equal(fs.readFileSync(file, "utf8"), before, "the pool file is untouched by a failed replace");
+  assert.deepEqual(
+    names(dir).filter((name) => name.endsWith(".tmp")),
+    [],
+    "the temp file is removed when the replace gives up",
+  );
+});
+
+test("a non-retryable rename error fails immediately", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "nvidia");
+  const original = fs.renameSync;
+  let attempts = 0;
+  const failure = new Error("ENOSPC: no space left on device, rename");
+  failure.code = "ENOSPC";
+  fs.renameSync = () => {
+    attempts += 1;
+    throw failure;
+  };
+  try {
+    assert.throws(() => storage.writeJsonAtomic(file, { version: 1 }), (error) => error === failure);
+  } finally {
+    fs.renameSync = original;
+  }
+  assert.equal(attempts, 1, "a full disk is not something waiting 50 ms will fix");
+});
+
+/* -------------------------------------------------------------------- durability */
+
+test("a save keeps exactly one .bak and fsyncs without holding a handle open", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "openrouter");
+
+  storage.writeJsonAtomic(file, { generation: 1 });
+  assert.ok(!fs.existsSync(`${file}.bak`), "the very first save replaces nothing");
+
+  storage.writeJsonAtomic(file, { generation: 2 });
+  storage.writeJsonAtomic(file, { generation: 3 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { generation: 3 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${file}.bak`, "utf8")), { generation: 2 }, "one .bak, the previous save");
+  assert.deepEqual(
+    names(dir).filter((name) => /\.tmp$/.test(name)),
+    [],
+    "nothing is left open or lying around",
+  );
+});
+
+test("the store removes the pool file and its backup together", () => {
+  const dir = tempDir();
+  const store = storage.createStore(dir);
+  store.write("openai", { version: 1, keys: [] });
+  store.write("openai", { version: 1, keys: [] });
+  assert.ok(fs.existsSync(`${store.file("openai")}.bak`));
+  store.remove("openai");
+  assert.ok(!fs.existsSync(store.file("openai")));
+  assert.ok(!fs.existsSync(`${store.file("openai")}.bak`));
+  assert.deepEqual(store.listFiles(), []);
+});

@@ -18,7 +18,14 @@ const path = require("node:path");
 const sync = require("../lib/sync");
 const presets = require("../lib/presets");
 
-const VERSION = "0.3.4";
+const VERSION = "0.3.5";
+
+/**
+ * One release note, kept next to the version so a regenerated manifest cannot
+ * drop it. Plain text: the manifest is English-only, and this field is prose.
+ */
+const CHANGELOG =
+  "0.3.5: A probe result is committed only to the credential it was measured against. Replacing a key's secret clears its cooldown, backoff and quota because those described the old key, but a probe already in flight against the old secret used to land afterwards and write that failure, cooldown and quota onto the new credential, benching a key nobody had probed. `probeOne` now snapshots the key id, a SHA-256 digest of the secret and the cooldown/backoff level before the request, and discards the result when the key is gone or its secret changed; the discard is reported on the result (`applied: false`, a `discarded` reason), counted, and logged. What a committed result writes onto a key is unchanged. Also: an unreadable pool file no longer disables the pool. lib/storage.js quarantines it to `<name>.corrupt-<timestamp>`, recovers from `<name>.bak` when there is one, and otherwise starts from an empty document, reporting which path it took; every save keeps one `.bak` of the file it replaces. The atomic replace is retried up to 5 times at about 50 ms when Windows reports EPERM, EACCES or EBUSY — an indexer or antivirus holding the file open is the usual cause — then fails with the original error, and a successful write fsyncs the file and, where the platform allows it, the containing directory.";
 
 const AGENT_TOOLS = [
   {
@@ -69,7 +76,8 @@ function buildManifest(providers) {
     id: "local.pi.keypool",
     name: "Key Pool",
     version: VERSION,
-    description: DESCRIPTION,
+    version: VERSION,
+    changelog: CHANGELOG,
     author: "local",
     main: "main.js",
     i18n: {

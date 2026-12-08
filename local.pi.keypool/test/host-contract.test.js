@@ -173,19 +173,24 @@ test("keypool_manage status reports the same filtered view", async () => {
   assert.equal(one.providers[0].providerId, "openai");
 });
 
-test("one unreadable pool file does not blind the status tool", async () => {
-  // A truncated write or a hand-edited file is a real possibility; the tool is the
-  // first thing anyone runs when the pool misbehaves, so it must still answer.
+test("a corrupt pool file is quarantined instead of blinding the pool", async () => {
+  // A truncated write or a hand-edited file is a real possibility. It used to make
+  // the whole pool unusable until somebody repaired the file by hand; now the reader
+  // moves it aside, starts from an empty document, and the status tool keeps answering.
   fs.writeFileSync(path.join(dataDir, "groq.json"), '{"keys": [', "utf8");
 
   const status = await tools.get("keypool_status").execute({});
   const groq = status.providers.find((provider) => provider.providerId === "groq");
   const openai = status.providers.find((provider) => provider.providerId === "openai");
 
-  assert.match(groq.error, /groq\.json/);
-  assert.equal(groq.keys, 0);
+  assert.equal(groq.error, null, "an unreadable file is repaired, not turned into an error");
+  assert.equal(groq.keys, 0, "the pool reads as empty instead of refusing to load");
   assert.equal(openai.keys, 1, "the healthy pool is still reported");
   assert.ok(!JSON.stringify(status).includes("sk-live-"));
+
+  // The bad copy is kept next to the pool it came from, with a timestamp in its name.
+  const quarantined = fs.readdirSync(dataDir).filter((name) => /^groq\.json\.corrupt-/.test(name));
+  assert.equal(quarantined.length, 1, "the corrupt file was moved aside exactly once");
 });
 
 test("keys stranded under the old derived id move to the card that is served", () => {
