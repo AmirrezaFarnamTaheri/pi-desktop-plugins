@@ -8,7 +8,7 @@ const learningStore = require("./src/learning-store.js");
 const prompts = require("./src/review-prompt.js");
 const apply = require("./src/review-apply.js");
 
-const PLUGIN_VERSION = "0.2.0";
+const PLUGIN_VERSION = "0.3.0";
 const FALLBACK_DATA_DIR = path.join(__dirname, "data");
 const DB_FILE = path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
 

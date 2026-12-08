@@ -1,0 +1,241 @@
+"use strict";
+
+/**
+ * Paired description trial: deterministic split, paired deltas, hard gates,
+ * three-way verdict with a held-out agreement requirement.
+ */
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+
+const trial = require("../src/skill-trial.js");
+
+/* --------------------------------------------------------------- fixtures */
+
+const DEPLOY_TEXTS = Array.from(
+  { length: 14 },
+  (_, i) => `deploy the service to the staging cluster rollout ${i}`,
+);
+const MIGRATE_TEXTS = Array.from(
+  { length: 14 },
+  (_, i) => `run the resumable database migration backfill ${i}`,
+);
+const OFF_TOPIC = Array.from({ length: 16 }, (_, i) => `rewrite the marketing copy paragraph ${i}`);
+
+const DEPLOY_DESC = "Deploy the service to the staging cluster and verify rollout health.";
+const WEAK_DESC = "General purpose helper for project chores.";
+const MIXED_DESC = "Deploy staging rollouts and run resumable database migration backfills.";
+
+/** Labelled set: the incumbent misses every trigger label, the candidate hits. */
+const ACCEPT_QUERIES = [
+  ...DEPLOY_TEXTS.map((text) => ({ text, expect: "trigger" })),
+  ...OFF_TOPIC.map((text) => ({ text, expect: "no-trigger" })),
+];
+
+/* --------------------------------------------------------- decision rule */
+
+describe("decision rule", () => {
+  const opts = { margin: 0.01, z: 2 };
+
+  it("is three-way and refuses to claim an improvement it cannot see", () => {
+    assert.equal(trial.verdictFor(0.5, 0.05, opts), "Accept", "lower bound 0.4 > margin");
+    assert.equal(trial.verdictFor(-0.5, 0.05, opts), "Reject", "upper bound -0.4 <= margin");
+    assert.equal(trial.verdictFor(0.02, 0.05, opts), "Inconclusive", "bounds straddle the margin");
+  });
+
+  it("treats mean 0 with SE 0 as Inconclusive by rule, not by dividing", () => {
+    assert.equal(trial.verdictFor(0, 0, opts), "Inconclusive");
+    assert.equal(trial.verdictFor(0.5, 0, opts), "Accept", "uniform gain still decides");
+    assert.equal(trial.verdictFor(null, 0.1, opts), "Inconclusive");
+    assert.equal(trial.verdictFor(Number.NaN, Number.NaN, opts), "Inconclusive");
+  });
+});
+
+/* ---------------------------------------------------------------- the split */
+
+describe("deterministic split", () => {
+  it("orders by a stable hash of the text and cuts at 60%", () => {
+    const queries = Array.from({ length: 20 }, (_, i) => ({ text: `query text ${i}`, expect: "trigger" }));
+    const split = trial.splitQueries(queries);
+
+    assert.equal(split.queries.length, 20);
+    assert.equal(split.train.length, 12, "60% of 20");
+    assert.equal(split.heldOut.length, 8);
+    assert.equal(split.truncation.truncated, false);
+
+    const hashes = split.queries.map((query) => query.hash);
+    assert.deepEqual(hashes, [...hashes].sort(), "hash order, not input order");
+    assert.notDeepEqual(
+      split.train.map((query) => query.text),
+      queries.slice(0, 12).map((query) => query.text),
+      "the split is not just the input order",
+    );
+    assert.equal(trial.stableHash("same text"), trial.stableHash("same text"));
+  });
+
+  it("reports truncation instead of silently scoring a subset", () => {
+    const queries = Array.from({ length: 30 }, (_, i) => ({ text: `query text ${i}`, expect: "trigger" }));
+    const split = trial.splitQueries(queries, { maxQueries: 10 });
+    assert.equal(split.queries.length, 10);
+    assert.equal(split.truncation.truncated, true);
+    assert.equal(split.truncation.droppedForCap, 20);
+    assert.equal(split.truncation.maxQueries, 10);
+  });
+});
+
+/* ------------------------------------------------------------------ trials */
+
+describe("runTrial", () => {
+  it("accepts a candidate that adds the keywords the incumbent lacks", () => {
+    const result = trial.runTrial({
+      queries: ACCEPT_QUERIES,
+      incumbent: WEAK_DESC,
+      candidate: DEPLOY_DESC,
+    });
+
+    assert.equal(result.verdict, "Accept", result.reason);
+    assert.equal(result.gate, null);
+    assert.deepEqual(result.gates, []);
+    assert.equal(result.writes, false);
+
+    // Evidence: per-split trigger rates for both descriptions.
+    for (const splitName of ["train", "heldOut"]) {
+      const split = result.splits[splitName];
+      assert.ok(split.count > 0, `${splitName} split is non-empty`);
+      assert.equal(split.groups.trigger.incumbentRate, 0, "incumbent never triggered");
+      assert.equal(split.groups.trigger.candidateRate, 1, "candidate always triggered");
+      assert.equal(split.groups.noTrigger.candidateRate, 0, "candidate invents no false triggers");
+      assert.equal(split.verdict, "Accept");
+    }
+
+    assert.equal(result.decision.mean, 0.5, "group-balanced mean");
+    assert.ok(result.decision.se > 0);
+    assert.equal(result.decision.lower, result.decision.mean - 2 * result.decision.se);
+    assert.ok(result.decision.lower > result.decision.margin);
+    assert.equal(result.decision.trainVerdict, "Accept");
+    assert.equal(result.decision.heldOutVerdict, "Accept");
+  });
+
+  it("is Inconclusive for an identical description (zero delta, SE 0)", () => {
+    const result = trial.runTrial({
+      queries: ACCEPT_QUERIES,
+      incumbent: DEPLOY_DESC,
+      candidate: DEPLOY_DESC,
+    });
+
+    assert.equal(result.verdict, "Inconclusive");
+    assert.equal(result.decision.mean, 0);
+    assert.equal(result.decision.se, 0);
+    assert.equal(result.decision.zeroVariance, true);
+    assert.match(result.reason, /mean delta 0, SE 0/);
+    assert.match(result.decision.rule, /mean === 0 with se === 0 is Inconclusive by rule/);
+    assert.equal(result.splits.train.verdict, "Inconclusive");
+    assert.equal(result.splits.heldOut.verdict, "Inconclusive");
+    assert.deepEqual(result.gates, []);
+  });
+
+  it("rejects a candidate that triggers on every query, naming the false-trigger gate", () => {
+    const result = trial.runTrial({
+      queries: ACCEPT_QUERIES,
+      incumbent: WEAK_DESC,
+      candidate: `${DEPLOY_DESC} rewrite marketing copy paragraph chores helper`,
+    });
+
+    assert.equal(result.verdict, "Reject");
+    assert.equal(result.gate, "false-trigger");
+    assert.equal(result.gates[0].gate, "false-trigger");
+    assert.match(result.reason, /hard gate false-trigger failed/);
+    assert.equal(result.overall.groups.noTrigger.candidateRate, 1, "fires on every off-topic query");
+    assert.equal(result.overall.groups.noTrigger.incumbentRate, 0);
+    assert.match(result.gates[0].detail, /rise 1\.000 > tolerance 0/);
+  });
+
+  it("rejects a candidate that loses a true trigger, naming the regression gate", () => {
+    const queries = [
+      ...DEPLOY_TEXTS.map((text) => ({ text, expect: "trigger" })),
+      ...MIGRATE_TEXTS.map((text) => ({ text, expect: "trigger" })),
+      ...OFF_TOPIC.map((text) => ({ text, expect: "no-trigger" })),
+    ];
+    const result = trial.runTrial({ queries, incumbent: MIXED_DESC, candidate: DEPLOY_DESC });
+
+    assert.equal(result.verdict, "Reject");
+    assert.equal(result.gate, "regression");
+    assert.match(result.reason, /hard gate regression failed/);
+    assert.equal(result.overall.groups.trigger.incumbentRate, 1);
+    assert.equal(result.overall.groups.trigger.candidateRate, 0.5, "half the trigger queries lost");
+    assert.equal(result.decision.mean, -0.25, "gated results still report their statistics");
+  });
+
+  it("returns Inconclusive when the train and held-out splits disagree", () => {
+    // Labels are assigned by the split itself: the incumbent only knows the
+    // held-out keywords, the candidate only the train keywords.
+    const probe = trial.splitQueries([
+      ...Array.from({ length: 40 }, (_, i) => ({ text: `kwq${i}x`, expect: "trigger" })),
+      ...Array.from({ length: 24 }, (_, i) => ({ text: `nzq${i}x`, expect: "no-trigger" })),
+    ]);
+    const keywords = (list) => list.filter((query) => query.expect === "trigger").map((query) => query.text);
+    const trainKeywords = keywords(probe.train);
+    const heldOutKeywords = keywords(probe.heldOut);
+    assert.ok(trainKeywords.length > 1 && heldOutKeywords.length > 1, "both splits hold trigger queries");
+
+    const result = trial.runTrial({
+      queries: probe.queries.map((query) => ({ text: query.text, expect: query.expect })),
+      incumbent: `Handles ${heldOutKeywords.join(" ")} requests.`,
+      candidate: `Handles ${trainKeywords.join(" ")} requests.`,
+    });
+
+    assert.equal(result.verdict, "Inconclusive");
+    assert.equal(result.decision.trainVerdict, "Accept");
+    assert.equal(result.decision.heldOutVerdict, "Reject");
+    assert.match(result.reason, /splits disagree \(train Accept, held-out Reject\)/);
+    assert.equal(result.gate, null, "no gate fired: this is a statistical non-result");
+  });
+
+  it("returns the same verdict for the same input twice", () => {
+    const once = trial.runTrial({ queries: ACCEPT_QUERIES, incumbent: WEAK_DESC, candidate: DEPLOY_DESC });
+    const twice = trial.runTrial({ queries: ACCEPT_QUERIES, incumbent: WEAK_DESC, candidate: DEPLOY_DESC });
+    assert.deepEqual(twice, once);
+    assert.equal(once.verdict, "Accept");
+  });
+
+  it("survives hostile input without throwing", () => {
+    const empty = trial.runTrial({ queries: [], incumbent: DEPLOY_DESC, candidate: WEAK_DESC });
+    assert.equal(empty.verdict, "Inconclusive");
+    assert.match(empty.reason, /no usable labelled queries/);
+    assert.equal(empty.work.used, 0);
+
+    const unlabelled = trial.runTrial({ queries: [{ text: "deploy staging" }], incumbent: "a", candidate: "b" });
+    assert.equal(unlabelled.verdict, "Inconclusive");
+    assert.equal(unlabelled.work.droppedInvalid, 1);
+    assert.match(unlabelled.reason, /no usable labelled queries/);
+
+    const junk = trial.runTrial(null);
+    assert.equal(junk.verdict, "Inconclusive");
+    assert.equal(junk.ok, true);
+
+    const nonStringDescriptions = trial.runTrial({
+      queries: ACCEPT_QUERIES,
+      incumbent: { not: "a string" },
+      candidate: 42,
+    });
+    assert.equal(nonStringDescriptions.verdict, "Inconclusive");
+    assert.equal(nonStringDescriptions.decision.mean, 0);
+
+    const badExpect = trial.runTrial({
+      queries: [{ text: "deploy staging rollout", expect: "maybe" }],
+      incumbent: WEAK_DESC,
+      candidate: DEPLOY_DESC,
+    });
+    assert.equal(badExpect.verdict, "Inconclusive");
+
+    assert.doesNotThrow(() => trial.runTrial({ queries: "not an array", incumbent: null, candidate: undefined }));
+    assert.doesNotThrow(() => trial.runTrial({ queries: [null, 5, ""] }));
+  });
+
+  it("tolerates casing and underscores in expect", () => {
+    assert.equal(trial.normalizeExpect("Trigger"), "trigger");
+    assert.equal(trial.normalizeExpect("NO_TRIGGER"), "no-trigger");
+    assert.equal(trial.normalizeExpect("no trigger"), "no-trigger");
+    assert.equal(trial.normalizeExpect("sometimes"), null);
+  });
+});

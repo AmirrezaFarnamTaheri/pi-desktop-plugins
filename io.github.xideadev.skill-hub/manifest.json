@@ -2,10 +2,11 @@
   "schemaVersion": 1,
   "id": "io.github.xideadev.skill-hub",
   "name": "Skill Hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unified workspace for browsing, editing, toggling, and automatically learning PI-Desktop agent skills from finished turns.",
   "author": "xidea & TheFlareStar",
   "license": "MIT",
+  "changelog": "0.3.0: Adds the skill_trial agent tool and src/skill-trial.js - a measured way to compare two skill descriptions instead of guessing. A description is the only thing the router sees, so the tool runs a paired comparison over a caller-supplied labelled query set with the local ranker (no model call, no network, nothing written): deterministic hash split into train and held-out before any score exists, per-query deltas averaged within each expect group then across groups, false-trigger and regression gates before any statistics, a pooled standard error, and a three-way verdict that Accepts only when the lower confidence bound clears the margin on both splits and returns Inconclusive when the splits disagree. 0.2.0: Opt-in local BM25+RRF ranker, deterministic gate, structured frontmatter parsing, and unscoped plugins removed.",
   "i18n": {
     "en": {
       "name": "Skill Hub",
@@ -22,6 +23,83 @@
   "contributes": {
     "agentExtensions": [
       "src/extension.js"
+    ],
+    "agentTools": [
+      {
+        "name": "skill_manage",
+        "description": "Create or patch a skill's SKILL.md with the required sections (When to Use, Procedure, Pitfalls, Verification); thin summaries are rejected. Also writes that skill's reference, template and script files. Registered by the extension but missing from this inventory until now.",
+        "risk": "medium"
+      },
+      {
+        "name": "skill_trial",
+        "description": "Measure a proposed skill description against the current one instead of guessing. Paired comparison over a caller-supplied labelled query set ({ text, expect: trigger|no-trigger }) using the local ranker only: deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, real standard error, then a three-way verdict (Accept / Reject / Inconclusive). Accept requires the lower confidence bound to clear the margin on both splits; disagreement between splits is Inconclusive. No model call and nothing written to disk.",
+        "planSafeActions": [
+          "skill_trial"
+        ],
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "queries": {
+              "type": "array",
+              "description": "Labelled query set: { text, expect: \"trigger\" | \"no-trigger\" }",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "description": "Query text, as a user would type it"
+                  },
+                  "expect": {
+                    "type": "string",
+                    "description": "\"trigger\" or \"no-trigger\""
+                  }
+                },
+                "required": [
+                  "text",
+                  "expect"
+                ]
+              }
+            },
+            "candidate": {
+              "type": "string",
+              "description": "Proposed description to test"
+            },
+            "incumbent": {
+              "type": "string",
+              "description": "Current description to beat; defaults to the on-disk skill named by name"
+            },
+            "name": {
+              "type": "string",
+              "description": "Skill id whose on-disk description is the incumbent"
+            },
+            "margin": {
+              "type": "number",
+              "description": "Minimum mean delta worth claiming (default 0.01)"
+            },
+            "z": {
+              "type": "number",
+              "description": "Confidence multiplier on the standard error (default 2)"
+            },
+            "falseTriggerTolerance": {
+              "type": "number",
+              "description": "Allowed rise in false triggers (default 0)"
+            },
+            "regressionTolerance": {
+              "type": "number",
+              "description": "Allowed drop in true triggers (default 0)"
+            },
+            "maxQueries": {
+              "type": "number",
+              "description": "Cap on scored queries (default 400)"
+            }
+          },
+          "required": [
+            "queries",
+            "candidate"
+          ]
+        }
+      }
     ],
     "skills": [
       "skills/skill-learning.md",
@@ -43,7 +121,9 @@
       "skills/skill-creator.md",
       "skills/cli-creator.md",
       "skills/security-threat-model.md",
-      "skills/frontend-design.md"
+      "skills/frontend-design.md",
+      "skills/doc-coauthoring.md",
+      "skills/playwright-interactive.md"
     ],
     "commands": [
       {

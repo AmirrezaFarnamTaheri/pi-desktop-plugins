@@ -7,10 +7,11 @@ const learningStore = require("./learning-store.js");
 const prompts = require("./review-prompt.js");
 const compose = require("./prompt-compose.js");
 const rank = require("./skill-rank.js");
+const trial = require("./skill-trial.js");
 const gateEngine = require("./skill-gate.js");
 
 const PLUGIN_ID = "io.github.xideadev.skill-hub";
-const PLUGIN_VERSION = "0.2.0";
+const PLUGIN_VERSION = "0.3.0";
 const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
 
 /* ------------------------------------------------------------ opt-in ranker */
@@ -160,6 +161,81 @@ function buildParameters() {
     },
     required: ["action", "name"],
   };
+}
+function numberParam(description) {
+  if (Type) return Type.Optional(Type.Number({ description }));
+  return { type: "number", description };
+}
+
+/** Parameters for `skill_trial`: labelled queries plus the candidate description. */
+function buildTrialParameters() {
+  const queriesDescription = "Labelled query set: { text, expect: \"trigger\" | \"no-trigger\" }";
+  if (Type) {
+    return Type.Object({
+      queries: Type.Array(
+        Type.Object({
+          text: Type.String({ description: "Query text, as a user would type it" }),
+          expect: Type.String({ description: "\"trigger\" or \"no-trigger\"" }),
+        }),
+        { description: queriesDescription },
+      ),
+      candidate: stringParam("Proposed description to test"),
+      incumbent: stringParam("Current description to beat; defaults to the on-disk skill named by name", true),
+      name: stringParam("Skill id whose on-disk description is the incumbent", true),
+      margin: numberParam("Minimum mean delta worth claiming (default 0.01)"),
+      z: numberParam("Confidence multiplier on the standard error (default 2)"),
+      falseTriggerTolerance: numberParam("Allowed rise in false triggers (default 0)"),
+      regressionTolerance: numberParam("Allowed drop in true triggers (default 0)"),
+      maxQueries: numberParam("Cap on scored queries (default 400)"),
+    });
+  }
+  return {
+    type: "object",
+    properties: {
+      queries: {
+        type: "array",
+        description: queriesDescription,
+        items: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Query text, as a user would type it" },
+            expect: { type: "string", description: "\"trigger\" or \"no-trigger\"" },
+          },
+          required: ["text", "expect"],
+        },
+      },
+      candidate: { type: "string", description: "Proposed description to test" },
+      incumbent: { type: "string", description: "Current description to beat; defaults to the on-disk skill named by name" },
+      name: { type: "string", description: "Skill id whose on-disk description is the incumbent" },
+      margin: { type: "number", description: "Minimum mean delta worth claiming (default 0.01)" },
+      z: { type: "number", description: "Confidence multiplier on the standard error (default 2)" },
+      falseTriggerTolerance: { type: "number", description: "Allowed rise in false triggers (default 0)" },
+      regressionTolerance: { type: "number", description: "Allowed drop in true triggers (default 0)" },
+      maxQueries: { type: "number", description: "Cap on scored queries (default 400)" },
+    },
+    required: ["queries", "candidate"],
+  };
+}
+
+/**
+ * The incumbent description, read from disk when the caller did not pass one.
+ * Read-only: a trial never writes a skill file.
+ */
+function lookupSkillDescription(name) {
+  const clean = String(name || "").trim();
+  if (!clean) return null;
+  try {
+    const all = [...store.scanAllGlobalSkills()];
+    try {
+      all.push(...store.scanSkillsInDir(store.getProjectSkillsDir(turn.cwd || process.cwd()), "project"));
+    } catch {
+      /* the project scan is best effort */
+    }
+    const found = all.find((skill) => skill.id === clean) || all.find((skill) => skill.name === clean);
+    return found ? String(found.desc || "") : null;
+  } catch {
+    return null;
+  }
 }
 
 const turn = {
@@ -316,6 +392,47 @@ function skillHubExtension(pi) {
           }
           turn.usedSkillManage = true;
           return textResult(result);
+        } catch (err) {
+          return errorResult(String(err && err.message ? err.message : err));
+        }
+      },
+    });
+  }
+
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "skill_trial",
+      label: "Skill trial",
+      description:
+        "Measure a proposed skill description against the current one instead of guessing. Runs a paired comparison over a caller-supplied labelled query set using the local ranker only (no model call, nothing written): deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, then a three-way verdict. Accept requires the lower confidence bound to clear the margin on both splits; a candidate that fires more false triggers or loses true triggers is rejected with the gate named.",
+      parameters: buildTrialParameters(),
+      async execute(_id, params) {
+        try {
+          const queries = Array.isArray(params && params.queries) ? params.queries : [];
+          const candidate = typeof (params && params.candidate) === "string" ? params.candidate : "";
+          let incumbent = typeof (params && params.incumbent) === "string" ? params.incumbent : "";
+          let incumbentSource = incumbent ? "argument" : "empty";
+          if (!incumbent && params && typeof params.name === "string") {
+            const fromDisk = lookupSkillDescription(params.name);
+            if (fromDisk !== null) {
+              incumbent = fromDisk;
+              incumbentSource = "on-disk";
+            }
+          }
+          const result = trial.runTrial({
+            queries,
+            incumbent,
+            candidate,
+            options: {
+              margin: params && params.margin,
+              z: params && params.z,
+              falseTriggerTolerance: params && params.falseTriggerTolerance,
+              regressionTolerance: params && params.regressionTolerance,
+              maxQueries: params && params.maxQueries,
+              skillName: params && typeof params.name === "string" && params.name ? params.name : undefined,
+            },
+          });
+          return textResult({ tool: "skill_trial", incumbentSource, ...result });
         } catch (err) {
           return errorResult(String(err && err.message ? err.message : err));
         }
