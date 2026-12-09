@@ -57,7 +57,7 @@ test("a corrupt pool file is quarantined with a timestamp and recovered from .ba
   const quarantined = path.basename(report.quarantined);
   assert.match(quarantined, /^openai\.json\.corrupt-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/);
   assert.equal(fs.readFileSync(report.quarantined, "utf8"), CORRUPT, "the bad bytes are kept for inspection");
-  assert.ok(!fs.existsSync(file), "the corrupt file no longer occupies the pool path");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), previous, "the recovered document replaces the quarantined primary");
   assert.ok(fs.existsSync(`${file}.bak`), "the backup survives the recovery");
   assert.ok(storage.getStats().recoveries >= 1, "the recovery is counted");
 });
@@ -237,4 +237,38 @@ test("the store removes the pool file and its backup together", () => {
   assert.ok(!fs.existsSync(store.file("openai")));
   assert.ok(!fs.existsSync(`${store.file("openai")}.bak`));
   assert.deepEqual(store.listFiles(), []);
+});
+
+test("a recovered pool stays active across repeated store reads and enumeration", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const previous = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "test-key" }] };
+    store.write("openai", previous);
+    store.write("openai", { ...previous, keys: [] });
+    corruptFile(store.file("openai"), CORRUPT);
+
+    assert.deepEqual(store.read("openai"), previous);
+    assert.deepEqual(store.read("openai"), previous);
+    assert.deepEqual(store.listFiles(), ["openai"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(storage.backupPathFor(store.file("openai")), "utf8")), previous);
+    store.remove("openai");
+    assert.equal(store.read("openai"), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a valid backup is recovered even when the primary is already missing", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const previous = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "test-key" }] };
+    fs.writeFileSync(storage.backupPathFor(store.file("openai")), JSON.stringify(previous), { mode: storage.FILE_MODE });
+    assert.deepEqual(store.read("openai"), previous);
+    assert.deepEqual(store.read("openai"), previous);
+    assert.deepEqual(store.listFiles(), ["openai"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

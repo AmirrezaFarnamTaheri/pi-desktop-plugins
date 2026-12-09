@@ -258,3 +258,69 @@ test("import refuses a state captured on a different origin", async () => {
   assert.match(result.error, /captured on https:\/\/example\.com but the attached page is https:\/\/elsewhere\.test/);
   assert.equal(deps.calls.cdp.length, 0, "nothing is written when the guard refuses");
 });
+
+test("import fails closed when the captured state has no origin", async () => {
+  const deps = stubDeps({ evaluated: ["https://example.com", { notes: [] }] });
+  const result = await storage.importState({ ...PAGE_STATE, origin: undefined }, deps);
+  assert.equal(result.ok, false);
+  assert.equal(deps.calls.cdp.length, 0);
+  assert.ok(deps.calls.evaluate.every((expression) => expression === "location.origin"));
+});
+
+test("import fails closed when the attached origin is unavailable", async () => {
+  for (const origin of [undefined, "", null]) {
+    const deps = stubDeps({ evaluated: [origin, { notes: [] }] });
+    const result = await storage.importState(PAGE_STATE, deps);
+    assert.equal(result.ok, false);
+    assert.equal(deps.calls.cdp.length, 0);
+    assert.deepEqual(deps.calls.evaluate, ["location.origin"]);
+  }
+  const deps = stubDeps();
+  deps.evaluate = async (expression) => {
+    deps.calls.evaluate.push(expression);
+    if (expression === "location.origin") throw new Error("target detached");
+    return { notes: [] };
+  };
+  const result = await storage.importState(PAGE_STATE, deps);
+  assert.equal(result.ok, false);
+  assert.equal(deps.calls.cdp.length, 0);
+  assert.deepEqual(deps.calls.evaluate, ["location.origin"]);
+});
+
+test("matching opaque or malformed origins are not verified origins", async () => {
+  for (const origin of ["null", "not-an-origin", "https://example.com/path"]) {
+    const deps = stubDeps({ evaluated: [origin, { notes: [] }] });
+    const result = await storage.importState({ ...PAGE_STATE, origin }, deps);
+    assert.equal(result.ok, false);
+    assert.equal(deps.calls.cdp.length, 0);
+    assert.ok(deps.calls.evaluate.every((expression) => expression === "location.origin"));
+  }
+});
+
+test("only an explicit boolean override allows unverified origins", async () => {
+  const state = { ...PAGE_STATE, origin: undefined };
+  const refused = stubDeps({ evaluated: ["", { notes: [] }] });
+  assert.equal((await storage.importState(state, refused, { allowCrossOrigin: "true" })).ok, false);
+  assert.equal(refused.calls.cdp.length, 0);
+  const allowed = stubDeps({ evaluated: [{ notes: [] }] });
+  assert.equal((await storage.importState(state, allowed, { allowCrossOrigin: true })).ok, true);
+  assert.equal(allowed.calls.cdp.length, 1);
+  assert.equal(allowed.calls.evaluate.length, 1);
+});
+
+test("origin refusal gives actionable guidance without advertising an unsupported tool option", async () => {
+  const cases = [
+    { state: { ...PAGE_STATE, origin: undefined }, pageOrigin: "https://example.com", guidance: /capture a new state/i },
+    { state: PAGE_STATE, pageOrigin: undefined, guidance: /open the matching origin/i },
+    { state: PAGE_STATE, pageOrigin: "https://elsewhere.test", guidance: /open that origin/i },
+  ];
+  for (const { state, pageOrigin, guidance } of cases) {
+    const deps = stubDeps({ evaluated: [pageOrigin, { notes: [] }] });
+    const result = await storage.importState(state, deps);
+    assert.equal(result.ok, false);
+    assert.doesNotMatch(result.error, /allowCrossOrigin/i);
+    assert.match(result.error, guidance);
+    assert.equal(deps.calls.cdp.length, 0);
+    assert.deepEqual(deps.calls.evaluate, ["location.origin"]);
+  }
+});

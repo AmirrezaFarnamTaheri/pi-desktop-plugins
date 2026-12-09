@@ -332,3 +332,32 @@ test("merging every overlap restores the source", () => {
   const rejoined = chunks.slice(1).reduce((whole, chunk) => mergeOverlappingStrings(whole, chunk.text), chunks[0].text);
   assert.equal(rejoined, source);
 });
+
+test("an oversized fence starting a chunk is preserved in full without gaps", () => {
+  const marker = String.fromCharCode(96).repeat(3);
+  const fence = [marker + "js", ...Array.from({ length: 60 }, (_, i) => "const line" + i + " = " + i + ";"), marker, ""].join("\n");
+  const source = fence + "\nAfter the fence. ".repeat(20);
+  for (const overlapChars of [0, 40]) {
+    const { chunks, stats } = chunkText(source, { targetChars: 100, overlapChars });
+    assert.equal(stats.truncated, false);
+    assert.equal(chunks[0].startByte, 0);
+    assert.ok(chunks[0].text.includes(fence), "the opening fence, full body and closing fence stay together");
+    let covered = 0;
+    for (const chunk of chunks) {
+      assert.equal(sliceOf(source, chunk), chunk.text);
+      assert.ok(chunk.startByte <= covered, "no source bytes are skipped");
+      assert.equal(fenceLines(chunk.text) % 2, 0);
+      covered = Math.max(covered, chunk.endByte);
+    }
+    assert.equal(covered, Buffer.byteLength(source));
+  }
+});
+
+test("an oversized unterminated fence preserves its entire remaining source", () => {
+  const marker = String.fromCharCode(96).repeat(3);
+  const source = marker + "\n" + "unfinished line\n".repeat(100);
+  const { chunks, stats } = chunkText(source, { targetChars: 100, overlapChars: 0 });
+  assert.equal(stats.truncated, false);
+  assert.equal(chunks.map((chunk) => chunk.text).join(""), source);
+  assert.equal(chunks[0].endByte, Buffer.byteLength(source));
+});

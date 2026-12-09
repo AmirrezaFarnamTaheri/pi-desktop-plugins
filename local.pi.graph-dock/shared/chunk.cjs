@@ -18,9 +18,9 @@
  *      then space, then a hard cut. Prose stays in paragraphs; only a minified
  *      one-line file ends up cut mid-token, because no better boundary exists.
  *   2. **A fenced code block is atomic.** A boundary that lands inside a fence
- *      moves to the closing fence line, so no chunk hands back half a code
- *      block. A fence that never closes is treated as running to EOF, and the
- *      boundary falls back to *before* the opening line rather than into it.
+ *      moves to its end or, for a large block, back to its opening line. A
+ *      chunk starting at that opening includes the whole block, even above
+ *      the target size. An unclosed fence runs to EOF; no source is skipped.
  *   3. **Offsets are bytes, measured on the original string.** Byte length is
  *      accumulated per code point (`Buffer.byteLength`), never taken from
  *      `String#length`, so `[startByte, endByte)` really does slice the file.
@@ -44,7 +44,7 @@ const DEFAULTS = { targetChars: 1200, overlapChars: 150, maxChunks: 400, version
 /** Below this every separator is noise; chunking has stopped being a reduction. */
 const MIN_TARGET = 16;
 
-/** A fence may stretch one chunk to this multiple of the target before we yield. */
+/** Combine prose and a closed fence up to this multiple of the target. */
 const FENCE_HEADROOM = 4;
 
 /**
@@ -232,17 +232,17 @@ function fenceSafeEnd(text, list, start, end, target) {
   const fence = fenceAt(list, end);
   if (!fence) return end;
   if (fence.closed && fence.end - start <= target * FENCE_HEADROOM) return fence.end;
-  // An unterminated fence, or one too long to swallow: end the chunk before the
-  // opening line. `text` is only consulted so the signature stays honest.
-  return fence.start > start ? fence.start : Math.max(end, start + 1);
+  // Put a large or unclosed fence in its own chunk. Once at its opening,
+  // consume the entire fence (even above the target); a partial chunk would
+  // make fenceSafeStart skip bytes that have never been emitted.
+  return fence.start > start ? fence.start : fence.end;
 }
 
 /** Keep the next chunk's start out of a code block. */
-function fenceSafeStart(list, position, from) {
+function fenceSafeStart(list, position) {
   const fence = fenceAt(list, position);
-  if (!fence) return position;
-  if (fence.start > from) return fence.start;
-  return fence.end;
+  // A safe previous end means this fence was already emitted in full.
+  return fence ? fence.end : position;
 }
 
 /* ---------------------------------------------------------------- segmenting */
@@ -393,7 +393,7 @@ function build(text, opts) {
     // surrogate pair, and a chunk that starts mid-pair cannot be sliced back.
     let next = snapIndex(text, end - overlap);
     if (next <= start) next = end;
-    next = fenceSafeStart(fenceList, next, start);
+    next = fenceSafeStart(fenceList, next);
     if (next <= start) next = start + 1;
     if (next >= text.length) break;
     start = next;

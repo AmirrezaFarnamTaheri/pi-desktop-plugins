@@ -41,6 +41,16 @@ function redactValue(value) {
   return text ? `<redacted ${text.length} chars>` : "<redacted>";
 }
 
+/** True only for a serialized, non-opaque origin (opaque origins serialize to "null"). */
+function isVerifiedOrigin(origin) {
+  if (typeof origin !== "string" || !origin || origin === "null") return false;
+  try {
+    return new URL(origin).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Hostname of an origin, or "" when it cannot be parsed. */
 function hostOf(origin) {
   try {
@@ -402,18 +412,29 @@ async function importState(rawState, deps, options) {
   // A state is scoped to one origin, and writing it into a page on another origin
   // hands that site's scripts every exported value. Ask the page what it is first,
   // unless the caller already knows and passed it in.
-  let pageOrigin = settings.pageOrigin == null ? "" : String(settings.pageOrigin);
-  if (!pageOrigin && settings.allowCrossOrigin !== true) {
-    try {
-      pageOrigin = String((await deps.evaluate("location.origin")) || "");
-    } catch {
-      pageOrigin = "";
+  let pageOrigin = typeof settings.pageOrigin === "string" ? settings.pageOrigin : "";
+  if (settings.allowCrossOrigin !== true) {
+    if (!pageOrigin) {
+      try {
+        pageOrigin = await deps.evaluate("location.origin");
+      } catch {
+        pageOrigin = "";
+      }
+    }
+    if (!isVerifiedOrigin(state.origin) || !isVerifiedOrigin(pageOrigin)) {
+      return {
+        ok: false,
+        error: !isVerifiedOrigin(state.origin)
+          ? "Cannot verify the captured state origin. Capture a new state on its original page before importing."
+          : "Cannot verify the attached page origin. Open the matching origin and retry.",
+        notes: [...notes, "origin guard refused the import"],
+      };
     }
   }
-  if (state.origin && pageOrigin && state.origin !== pageOrigin && settings.allowCrossOrigin !== true) {
+  if (settings.allowCrossOrigin !== true && state.origin !== pageOrigin) {
     return {
       ok: false,
-      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first, or pass allowCrossOrigin to override.`,
+      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first and retry.`,
       notes: [...notes, "origin guard refused the import"],
     };
   }

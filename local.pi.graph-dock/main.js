@@ -563,6 +563,12 @@ async function contextPack(args) {
   // Workspace-relative input resolved against the same root the panel uses.
   const root = await resolveRoot();
   if (!root) return { ok: false, error: "No verified workspace is open." };
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return { ok: false, error: "No verified workspace is open." };
+  }
 
   const requested = (Array.isArray(payload.paths) ? payload.paths : [])
     .filter((entry) => typeof entry === "string" && entry.trim());
@@ -587,11 +593,16 @@ async function contextPack(args) {
     // The same path twice is the same file; the second copy must not spend budget.
     if (seen.has(absolute)) continue;
     seen.add(absolute);
+    let realFile;
     let stat;
     try {
-      stat = fs.statSync(absolute);
+      realFile = fs.realpathSync(absolute);
+      if (!insideWorkspace(realRoot, realFile)) {
+        return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+      }
+      stat = fs.statSync(realFile);
     } catch {
-      skipped.push(`${requestedPath} (not found)`);
+      skipped.push(`${requestedPath} (not found or unreadable)`);
       continue;
     }
     if (!stat.isFile()) {
@@ -604,7 +615,8 @@ async function contextPack(args) {
     }
     let source;
     try {
-      source = readWorkspaceFile(absolute);
+      // Read the verified canonical target, not the original symlink or junction.
+      source = readWorkspaceFile(realFile);
     } catch {
       skipped.push(`${requestedPath} (unreadable)`);
       continue;
@@ -616,17 +628,13 @@ async function contextPack(args) {
   }
 
   const entries = [];
-  const seenIds = new Set();
   let scanTruncated = false;
   for (const file of files) {
     const { chunks, stats } = chunker.chunkText(file.source);
     if (stats.truncated) scanTruncated = true;
     for (const chunk of chunks) {
-      // Provenance is content + offset + version, so the same passage under two
-      // spellings of one path is one passage — charging the budget twice for it
-      // would be the only thing de-duplication changes.
-      if (seenIds.has(chunk.id)) continue;
-      seenIds.add(chunk.id);
+      // The requested path is part of the citation. Different files can share a
+      // content-derived chunk id; only repeated paths were de-duplicated above.
       entries.push({ path: file.path, chunk, score: chunkScore(chunk, tokens) });
     }
   }
