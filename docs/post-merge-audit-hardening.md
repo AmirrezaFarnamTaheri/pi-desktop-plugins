@@ -1,0 +1,70 @@
+# Post-merge audit remediation register
+
+PR [#7](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/pull/7) follows PRs #3–#6. The target branch is `main`; this work is deliberately **not merged**. This register distinguishes implemented fixes from host-dependent limits and new product capabilities. It is not a security certification.
+
+## Defect crosswalk
+
+| ID | Finding | Implementation / evidence |
+| --- | --- | --- |
+| F01 | Trusting supplied browser origin | Read the live origin and target where supported, guard page writes against navigation, scope cookies to the captured origin, and refuse automatic retention/clearing if the host cannot establish target identity. Browser storage-state tests exercise mismatch and navigation cases. |
+| F02 | Cookie writes counted as successes without evidence | Interpret protocol results, retry only failed or unconfirmed cookies through page fallback, read back fallback writes, and count IndexedDB transactions only after completion. |
+| F03 | Shared browser storage state | Target-scoped armed state with expiry, validated origin, explicit cleanup on unload; fail closed when target identity is unavailable. |
+| F04 | Keypool size checked after allocation | Shared bounded reads reject oversized/non-regular files, use strict UTF-8 decoding, and read at most the configured byte limit plus the overflow sentinel. |
+| F05 | Backup validated only as JSON | Validate schema, provider, key array, credential field types, uniqueness and bounds before using or replacing backup; enumerate recoverable backup-only pools. |
+| F06 | Mutating Git actions described as read-only | Advisory command classifier treats branch/tag/remote mutations and dangerous output options as writes; conservative handling of ambiguous syntax. Not a shell sandbox. |
+| F07 | Short and quoted credential leaks | Shared privacy rules redact short assignments and escaped quoted JSON values; legacy memory prompt and mutation responses redact credential-like values; failure recall accepts only known error codes. |
+| F08 | Context Pack lacked aggregate limits | Asynchronous bounded file reads; path, total-byte, chunk, time and concurrency budgets; cooperative cancellation. |
+| F09 | Silent evidence omissions | Return per-file outcomes, selected and omitted chunks, skip reasons, partial status and source digest. |
+| F10 | Workspace boundary confused with confidentiality | Reject sensitive paths, including canonical targets, and strong credential-shaped content; report limitations instead of claiming arbitrary workspace contents are safe. Context Pack is a medium-risk tool. |
+| F11 | Incorrect UTF-8 provenance | Decode strictly, retain BOM and original bytes, report byte-accurate spans and SHA-256 source digest; reject malformed UTF-8. |
+| F12 | Lost concurrent memory writes | Exclusive cooperative locks around profile read/modify/write; provider pool mutation and credential assignment likewise serialized. Older network outcomes cannot overwrite a newer recorded outcome. |
+| F13 | Non-atomic user-profile writes | Shared same-directory exclusive temporary file, file fsync, atomic rename, directory fsync where supported; preserve previous valid backup when primary data is invalid. |
+| F14 | Idle cadence delayed a known reset | Known reset deadline is not multiplied or jittered; expired reset windows fall back to a normal polling interval. |
+| F15 | Local backoff capped server Retry-After | Preserve server minimum; enforce cooldown at the actual quota request boundary, including manual refresh; coalesce identical in-flight requests; avoid browser timer overflow. Keypool refuses issuance of known unavailable credentials and preserves explicit cooldowns. |
+
+The tests reside in each plugin's normal test directory and run via `npm test`; shared copies are checked by `npm run audit:plugins`. Regression tests are committed separately from fixes.
+
+## Additional implemented improvements
+
+- Persistence: canonical `shared/durable-file.cjs` with synchronized copies for independently installed profile and keypool plugins. Superagent refuses unreadable or invalid workflow state instead of initializing an empty workflow; genuine missing state still initializes.
+- Security: canonical `shared/privacy.cjs`; browser lifecycle cleanup and request-boundary checks; redacted legacy mutation results.
+- Retrieval: canonical `shared/lexical.cjs` for multilingual skill ranking, graph recall and Context Pack matching. Skill cache keyed by SHA-256 of all indexed documents. Symbol and file dependencies share the same source reads; symbol snapshots have a digest, and actual cycle members are distinguished from nodes blocked by cycles.
+- Scheduling and resource management: cooperative Context Pack cancellation and bounded concurrency; provider cooldown and request coalescing; keypool transaction locking, strict credential eligibility, and stale probe outcome rejection.
+- Host integration and diagnostics: workbench target lookup with restricted arguments; explicit skip, partial, recovery, cancellation and cooldown information. Existing independent plugin distribution remains intact.
+
+## Verification checkpoints
+
+- Initial defect reproduction: [run 48313417168](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48313417168) reproduced 13 failing assertions on a test-first revision.
+- Browser and initial fixes: [run 48315186489](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48315186489) passed Linux, Windows and Chromium integration.
+- Shared persistence/privacy and bounded retrieval: [run 48316580029](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48316580029) passed all three jobs.
+- Further runtime defect reproduction: [run 48317141281](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48317141281) reproduced seven further failing assertions across Superagent, quota, graph and keypool suites.
+- Runtime fixes: [run 48317442425](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48317442425) passed all three jobs.
+- Final lexical and legacy privacy regression tests: [run 48317921468](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48317921468) is the test-first revision; [run 48318017578](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48318017578) verifies its implementation. Consult the current PR head checks for final status.
+
+## Remaining architecture and expansion work
+
+The concrete F01–F15 remediation is implemented within the existing runtime contracts. The architecture and expansion proposals are broader than these defects; do not mark them wholly complete based solely on a passing unit suite.
+
+| Track | Delivered in this PR | Further acceptance work |
+| --- | --- | --- |
+| A01 – persistence consolidation | Shared bounded reads, durable writes and cooperative locks; keypool and profile adoption; state schema protection | Native-host transactional state API, lock recovery with fencing, fully serialized migration/recovery across independent processes and crash-injection testing |
+| A02 – security consolidation | Shared privacy rules, common confirmation patterns and conservative read/write boundaries | Capability-specific host authorization, robust shell parsing, privacy threat model and platform-specific boundary tests |
+| A03 – host lifecycle / scheduling / diagnostics | Target-scoped cleanup, cancellation, cooldowns and structured diagnostics | Native Pi Desktop capability matrix and live multi-target testing, common lifecycle/diagnostic contracts, persistent scheduler and restart-safe cooldown state |
+| A04 – retrieval consolidation | Common Unicode normalization, content-addressed snapshots and stronger cache identity | Benchmark corpus, parser accuracy metrics, bounded incremental indexing and cross-plugin retrieval evaluation |
+| E01 – repository intelligence | Consistent dependency/symbol source capture, lexical recall, cycle/blocked distinction, bounded source evidence | Optional parser-backed cross-language symbol resolution and incremental index with accuracy/performance benchmarks |
+| E02 – governed memory | Redaction, bounded reads, lock-protected mutations and safe response rendering | Versioned provenance/retention metadata, explicit user review/deletion/export controls, migration and conflict-resolution UX |
+| E03 – skill evaluation | Multilingual lexical ranker and stronger content fingerprint; existing paired local skill trials retained | Real task-outcome evaluation datasets, held-out usage observations, model/cost/latency measurements and controlled promotion gates |
+| E04 – secure browser automation | Origin/target-scoped storage, validated cookie outcomes and cleanup | Native host verification of pinned target identity across navigation, permission UX, isolation for same-origin target switches and live browser integration coverage |
+| E05 – provider resource management | Correct Retry-After, cooldown enforcement, locking and stale probe protection | OS credential-vault integration where host support exists, persistent account-wide quota/cost budgets and telemetry; no unauthorized credential sharing or rate-limit bypass |
+| E06 – recoverable orchestration | Missing vs unreadable state discrimination and schema checks | Atomic host-side state commits, durable intent/outbox and idempotent worker dispatch, restart reconciliation and recovery/failure-injection scenarios |
+
+## Residual constraints
+
+- The native Pi Desktop host and its capabilities were not available for a direct end-to-end run. Workbench Chromium and HTTP integration are not a substitute for testing the native host. In particular, independent browser commands cannot guarantee an atomic navigation/target binding; automatic retention and clearing fail closed without verified target identity.
+- Cooperative file locks serialize participating writers, not external editors. An abandoned lock requires explicit operator recovery. Backup and rename behavior is tested with fault simulation, not a proof of durability under every filesystem, power loss, or process crash.
+- Path and content filtering are deliberately best-effort. The workspace itself is not a confidentiality boundary; unknown secret formats and concurrent filesystem changes cannot be ruled out.
+- Static graph and symbol extraction is heuristic. Source reads are internally consistent per file, not a globally atomic filesystem snapshot.
+- Quota cooldowns in the subscription monitor are process-local and keyed by the exact request identity. They do not prove provider-wide or cross-process rate-limit coordination.
+- Local Git cloning was blocked by the execution environment's DNS. Changes were published through the authenticated repository connector and exercised by remote CI; no native desktop tests or local clean-clone verification are claimed.
+
+**Release gate:** preserve the unmerged PR, require green checks on the final head, review security-sensitive changes, and verify native-host assumptions before treating the broader architecture and feature program as complete.
