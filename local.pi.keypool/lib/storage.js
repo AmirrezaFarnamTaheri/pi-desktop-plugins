@@ -219,10 +219,10 @@ function quarantineFile(file, date) {
  *
  * Returns `{ value, source, file, quarantined, backup, reason }`:
  *
- *   `source: "absent"`   — no file yet: an empty document, nothing to report.
+ *   `source: "absent"`   — no file or usable backup yet.
  *   `source: "file"`     — the pool file parsed.
- *   `source: "backup"`   — the pool file was corrupt, was quarantined, and the
- *                          `.bak` copy of the previous save was used instead.
+ *   `source: "backup"`   — a valid backup was used for a missing or corrupt
+ *                          primary; restoration is attempted without replacing the backup.
  *   `source: "empty"`    — the pool file was corrupt and there is no usable
  *                          `.bak`: an empty document, reported as such.
  *
@@ -231,42 +231,60 @@ function quarantineFile(file, date) {
  */
 function readJsonReported(file) {
   const raw = readTextFile(file);
+  let reason = null;
+  let quarantine = { path: null, error: null };
+  if (raw !== null) {
+    if (Buffer.byteLength(raw, "utf8") > MAX_FILE_BYTES) {
+      throw new Error(`${path.basename(file)} is larger than ${MAX_FILE_BYTES} bytes; refusing to load it.`);
+    }
+    try {
+      return { value: JSON.parse(raw), source: "file", file, quarantined: null, backup: null, reason: null };
+    } catch (cause) {
+      reason = cause instanceof Error ? cause.message : String(cause);
+    }
+    quarantine = quarantineFile(file);
+  }
+
+  const backup = backupPathFor(file);
+  let backupRaw = null;
+  try {
+    backupRaw = readTextFile(backup);
+  } catch {
+    /* an unreadable backup cannot be used */
+  }
+
+  if (backupRaw !== null && Buffer.byteLength(backupRaw, "utf8") <= MAX_FILE_BYTES) {
+    let value;
+    let valid = false;
+    try {
+      value = JSON.parse(backupRaw);
+      valid = true;
+    } catch {
+      /* the backup is corrupt too */
+    }
+    if (valid) {
+      let restoreError = null;
+      // Do not save over a primary that failed quarantine: writeJsonAtomic would
+      // back up the corrupt bytes over the good backup. A missing primary can be
+      // restored atomically without touching .bak.
+      if (!fs.existsSync(file)) {
+        try {
+          writeJsonAtomic(file, value);
+        } catch (error) {
+          restoreError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      stats.recoveries += 1;
+      return {
+        value, source: "backup", file, quarantined: quarantine.path, backup,
+        reason: reason || "primary file is missing", quarantineError: quarantine.error, restoreError,
+      };
+    }
+  }
+
   if (raw === null) {
     return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
   }
-  if (Buffer.byteLength(raw, "utf8") > MAX_FILE_BYTES) {
-    throw new Error(`${path.basename(file)} is larger than ${MAX_FILE_BYTES} bytes; refusing to load it.`);
-  }
-
-  let reason = null;
-  try {
-    return { value: JSON.parse(raw), source: "file", file, quarantined: null, backup: null, reason: null };
-  } catch (cause) {
-    reason = cause instanceof Error ? cause.message : String(cause);
-  }
-
-  const quarantine = quarantineFile(file);
-  const backup = backupPathFor(file);
-  const backupRaw = (() => {
-    try {
-      return readTextFile(backup);
-    } catch {
-      return null;
-    }
-  })();
-
-  if (backupRaw !== null) {
-    if (Buffer.byteLength(backupRaw, "utf8") <= MAX_FILE_BYTES) {
-      try {
-        const value = JSON.parse(backupRaw);
-        stats.recoveries += 1;
-        return { value, source: "backup", file, quarantined: quarantine.path, backup, reason, quarantineError: quarantine.error };
-      } catch {
-        /* the backup is corrupt too: fall through to an empty document */
-      }
-    }
-  }
-
   return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
 }
 
