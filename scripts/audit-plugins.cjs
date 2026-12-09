@@ -5,6 +5,11 @@ const path = require('node:path');
 
 const SHARED_TARGETS = [
   {
+    name: 'lexical.cjs',
+    canonical: 'shared/lexical.cjs',
+    copies: ['io.github.xideadev.skill-hub/src/lexical.cjs', 'local.pi.graph-dock/shared/lexical.cjs'],
+  },
+  {
     name: 'durable-file.cjs',
     canonical: 'shared/durable-file.cjs',
     copies: ['cn.star.user-profile/src/durable-file.cjs', 'local.pi.keypool/lib/durable-file.cjs'],

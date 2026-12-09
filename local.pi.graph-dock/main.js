@@ -27,6 +27,7 @@ const pathcite = require("./shared/pathcite.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { foldText } = require("./shared/lexical.cjs");
 const { sensitivePath: sensitiveContextPath, hasStrongSecret } = require("./shared/privacy.cjs");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
 
@@ -559,7 +560,7 @@ function readWorkspaceFile(file) {
 /** How many of the query's tokens this chunk mentions (heading included). */
 function chunkScore(chunk, tokens) {
   if (tokens.length === 0) return 0;
-  const haystack = `${chunk.heading || ""}\n${chunk.text}`.toLowerCase();
+  const haystack = foldText(`${chunk.heading || ""}\n${chunk.text}`);
   let score = 0;
   for (const token of tokens) if (haystack.includes(token)) score += 1;
   return score;

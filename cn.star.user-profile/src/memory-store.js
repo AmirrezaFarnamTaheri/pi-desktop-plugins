@@ -196,7 +196,7 @@ function fail(snap, error, extra) {
   return {
     success: false,
     error,
-    current_entries: snap.entries,
+    current_entries: snap.entries.map(entry => guard.redactSecrets(entry).text),
     usage: snap.usage,
     usageLabel: snap.usageLabel,
     target: snap.target,
@@ -207,7 +207,7 @@ function fail(snap, error, extra) {
 function ok(snap, extra) {
   return {
     success: true,
-    current_entries: snap.entries,
+    current_entries: snap.entries.map(entry => guard.redactSecrets(entry).text),
     usage: snap.usage,
     usageLabel: snap.usageLabel,
     target: snap.target,
@@ -323,7 +323,8 @@ function applyActionUnlocked(root, rawConfig, params) {
     // is a merge instruction, not an addition, and saying so is more useful than
     // letting the store fill up first. The length limit stays with the budget check
     // below so its message keeps naming the store it is about.
-    const verdict = admission.evaluate(next, entries);
+    const safeEntries = entries.map(entry => guard.redactSecrets(entry).text);
+    const verdict = admission.evaluate(next, safeEntries);
     if (!verdict.admit) return fail(before, verdict.reason);
     const proposed = serializeEntries(entries.concat([next]));
     const used = charCount(proposed);
@@ -331,7 +332,7 @@ function applyActionUnlocked(root, rawConfig, params) {
       // The store's limit is measured over serialized text, so the order is asked for
       // directly rather than through evaluate's own budget accounting: two different
       // measures of "full" would disagree and the advice would attach to neither.
-      const advice = admission.evictionAdvice(entries, {});
+      const advice = admission.evictionAdvice(safeEntries, {});
       return fail(
         before,
         `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. ${advice.suggestion}`,

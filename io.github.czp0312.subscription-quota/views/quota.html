@@ -1268,7 +1268,7 @@
             : Math.max(30, Number(snapshot && snapshot.refreshSeconds) || 300);
           pollTimer = setTimeout(() => {
             void load({ silent: true });
-          }, seconds * 1000);
+          }, Math.min(2_147_483_647, seconds * 1000));
         }
 
         async function load(options) {
