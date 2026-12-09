@@ -450,7 +450,7 @@ async function importStateOnce(rawState, deps, options) {
         notes: [...notes, "origin guard refused the import"] };
     }
     if (state.origin !== pageOrigin || (settings.pageOrigin && settings.pageOrigin !== pageOrigin)) {
-      return { ok: false, error: "The attached page is not the expected state origin. Open that origin first and retry.",
+      return { ok: false, error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first and retry.`,
         notes: [...notes, "origin guard refused the import"] };
     }
   }
