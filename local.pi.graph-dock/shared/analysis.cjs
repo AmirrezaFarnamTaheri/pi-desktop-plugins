@@ -33,6 +33,32 @@ function edgeConfidence(kind) {
   return label;
 }
 
+/*
+ * Documentation evidence is not import evidence.
+ *
+ * A resolved citation from a README to `src/net/retry.rs` is real evidence that a
+ * reader of this codebase would follow, which is why the graph carries it. But it
+ * is not a dependency: nothing loads that file at runtime because a document
+ * mentions it. So every analysis in this module — godNodes, communities, cycles,
+ * levels, confidenceSummary — deliberately filters citation edges and
+ * documentation nodes out, and reports about imports only. The graph still holds the edges;
+ * `main.js` reports the citation totals separately so nothing is lost.
+ */
+function isDocumentationNode(node) {
+  return Boolean(node && node.docs === true);
+}
+
+function isDocumentationEdge(edge) {
+  return Boolean(edge && edge.kind === "citation");
+}
+
+/** Node ids that are source files: documentation is not a code module. */
+function codeIds(nodes) {
+  const docs = new Set();
+  for (const node of nodes || []) if (isDocumentationNode(node)) docs.add(node.id);
+  return nodeIds(nodes).filter((id) => !docs.has(id));
+}
+
 function isTypeOnly(id) {
   return TYPE_ONLY.test(String(id || ""));
 }
@@ -64,13 +90,16 @@ function nodeIds(nodes) {
  */
 function godNodes(nodes, edges, options) {
   const limit = positiveInt(options && options.limit, 10);
-  const ids = new Set(nodeIds(nodes));
+  // A README that cites twenty files is not an architectural hub: doc nodes and
+  // their citation edges are left out of the degree ranking.
+  const ids = new Set(codeIds(nodes));
   const inDegree = new Map();
   const outDegree = new Map();
   for (const edge of edges || []) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!ids.has(edge.from) || !ids.has(edge.to)) continue;
     if (edge.from === edge.to) continue;
+    if (isDocumentationEdge(edge)) continue;
     // An edge touching a test or type-only file says "the tests use this", not
     // "the architecture depends on this", so it does not count toward degree.
     if (isTestNode(edge.from) || isTestNode(edge.to)) continue;
@@ -102,7 +131,7 @@ function godNodes(nodes, edges, options) {
 function communities(nodes, edges, options) {
   const resolution = positiveNumber(options && options.resolution, 1);
   const maxPasses = positiveInt(options && options.maxPasses, 20);
-  const ids = nodeIds(nodes);
+  const ids = codeIds(nodes);
   if (ids.length === 0) return { assignments: {}, count: 0, modularity: 0 };
 
   const present = new Set(ids);
@@ -112,6 +141,9 @@ function communities(nodes, edges, options) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (edge.from === edge.to) continue;
     if (!present.has(edge.from) || !present.has(edge.to)) continue;
+    // Two documents that cite each other are not a module; citation edges are
+    // not import evidence, so they do not join two things into a community.
+    if (isDocumentationEdge(edge)) continue;
     const key = edge.from < edge.to ? `${edge.from}\u0000${edge.to}` : `${edge.to}\u0000${edge.from}`;
     pairWeight.set(key, (pairWeight.get(key) || 0) + 1);
   }
@@ -228,7 +260,7 @@ function communities(nodes, edges, options) {
  */
 function cycles(nodes, edges, options) {
   const limit = positiveInt(options && options.limit, 50);
-  const ids = nodeIds(nodes);
+  const ids = codeIds(nodes);
   const present = new Set(ids);
   const adjacency = new Map(ids.map((id) => [id, []]));
   const selfLoops = new Set();
@@ -236,6 +268,8 @@ function cycles(nodes, edges, options) {
   for (const edge of edges || []) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!present.has(edge.from) || !present.has(edge.to)) continue;
+    // A doc citing code is not a cycle; only import evidence closes one.
+    if (isDocumentationEdge(edge)) continue;
     if (edge.from === edge.to) selfLoops.add(edge.from);
     else adjacency.get(edge.from).push(edge.to);
   }
@@ -319,7 +353,7 @@ function cycles(nodes, edges, options) {
  * rather than throwing.
  */
 function levels(graph) {
-  const ids = nodeIds(graph && graph.nodes);
+  const ids = codeIds(graph && graph.nodes);
   const present = new Set(ids);
   const dependents = new Map(ids.map((id) => [id, []]));
   const outCount = new Map(ids.map((id) => [id, 0]));
@@ -329,6 +363,9 @@ function levels(graph) {
   for (const edge of (graph && graph.edges) || []) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!present.has(edge.from) || !present.has(edge.to)) continue;
+    // A document has no place in a layering of code imports: a README parked
+    // above everything it cites is not a deeper module.
+    if (isDocumentationEdge(edge)) continue;
     const key = `${edge.from}\u0000${edge.to}`;
     if (pairs.has(key)) continue;
     pairs.add(key);
@@ -384,6 +421,10 @@ function levels(graph) {
 function confidenceSummary(edges) {
   const summary = { EXTRACTED: 0, INFERRED: 0, AMBIGUOUS: 0 };
   for (const edge of edges || []) {
+    // The panel labels this line "how sure is this" about the import graph, so a
+    // citation edge's own confidence is not counted here; `main.js` reports the
+    // documentation totals separately.
+    if (isDocumentationEdge(edge)) continue;
     const label = edge && edge.confidence;
     if (label && Object.prototype.hasOwnProperty.call(summary, label)) summary[label] += 1;
   }
@@ -412,4 +453,7 @@ module.exports = {
   cycles,
   levels,
   confidenceSummary,
+  isDocumentationNode,
+  isDocumentationEdge,
+  codeIds,
 };
