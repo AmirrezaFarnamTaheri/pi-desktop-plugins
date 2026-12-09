@@ -302,3 +302,10 @@ test("pool normalization keeps only pins that point at a live key", () => {
   );
   assert.deepEqual(pool.affinity, { s1: "k1" });
 });
+
+test("committed routing without a proven pin refuses rather than scoring another account", () => {
+  const document = accounts.normalizeDocument({ accounts: [account("a1")] }, "openai");
+  const result = accounts.selectAccount(document, { now: T0, sessionId: "unknown", committed: true });
+  assert.equal(result.account, null);
+  assert.equal(result.reason, "deny_no_midstream_rotate");
+});

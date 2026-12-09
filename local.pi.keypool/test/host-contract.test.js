@@ -203,6 +203,8 @@ test("keys stranded under the old derived id move to the card that is served", (
   const stranded = pool.emptyPool(derivedId);
   pool.addKey(stranded, { label: "key 1", secret: "sk-live-first-key-aaaa" }, Date.now());
   pool.addKey(stranded, { label: "key 2", secret: "sk-live-second-key-bbbb" }, Date.now());
+  const migrationTime = Date.now();
+  pool.noteResult(stranded, "k1", { ok: false, status: 429, retryAfterMs: 600_000, quota: { remainingRequests: 0, resetAt: migrationTime + 900_000 } }, migrationTime);
   fs.writeFileSync(strandedAt, JSON.stringify(stranded, null, 2), "utf8");
 
   presets.setSynced([
@@ -225,6 +227,9 @@ test("keys stranded under the old derived id move to the card that is served", (
   const survivor = JSON.parse(fs.readFileSync(path.join(dataDir, "openrouter.json"), "utf8"));
   assert.equal(survivor.keys.length, 2);
   assert.equal(survivor.keys[0].label, "key 1", "labels survive the move");
+  assert.ok(survivor.keys[0].cooldownUntil >= migrationTime + 600_000, "migration preserves server cooldown");
+  assert.equal(survivor.keys[0].quota.remainingRequests, 0);
+  assert.equal(survivor.keys[0].quota.resetAt, migrationTime + 900_000);
   assert.equal(fs.existsSync(strandedAt), false, "the unreachable file is gone");
 
   // Idempotent: nothing left to adopt, and no throw.
@@ -246,4 +251,19 @@ test("connection state is unknown — not falsely negative — when it cannot be
 
   const status = await tools.get("keypool_status").execute({ providerId: "openai" });
   assert.equal(status.providers[0].connected, null);
+});
+
+test("a committed response must have a proven affinity and cannot borrow another session's key", async () => {
+  const providerId = "mistral";
+  await plugin.onPanelInvoke("keypool.addKey", { providerId, label: "first", secret: "fixture-first-credential" });
+  await plugin.onPanelInvoke("keypool.addKey", { providerId, label: "second", secret: "fixture-second-credential" });
+  const a = plugin.__internals.assignKey(providerId, { sessionId: "session-a" });
+  const b = plugin.__internals.assignKey(providerId, { sessionId: "session-b" });
+  assert.notEqual(a.key.id, b.key.id);
+  assert.equal(plugin.__internals.assignKey(providerId, { sessionId: "session-a", committed: true }).key.id, a.key.id);
+  assert.throws(() => plugin.__internals.assignKey(providerId, { sessionId: "unknown", committed: true }), /session|affinity|response/i);
+  assert.throws(() => plugin.__internals.assignKey(providerId, { committed: true }), /session|affinity|response/i);
+  const updated = await plugin.onPanelInvoke("keypool.updateKey", { providerId, keyId: a.key.id, patch: { secret: "fixture-replacement-credential" } });
+  assert.equal(updated.ok, true);
+  assert.throws(() => plugin.__internals.assignKey(providerId, { sessionId: "session-a", committed: true }), /session|affinity|response/i);
 });
