@@ -62,14 +62,38 @@ score = salience · exp(−λ · ageDays)
 
 **没有任何东西会自动被删除。** 这两个函数只回答「谁该先走」，删不删、合并成什么，由调用方决定。
 
-`admission.evaluate` 只在「超预算」这一种结果上附加 `candidates`（最多 5 条，各带 `id`、`score`、一句 `reason`）和 `suggestion`（点名第一条）；没有可淘汰的条目时直接说没有，不编造候选。其它判定（太短、`NO_INGEST`、重复、近似重复、通过）一字未变。
+`admission.evaluate` 只在「超预算」这一种结果上附加 `candidates`（最多 5 条，各带 `id`、`score`、一句 `reason`）和 `suggestion`（点名第一条）；没有可淘汰的条目时直接说没有，不编造候选。其它判定（太短、`NO_INGEST`、重复、近似重复、通过）一字未变；`evaluate` 一共只多了下面那一节讲的「并入近似重复簇」。
 
 注意：`USER.md` / `MEMORY.md` 目前不存**每条**的时间戳，所以插件自己的写入路径传的仍是纯字符串——此时诚实的答案是「暂时没有可淘汰的」。保留元数据的调用方（条目传 `{ id, text, createdAt, accessCount, … }`，或把 `options.now` 固定成某个时间）才能拿到有意义的顺序。
+
+## 近似重复聚类（adaptive eps）
+
+固定 0.8 的成对阈值（pairwise）有两个盲点。第一，它看不见**链**：三条各 0.75 相似、彼此都不过线的条目永远合不起来，因为没有任何**一对**越线。第二，它不随 store 变：同一件事写长写短，0.8 的含义就不一样了。
+
+`adaptiveEpsilon(texts, options)` 把半径从数据里推出来（思路取自 `ai-memory`（MIT）的 `cold_cluster.rs`：`adaptive_eps` / `dbscan`；JS 重写，未复制代码）：
+
+1. 算每条条目到它第 k 近邻的距离（默认 `k = min(3, n-1)`，条目太少时有保护）；
+2. 这些距离排序成一条曲线，取「拐点」——离首尾连线最远的那一点（标准肘部法）；
+3. 结果夹进 `[minEps, maxEps]`，默认 `0.15` / `0.35`，都是**距离**：`0.2` 正好等于今天的「≥ 0.8 相似」，所以窗口跨在旧行为两侧。
+
+返回 `{ eps, k, kneeIndex, samples }`，数字可审计：`samples` 就是拐点所依据的那条曲线。只有一条条目时没有曲线，`eps` 取中性值 `0.2`，`kneeIndex` 为 `-1`。
+
+`clusterEntries(entries, options)` 在这个 eps 上做单链接（single-linkage）聚类，用的就是 `admission.similarity`。故意选单链接：a~b~c 这种传递链正是成对判定漏掉的情况。成对计算有上限（默认 400 条，`400·399/2` 次比较），超了就返回 `truncated: true` 并报告 `total` / `considered`，不会偷偷抽样；单例也保留在 `clusters` 里，下标不缺项。
+
+`admission.evaluate` 因此多了一种否决（也只有这一种）：
+
+```
+merges a cluster of 3 near-identical entries (indices 1, 2, 3: "User prefers TypeScript for all…", …); replace one of them instead of adding a fourth
+```
+
+触发条件：store 至少 3 条（`minStore`）、簇至少 3 个成员（`minSize`）、候选与簇中某条达到 `1 - eps` 相似，并且它没有被前面固定 0.8 的成对判定先拦下。这条检查排在所有既有判定**之后**，所以旧理由一字未变（`tests/admission.test.js` 逐字断言），预算不足时给出的候选顺序也照旧。`options.cluster = false` 可关闭；`options.cluster.{k,minEps,maxEps,minSize,minStore,maxEntries,eps}` 可覆盖。
+
+**诚实的边界**：阈值是从这家 store 推出来的，不是固定的，也不是「学」出来的。store 里没有结构时（各条目的 k 近邻距离都差不多大），曲线是平的，拐点落在 0 号样本上，夹紧后得到上限 `0.35`——也就是最宽的那个半径；这条路径会让 0.65–0.8 相似、且已经成簇的候选被拦下，这是刻意的（否则这条检查永远不可能比 0.8 更早发现问题）。store 超过 400 条时只保留成对判定。整个过程只看文本，不编造时间戳之类的元数据（`USER.md` / `MEMORY.md` 本来也只有文本），无新依赖，也没有自己的时钟。
 
 ## 单测
 
 ```bash
-node --test tests/admission.test.js tests/retention.test.js
+node --test tests/admission.test.js tests/retention.test.js tests/cluster.test.js
 ```
 
 ## P0 未做
