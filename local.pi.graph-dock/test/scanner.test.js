@@ -186,3 +186,31 @@ test("panel graph requests cannot select a different workspace root", async () =
     fs.rmSync(other, { recursive: true, force: true });
   }
 });
+
+test("ordinary excluded implementation directories do not falsely mark an otherwise complete scan as partial", () => {
+  const root = fixture();
+  try {
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), "fixture");
+    const graph = buildGraph(root);
+    assert.equal(graph.partial, false);
+    assert.equal(graph.scanDiagnostics.pathSkipped, 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("reveal refuses an alias that points outside the verified workspace", async () => {
+  const root = fixture(), other = fixture();
+  const old = globalThis.pi;
+  const revealed = [];
+  globalThis.pi = { workspace: { get: async () => ({ path: root }) }, fs: { reveal: async file => revealed.push(file) } };
+  try {
+    fs.symlinkSync(other, path.join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const result = await require("../main").onPanelInvoke("graph.reveal", { root, path: "alias/README.md" });
+    assert.equal(result.ok, false);
+    assert.equal(revealed.length, 0);
+  } finally {
+    globalThis.pi = old;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});

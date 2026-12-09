@@ -355,3 +355,22 @@ it("inspection never silently treats unreadable content as an empty governed sto
   assert.equal(view.success, false);
   assert.match(view.error, /read/i);
 });
+
+it("a failed metadata publication does not misreport an already committed markdown mutation", () => {
+  const root = makeTempDir("profile-metadata-fault-");
+  const cfg = store.saveConfig(root, {});
+  const rename = fs.renameSync;
+  const file = store.fileFor(root, "memory");
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === file + ".meta.json") throw new Error("metadata publication failure");
+      return rename(from, to);
+    };
+    const result = store.applyAction(root, cfg, { target: "memory", action: "add", content: "Uses durable checkpoint files." });
+    assert.equal(result.success, true);
+    assert.match(result.metadataWarning, /metadata could not be committed/i);
+    assert.equal(result.metadataStatus, "missing");
+    assert.equal(result.records[0].source, "legacy-unverified");
+    assert.match(fs.readFileSync(file, "utf8"), /durable checkpoint/);
+  } finally { fs.renameSync = rename; }
+});

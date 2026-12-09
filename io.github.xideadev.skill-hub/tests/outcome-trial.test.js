@@ -70,3 +70,12 @@ test("small samples and a zero measured effect cannot support a promotion", () =
   assert.equal(planned.ok, true);
   assert.equal(evaluate({ plan: planned.plan, planDigest: planned.plan.planDigest, observations: input.observations.filter(row => cases.some(item => item.id === row.caseId)) }).eligibleForReview, false);
 });
+
+test("one evidence digest cannot be reused as independent evidence for multiple task arms", () => {
+  const input = fixture();
+  input.observations[1].evidenceDigest = input.observations[0].evidenceDigest;
+  const result = evaluate(input);
+  assert.equal(result.verdict, "Inconclusive");
+  assert.equal(result.eligibleForReview, false);
+  assert.match(result.reason, /evidence/i);
+});

@@ -100,3 +100,10 @@ it("protects common environment, key and credential files", () => {
   }
   assert.equal(decide("cat .env.example", { mode: "observe" }).block, false);
 });
+
+it("credential policy includes file-reading commands beyond cat and grep", () => {
+  for (const command of ["sort .env", "wc credentials.json", "uniq secrets.json", "ls .env"]) {
+    assert.equal(decide(command, { mode: "deny" }).block, true, command);
+  }
+  assert.equal(decide("wc README.md", { mode: "deny" }).block, false);
+});
