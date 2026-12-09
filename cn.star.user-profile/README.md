@@ -99,3 +99,25 @@ node --test tests/admission.test.js tests/retention.test.js tests/cluster.test.j
 ## P0 未做
 
 面板、从 Hermes 导入、项目级 MEMORY.md、超限 toast、nudge 计数。见 `PLAN.md`。
+
+## Governed memory and local owner controls
+
+Markdown remains authoritative. Managed writes publish revision-bound metadata
+with stable entry IDs, local write timestamps and replacement links. Manual edits
+invalidate metadata; legacy timestamps are unknown, not invented. Inspect returns
+redacted current entries. Exact ID plus expected revision is preferred for
+mutations; the displayed redacted representation can also be used as a unique
+legacy substring selector. No history of deleted fact contents is added.
+
+From the repository root:
+
+```text
+node cn.star.user-profile/src/profilectl.cjs inspect memory
+node cn.star.user-profile/src/profilectl.cjs export
+node cn.star.user-profile/src/profilectl.cjs remove memory ENTRY_ID REVISION
+```
+
+Export writes best-effort redacted current records to stdout. Remove checks the
+exact revision even when injection is disabled. Markdown and metadata are not a
+single atomic transaction. Native review UI, actual access/feedback telemetry,
+and project-scoped storage remain separate work.

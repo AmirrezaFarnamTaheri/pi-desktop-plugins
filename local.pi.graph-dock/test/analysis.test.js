@@ -258,3 +258,27 @@ test("graphData carries analysis alongside the file graph", async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("levels distinguishes cyclic components from upstream nodes blocked by cycles", () => {
+  const result = analysis.levels({
+    nodes: nodesOf(["a.js", "b.js", "upstream.js", "leaf.js"]),
+    edges: [link("a.js", "b.js"), link("b.js", "a.js"), link("upstream.js", "a.js")],
+  });
+  assert.deepEqual(result.cycleMembers, ["a.js", "b.js"]);
+  assert.deepEqual(result.blockedByCycles, ["upstream.js"]);
+  assert.equal(result.levels.get("leaf.js"), 0);
+});
+
+test("symbol capture is taken from the same source reads as file dependencies", () => {
+  const root = fixture();
+  try {
+    const graph = __internals.buildGraph(root, { captureSymbols: true });
+    const entries = graph.symbolSources;
+    assert.ok(Array.isArray(entries));
+    assert.ok(entries.some(entry => entry.id === "src/app.ts" && entry.source.includes("./run")));
+    assert.ok(graph.edges.some(edge => edge.from === "src/app.ts" && edge.to === "src/run.ts"));
+    fs.writeFileSync(path.join(root, "src/app.ts"), "export const changed = true;\n");
+    assert.ok(entries.find(entry => entry.id === "src/app.ts").source.includes("./run"));
+    assert.equal(__internals.buildGraph(root).symbolSources, undefined, "ordinary panel scans retain no source bodies");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

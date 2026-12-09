@@ -519,3 +519,38 @@ test("a space-separated paste splits too, because a key never contains a space",
   // One key, wrapped in padding, stays one key.
   assert.deepEqual(pool.parseKeyBatch("  sk-only-one  ").secrets, ["sk-only-one"]);
 });
+
+test("a server cooldown longer than the local backoff cap is preserved", () => {
+  const value = poolWithKeys(1);
+  pool.noteResult(value, "k1", { ok: false, status: 429, retryAfterMs: 36_000_000 }, T0);
+  assert.ok(value.keys[0].cooldownUntil >= T0 + 36_000_000);
+});
+
+test("re-adopting a duplicate credential preserves stricter eligibility without double-counting", () => {
+  const target = poolWithKeys(1);
+  const old = poolWithKeys(1);
+  pool.noteAssign(old, "k1", T0);
+  pool.noteResult(old, "k1", { ok: false, status: 429, retryAfterMs: 120_000, quota: { remainingRequests: 0, resetAt: T0 + 300_000 } }, T0);
+  old.keys[0].enabled = false;
+  const first = pool.adoptKey(target, old.keys[0], T0);
+  const second = pool.adoptKey(target, old.keys[0], T0);
+  assert.deepEqual(first, { added: false, changed: true });
+  assert.deepEqual(second, { added: false, changed: false });
+  assert.equal(target.keys.length, 1);
+  assert.equal(target.keys[0].assignedCount, 1);
+  assert.equal(target.keys[0].enabled, false);
+  assert.ok(target.keys[0].cooldownUntil >= T0 + 300_000);
+  assert.equal(target.keys[0].quota.remainingRequests, 0);
+});
+
+test("resubmitting the same credential is not a new identity or a cooldown reset", () => {
+  const target = poolWithKeys(1);
+  target.affinity = { session: "k1" };
+  pool.noteResult(target, "k1", { ok: false, status: 429, retryAfterMs: 120_000 }, T0);
+  const previous = target.keys[0].cooldownUntil;
+  pool.updateKey(target, "k1", { secret: target.keys[0].secret }, T0 + 1);
+  assert.equal(target.keys[0].cooldownUntil, previous);
+  assert.equal(target.affinity.session, "k1");
+  pool.removeKey(target, "k1");
+  assert.deepEqual(target.affinity, {});
+});

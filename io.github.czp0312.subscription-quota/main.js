@@ -14,7 +14,32 @@ const os = require("node:os");
 const path = require("node:path");
 const { createAuth } = require("./lib/oauth");
 const { recommendAccounts } = require("./lib/recommendations");
-const { nextDelayMs } = require("./lib/refresh-policy.cjs");
+const { nextDelayMs, backoffDelayMs } = require("./lib/refresh-policy.cjs");
+const crypto = require("node:crypto");
+const { createCooldownLedger } = require("./lib/cooldown-ledger.cjs");
+
+// Only digests and deadlines are retained; credentials never become map keys or diagnostics.
+const cooldowns = new Map();
+const pendingRequests = new Map();
+const MAX_TRACKED_REQUESTS = 1024;
+function requestDigest(request) {
+  const headers = Object.entries(request.headers || {}).map(([key, value]) => [key.toLowerCase(), String(value)]).sort((a, b) => a[0].localeCompare(b[0]));
+  return crypto.createHash("sha256").update(JSON.stringify([request.url, request.method, headers, request.body ?? null])).digest("hex");
+}
+function retryAfterMs(headers, now) {
+  const item = Object.entries(headers || {}).find(([name]) => name.toLowerCase() === "retry-after");
+  const value = item && String(item[1]).trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const ms = Number(value) * 1000;
+    return Number.isFinite(ms) ? Math.min(ms, Number.MAX_SAFE_INTEGER - now) : null;
+  }
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? Math.max(0, time - now) : null;
+}
+function cooldownError(retryAt, status = 429) {
+  return Object.assign(new Error("Provider cooldown is active; retry after the server deadline."), { code: "HTTP_ERROR", status, retryAt });
+}
 
 const REQUEST_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 60_000;
@@ -161,19 +186,52 @@ async function httpJson(url, headers, init) {
       request.headers = { ...(headers || {}), "content-type": "application/json" };
     }
   }
-  let response;
-  try {
-    response = await pi.net.fetch(request);
-  } catch {
-    throw Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
+  const digest = requestDigest(request);
+  let ledger = null;
+  if (typeof pi?.plugin?.getDataPath === "function") {
+    const dir = await pi.plugin.getDataPath();
+    if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new Error("Quota cooldown ledger location is invalid.");
+    ledger = createCooldownLedger(path.join(dir, "quota-cooldowns.json"));
   }
-  let data = null;
-  try {
-    data = JSON.parse(response.bodyText);
-  } catch {
-    data = null;
+  // Scope process-local state by the private data directory; the file contains
+  // only bounded request digests, statuses and deadlines.
+  const key = JSON.stringify([ledger?.file ?? null, digest]);
+  const now = Date.now();
+  for (const [id, entry] of cooldowns) if (entry.retryAt <= now) cooldowns.delete(id);
+  const persisted = ledger?.lookup(digest, now);
+  const local = cooldowns.get(key);
+  const cooling = persisted && (!local || persisted.retryAt > local.retryAt) ? persisted : local;
+  if (cooling) throw cooldownError(cooling.retryAt, cooling.status);
+  if (pendingRequests.has(key)) return pendingRequests.get(key);
+  if (cooldowns.size + pendingRequests.size >= MAX_TRACKED_REQUESTS) {
+    throw Object.assign(new Error("Quota request capacity reached; retry later."), { code: "BUSY" });
   }
-  return { status: response.status, data, bodyText: response.bodyText ?? "" };
+  const task = (async () => {
+    let response;
+    try {
+      response = await pi.net.fetch(request);
+    } catch {
+      throw Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
+    }
+    let retryAt;
+    const hint = retryAfterMs(response.headers, Date.now());
+    if (response.status === 429 || (response.status === 503 && hint !== null)) {
+      retryAt = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + backoffDelayMs(0, undefined, hint));
+      cooldowns.set(key, { retryAt, status: response.status });
+      if (ledger) {
+        try { ledger.record(digest, { retryAt, status: response.status }, Date.now()); }
+        catch {
+          throw Object.assign(new Error("Quota cooldown ledger could not be saved; polling remains blocked in this process."), { code: "COOLDOWN_STORE", retryAt, status: response.status });
+        }
+      }
+    }
+    let data = null;
+    try { data = JSON.parse(response.bodyText); } catch { data = null; }
+    return { status: response.status, data, bodyText: response.bodyText ?? "", retryAt };
+  })();
+  pendingRequests.set(key, task);
+  try { return await task; }
+  finally { if (pendingRequests.get(key) === task) pendingRequests.delete(key); }
 }
 
 function friendlyHttpError(label, status, bodyText) {
@@ -195,6 +253,8 @@ function errorMessage(error) {
 function httpError(label, response) {
   return Object.assign(new Error(friendlyHttpError(label, response.status, response.bodyText)), {
     code: "HTTP_ERROR",
+    status: response.status,
+    retryAt: response.retryAt,
   });
 }
 
@@ -1018,6 +1078,7 @@ function errorAccount(vendor, error) {
     status: "error",
     windows: [],
     error: errorMessage(error),
+    ...(Number.isFinite(error?.retryAt) ? { retryAt: error.retryAt } : {}),
   };
 }
 
@@ -1031,7 +1092,16 @@ function refreshPlanFor(accounts, now, refreshSeconds) {
   const baseIntervalMs = Math.max(MIN_REFRESH_SECONDS, num(refreshSeconds) ?? 0) * 1000;
   let plan = null;
   for (const account of Array.isArray(accounts) ? accounts : []) {
-    if (!Array.isArray(account?.windows) || !account.windows.length) continue;
+    if (Number.isFinite(account?.retryAt) && account.retryAt > now) {
+      const candidate = { delayMs: account.retryAt - now, reason: "server-cooldown" };
+      if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
+      continue;
+    }
+    if (!Array.isArray(account?.windows) || !account.windows.length || !account.windows.some(w => w && (num(w.usedPercent) !== null || w.resetsAt))) {
+      const candidate = { delayMs: baseIntervalMs, reason: "base" };
+      if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
+      continue;
+    }
     let candidate;
     try {
       // `refresh-policy` caps the short interval by the base and keeps hostile
@@ -1042,7 +1112,7 @@ function refreshPlanFor(accounts, now, refreshSeconds) {
         { baseIntervalMs },
       );
     } catch {
-      continue;
+      candidate = { delayMs: baseIntervalMs, reason: "base" };
     }
     if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
   }
@@ -1192,4 +1262,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric };
+module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric, refreshPlanFor };

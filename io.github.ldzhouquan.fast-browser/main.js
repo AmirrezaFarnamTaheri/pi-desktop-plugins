@@ -35,6 +35,10 @@ const confirm = require("./lib/confirm.cjs");
 const storageDeps = () => ({
   evaluate: cdp.evaluate,
   cdp: (args) => pi.browser.cdp(args),
+  targetId: async () => {
+    const result = await pi.browser.cdp({ method: "Target.getTargetInfo", params: {} });
+    return result?.targetInfo?.targetId || null;
+  },
 });
 const manager = new RunManager();
 
@@ -377,7 +381,12 @@ async function onLoad() {
       // clear:true destroys what the page currently has stored, and a tool call has
       // no place to ask "are you sure", so the gate answers instead: the first
       // identical request arms the action, the second one performs it.
-      const decision = clear ? clearGate.request({ clear: true, state }) : null;
+      const deps = storageDeps();
+      const targetId = await storage.verifiedTarget(deps);
+      if ((clear || args?.keep === true) && !targetId) {
+        return { ok: false, error: "This host cannot verify the browser target. Clear and automatic reapplication are unavailable." };
+      }
+      const decision = clear ? clearGate.request({ clear: true, state, targetId }) : null;
       if (decision && decision.state !== "confirmed") {
         return {
           ok: true,
@@ -391,14 +400,18 @@ async function onLoad() {
             "before expiresAt to proceed; any other request does not confirm this one.",
         };
       }
-      const result = await storage.importState(state, storageDeps(), { clear });
+      const result = await storage.importState(state, deps, { clear, targetId });
       const outcome = decision ? { ...result, confirmed: true } : result;
       // A plain import also disarms anything left over from an earlier one.
       if (args?.keep !== true) {
-        storage.disarm();
+        if (targetId) storage.disarm(targetId);
         return outcome;
       }
-      return { ...outcome, reapply: storage.arm(state) };
+      if (!result.ok || result.partial) {
+        if (targetId) storage.disarm(targetId);
+        return { ...outcome, reapply: { armed: false, notes: ["Import was incomplete; automatic reapplication was not armed."] } };
+      }
+      return { ...outcome, reapply: storage.arm(state, targetId) };
     },
   });
   await pi.agent.registerTool({
@@ -428,6 +441,9 @@ async function onLoad() {
 }
 
 async function onUnload() {
+  storage.disarm();
+  clearGate.reset();
+  manager.stopWorker();
   for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import", "page_markdown"]) {
     try {
       await pi.agent.unregisterTool(tool);

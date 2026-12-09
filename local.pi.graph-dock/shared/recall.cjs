@@ -15,14 +15,12 @@
  */
 
 const EDGE_WEIGHT = { EXTRACTED: 1, INFERRED: 0.5, AMBIGUOUS: 0.25 };
+const { foldText, tokenize } = require("./lexical.cjs");
 const MIN_TOKEN = 3;
 const MAX_PATH = 4;
 
 function tokensOf(text) {
-  const raw = String(text || "")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .toLowerCase();
-  return [...new Set(raw.split(/[^a-z0-9]+/).filter((token) => token.length >= MIN_TOKEN))];
+  return [...new Set(tokenize(text, { minLength: MIN_TOKEN, stopwords: false }))];
 }
 
 function weightOf(edge) {
@@ -33,7 +31,7 @@ function weightOf(edge) {
 function seedNodes(graph, tokens) {
   const seeds = [];
   for (const node of graph.nodes || []) {
-    const haystack = `${node.id} ${node.name || ""}`.toLowerCase();
+    const haystack = foldText(`${node.id} ${node.name || ""}`);
     const hits = tokens.filter((token) => haystack.includes(token));
     if (hits.length === 0) continue;
     seeds.push({ id: node.id, score: hits.length });

@@ -95,7 +95,7 @@ test("the tool is registered, and the manifest advertises the same surface", asy
   try {
     const tool = await loadTool(root);
     assert.equal(tool.name, "context_pack");
-    assert.equal(tool.risk, "low");
+    assert.equal(tool.risk, "medium");
     assert.equal(typeof tool.execute, "function");
     assert.deepEqual(tool.schema.required, ["paths"]);
     assert.deepEqual(Object.keys(tool.schema.properties).sort(), ["budgetChars", "paths", "query"]);
@@ -401,4 +401,93 @@ test("an internal directory link retains its requested attribution", async () =>
   } finally {
     await settle(root);
   }
+});
+
+test("reports missing files when other files are successfully packed", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "missing.js"] });
+    assert.equal(result.ok, true);
+    assert.equal(result.truncated, true);
+    assert.ok(result.skippedFiles.some(entry => entry.path === "missing.js"));
+  } finally { await settle(root); }
+});
+
+test("rejects malformed UTF-8 rather than returning invalid byte spans", async () => {
+  const root = fixture();
+  try {
+    fs.writeFileSync(path.join(root, "bad.txt"), Buffer.from([0xff, 0xfe, 0x80]));
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["bad.txt"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("does not return sensitive workspace configuration", async () => {
+  const root = fixture();
+  try {
+    fs.writeFileSync(path.join(root, ".env"), "PASSWORD=synthetic-test-value");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: [".env"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("rejects requests exceeding the aggregate path limit", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: Array.from({length: 1000}, (_, i) => "missing-" + i + ".js").concat("src/app.js") });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /limit/i);
+  } finally { await settle(root); }
+});
+
+test("sensitive canonical targets cannot be read through an innocuous alias", async () => {
+  const root = fixture();
+  try {
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), "synthetic private config");
+    fs.symlinkSync(path.join(root, ".git"), path.join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["alias/config"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("valid UTF-8 BOM and multibyte offsets preserve exact original bytes", async () => {
+  const root = fixture();
+  try {
+    const source = "\uFEFFUnicode: café 🌿\r\n";
+    fs.writeFileSync(path.join(root, "unicode.txt"), source);
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["unicode.txt"] });
+    assert.equal(result.ok, true);
+    assert.equal(result.files[0].chunks[0].endByte, Buffer.byteLength(source));
+  } finally { await settle(root); }
+});
+
+test("supports cancellation before opening any workspace files", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js"] }, { signal: AbortSignal.abort() });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cancel/i);
+  } finally { await settle(root); }
+});
+
+test("reports per-file provenance including a source digest and budget omissions", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "notes/topics.md", "missing.js"], budgetChars: 40000 });
+    assert.equal(result.ok, true);
+    assert.equal(result.fileResults.length, 3);
+    const app = result.fileResults.find(entry => entry.path === "src/app.js");
+    assert.equal(app.sourceHash, require("node:crypto").createHash("sha256").update(APP, "utf8").digest("hex"));
+    assert.ok(app.included > 0);
+    assert.equal(result.fileResults.find(entry => entry.path === "missing.js").status, "skipped");
+  } finally { await settle(root); }
 });

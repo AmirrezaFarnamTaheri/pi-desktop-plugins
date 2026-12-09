@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const store = require("./skill-store.js");
 const learningStore = require("./learning-store.js");
 const prompts = require("./review-prompt.js");
@@ -81,18 +82,7 @@ function selectRankedSkills(skills, payload) {
     }));
     // Fingerprint every field the index and the ranker read: a body edit that
     // keeps the same length ("staging" -> "testing") must invalidate the cache.
-    const digest = (text) => {
-      let hash = 2166136261;
-      for (let i = 0; i < text.length; i += 1) {
-        hash ^= text.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-      }
-      return (hash >>> 0).toString(36);
-    };
-    const key = docs
-      .map((doc) => `${doc.id}:${digest([doc.name, doc.description, doc.body].join("\u0000"))}`)
-      .sort()
-      .join("|");
+    const key = crypto.createHash("sha256").update(JSON.stringify(docs)).digest("hex");
     const index = skillIndexCache.get(key, () => rank.buildIndex(docs));
     // The gate must judge the same text the ranker scored: pass name, description
     // and body through, not just the id (aliases like "resumable backfill" live in

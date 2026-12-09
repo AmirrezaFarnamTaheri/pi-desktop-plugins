@@ -345,7 +345,7 @@ function cycles(nodes, edges, options) {
  * only joins the queue when its last dependency has been peeled, so the level it
  * carries at that moment is final — a deep chain costs iterations, not stack.
  *
- * Cycle members are never peeled, because a cycle has no leaf. They are parked
+ * Cycle members and nodes depending on cycles are never peeled, because a cycle has no leaf. They are parked
  * one level above the highest acyclic level so they stay visible at the top of a
  * layered drawing, and named in `cycleMembers` so a caller can label them as
  * residual instead of as a depth. `maxLevel` is the acyclic maximum, so a cycle
@@ -396,7 +396,7 @@ function levels(graph) {
     }
   }
 
-  // A remaining out-degree is the only honest cycle test: a residual member can
+  // A remaining out-degree identifies residual nodes, not necessarily cycle membership: a residual member can
   // already hold a partial level from a dependency it did manage to peel, so its
   // value cannot be trusted as a real depth.
   const values = new Map();
@@ -414,7 +414,9 @@ function levels(graph) {
   const parked = acyclicMax + 1;
   for (const id of residual) values.set(id, parked);
 
-  return { levels: values, maxLevel: acyclicMax, cycleMembers: residual.sort() };
+  const cycleMembers = cycles(graph?.nodes, graph?.edges, { limit: Math.max(1, ids.length) }).components.flat().sort();
+  const cyclic = new Set(cycleMembers);
+  return { levels: values, maxLevel: acyclicMax, cycleMembers, blockedByCycles: residual.filter(id => !cyclic.has(id)).sort() };
 }
 
 /** Count edges per confidence label, for the panel's "how sure is this" line. */

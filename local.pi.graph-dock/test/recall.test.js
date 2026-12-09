@@ -40,3 +40,10 @@ test("walk stops when the next node adds nothing", () => {
   const adjacency = new Map([["a", [{ id: "b", weight: 1 }]], ["b", []]]);
   assert.deepEqual(walk(ranked, adjacency, 4), ["a", "b"]);
 });
+
+test("recall uses consistent Unicode and accent-folded lexical matching", () => {
+  const multilingual = { nodes: [{ id: "src/évaluation.js" }, { id: "src/分析报告.js" }, { id: "src/привет.js" }], edges: [] };
+  assert.deepEqual(recall(multilingual, "evaluation").seeds, ["src/évaluation.js"]);
+  assert.deepEqual(recall(multilingual, "分析报告").seeds, ["src/分析报告.js"]);
+  assert.deepEqual(recall(multilingual, "привет").seeds, ["src/привет.js"]);
+});

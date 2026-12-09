@@ -51,7 +51,7 @@ function createCompletionAdapter(env = process.env, fetchImpl = globalThis.fetch
   };
 }
 
-const CDP_METHODS = new Set(['Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'DOM.getBoxModel']);
+const CDP_METHODS = new Set(['Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'DOM.getBoxModel', 'Target.getTargetInfo']);
 function createBrowserAdapter({ enabled = false, loadPlaywright = () => require('playwright') } = {}) {
   let runtime;
   async function getRuntime() {
@@ -83,6 +83,7 @@ function createBrowserAdapter({ enabled = false, loadPlaywright = () => require(
     },
     async cdp({ method, params = {} } = {}) {
       if (!CDP_METHODS.has(method)) throw new Error('Unsupported CDP method: ' + method);
+      if (method === "Target.getTargetInfo" && Object.keys(params).length) throw new Error("Only the attached target can be inspected");
       const { cdp } = await getRuntime();
       return cdp.send(method, params);
     },

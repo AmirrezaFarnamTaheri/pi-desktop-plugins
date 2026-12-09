@@ -26,6 +26,9 @@ const chunker = require("./shared/chunk.cjs");
 const pathcite = require("./shared/pathcite.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
+const { foldText } = require("./shared/lexical.cjs");
+const { sensitivePath: sensitiveContextPath, hasStrongSecret } = require("./shared/privacy.cjs");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
 
 const CODE_EXTENSIONS = new Set([
@@ -48,39 +51,103 @@ const SKIP_DIRS = new Set([
 const MAX_FILES = 1500;
 const MAX_DEPTH = 8;
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+const MAX_SCAN_ENTRIES = 40000;
 const GIT_TIMEOUT_MS = 5_000;
 
 /* ------------------------------------------------------------------ scanning */
 
-function walk(root, limit) {
+function walk(root, limit, diagnostics) {
   const files = [];
   const stack = [{ dir: root, depth: 0 }];
-  while (stack.length > 0 && files.length < limit) {
+  let inspected = 0;
+  while (stack.length > 0 && files.length < limit && inspected < MAX_SCAN_ENTRIES) {
     const { dir, depth } = stack.pop();
-    let entries;
+    const entries = [];
+    let handle;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+      if (fs.realpathSync(dir) !== dir && dir !== root) { diagnostics.pathSkipped++; continue; }
+      handle = fs.opendirSync(dir);
+      while (inspected < MAX_SCAN_ENTRIES) {
+        const entry = handle.readSync();
+        if (!entry) break;
+        inspected++;
+        entries.push(entry);
+      }
+    } catch { diagnostics.directoryErrors++; continue; }
+    finally { if (handle) handle.closeSync(); }
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const dirs = [];
     for (const entry of entries) {
       if (files.length >= limit) break;
       const full = path.join(dir, entry.name);
+      // Known implementation directories are outside the ordinary graph scope.
+      // Do not confuse their expected exclusion with missing in-scope evidence.
+      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
+      if (sensitiveContextPath(path.relative(root, full))) { diagnostics.pathSkipped++; continue; }
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
-        if (depth >= MAX_DEPTH) continue;
-        stack.push({ dir: full, depth: depth + 1 });
+        if (entry.name.startsWith(".")) continue;
+        if (depth >= MAX_DEPTH) { diagnostics.depthSkipped++; continue; }
+        dirs.push({ dir: full, depth: depth + 1 });
         continue;
       }
       if (!entry.isFile()) continue;
       const ext = path.extname(entry.name).toLowerCase();
-      // Documentation is a node too: a README that names code is evidence of a
-      // dependency, so the file has to exist in the graph to be an endpoint.
-      if (!CODE_EXTENSIONS.has(ext) && !DOC_EXTENSIONS.has(ext)) continue;
-      files.push(full);
+      if (CODE_EXTENSIONS.has(ext) || DOC_EXTENSIONS.has(ext)) files.push(full);
     }
+    stack.push(...dirs.reverse());
   }
+  diagnostics.entryLimit = inspected >= MAX_SCAN_ENTRIES;
+  diagnostics.fileLimit = files.length >= limit;
   return files;
+}
+
+/** Bounded scan reader shared by source, docs and module configuration.
+ * The file descriptor is checked after opening; no partial source is parsed.
+ * This reduces races but cannot guarantee atomic containment against an
+ * adversarial concurrent filesystem replacement on every platform.
+ */
+function scanReader(root, diagnostics, maxInputBytes) {
+  return (file, maxBytes = MAX_READ_BYTES, optional = false) => {
+    let fd;
+    try {
+      const absolute = path.resolve(file);
+      if (!insideWorkspace(root, absolute) || sensitiveContextPath(path.relative(root, absolute))) {
+        diagnostics.pathSkipped++; return null;
+      }
+      const real = fs.realpathSync(absolute);
+      if (!insideWorkspace(root, real) || real !== absolute || sensitiveContextPath(path.relative(root, real))) {
+        diagnostics.pathSkipped++; return null;
+      }
+      fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) { diagnostics.pathSkipped++; return null; }
+      if (stat.size > maxBytes) { diagnostics.fileSizeSkipped++; return null; }
+      if (stat.size > maxInputBytes - diagnostics.inputBytes) { diagnostics.budgetSkipped++; return null; }
+      const buffer = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const n = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
+        if (!n) break;
+        offset += n;
+        diagnostics.inputBytes += n;
+      }
+      const after = fs.fstatSync(fd);
+      if (offset !== buffer.length || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
+        diagnostics.changedDuringRead++; return null;
+      }
+      let source;
+      try {
+        source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+        if (source.includes("\0")) throw new Error("Binary input");
+      } catch { diagnostics.invalidText++; return null; }
+      if (hasStrongSecret(source)) { diagnostics.credentialContent++; return null; }
+      return source;
+    } catch (error) {
+      if (!(optional && error?.code === "ENOENT")) diagnostics.readErrors++;
+      return null;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  };
 }
 
 /** Extract import specifiers from one file's head. */
@@ -154,16 +221,23 @@ function resolveSpecifier(fromFile, spec, index) {
  * project-relative id so the view never sees an absolute path.
  */
 function buildGraph(root, options) {
-  const limit = (options && options.maxFiles) || MAX_FILES;
-  root=path.resolve(root);
-  const absolute = walk(root, limit);
+  const bounded = (value, maximum) => Number.isSafeInteger(value) && value > 0 ? Math.min(value, maximum) : maximum;
+  const limit = bounded(options?.maxFiles, MAX_FILES);
+  root = fs.realpathSync(path.resolve(root));
+  const scanDiagnostics = { inputBytes: 0, pathSkipped: 0, directoryErrors: 0, depthSkipped: 0, entryLimit: false, fileLimit: false, fileSizeSkipped: 0, budgetSkipped: 0, changedDuringRead: 0, invalidText: 0, credentialContent: 0, readErrors: 0 };
+  const readSource = scanReader(root, scanDiagnostics, bounded(options?.maxInputBytes, MAX_SCAN_BYTES));
+  const absolute = walk(root, limit, scanDiagnostics);
   const nodes = [];
   const byPath = new Map();
+  const symbolSources = options?.captureSymbols ? [] : null;
+  let symbolPartial = absolute.length >= limit;
   for (const file of absolute) {
     let stat;
     try {
-      stat = fs.statSync(file);
+      stat = fs.lstatSync(file);
+      if (!stat.isFile()) { scanDiagnostics.pathSkipped++; continue; }
     } catch {
+      scanDiagnostics.readErrors++;
       continue;
     }
     const id = path.relative(root, file).split(path.sep).join("/");
@@ -186,7 +260,7 @@ function buildGraph(root, options) {
     byPath.set(file, node);
   }
 
-  const index = languages.context(root,byPath);
+  const index = languages.context(root, byPath, (file) => readSource(file, 64 * 1024, true));
   const edges = [];
   let external = 0, unresolved = 0, unreadable = 0, truncatedFiles=0;
   const unsupportedLanguages=new Set();
@@ -195,19 +269,16 @@ function buildGraph(root, options) {
     if (node.docs) continue;
     const file = path.join(root, node.id);
     if (!languages.supported.has(node.ext)) {unsupportedLanguages.add(node.ext);continue;}
-    if(node.size>MAX_READ_BYTES)truncatedFiles++;
-    let source;
-    try {
-      const handle = fs.openSync(file, "r");
-      try {
-        const buffer = Buffer.alloc(MAX_READ_BYTES);
-        const read = fs.readSync(handle, buffer, 0, MAX_READ_BYTES, 0);
-        source = buffer.subarray(0, read).toString("utf8");
-      } finally {
-        fs.closeSync(handle);
-      }
-    } catch {
-      unreadable++;continue;
+    const source = readSource(file);
+    if (source === null) {
+      if (symbolSources && symbols.supported.has(node.ext)) symbolPartial = true;
+      if (node.size > MAX_READ_BYTES) truncatedFiles++; else unreadable++;
+      continue;
+    }
+    if (symbolSources && symbols.supported.has(node.ext)) {
+      if (symbolSources.length >= MAX_SYMBOL_FILES || node.size > MAX_SYMBOL_BYTES ||
+          Buffer.byteLength(source, "utf8") > MAX_SYMBOL_BYTES) symbolPartial = true;
+      else symbolSources.push({ id: node.id, ext: node.ext, source });
     }
     if (node.size > 0) node.loc = source.split("\n").length;
 
@@ -258,12 +329,9 @@ function buildGraph(root, options) {
     const docIndex = pathcite.indexOf(nodes.map((node) => node.id));
     for (const node of docNodes) {
       citations.docs += 1;
-      if (node.size > MAX_READ_BYTES) truncatedFiles++;
-      let source;
-      try {
-        source = readWorkspaceFile(path.join(root, node.id));
-      } catch {
-        unreadable += 1;
+      const source = readSource(path.join(root, node.id));
+      if (source === null) {
+        if (node.size > MAX_READ_BYTES) truncatedFiles++; else unreadable++;
         continue;
       }
       if (node.size > 0) node.loc = source.split("\n").length;
@@ -279,7 +347,10 @@ function buildGraph(root, options) {
     }
   }
 
-  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: absolute.length >= limit };
+  const partial = Object.entries(scanDiagnostics).some(([key, value]) => key !== "inputBytes" && Boolean(value)) || unsupportedLanguages.size > 0;
+  if (symbolSources) symbolSources.partial = symbolPartial || partial;
+  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: scanDiagnostics.fileLimit || scanDiagnostics.entryLimit || scanDiagnostics.budgetSkipped > 0, partial, scanDiagnostics,
+    ...(symbolSources ? { symbolSources } : {}) };
 }
 
 /* -------------------------------------------------------------------- changes */
@@ -351,6 +422,7 @@ async function graphData(payload) {
       byId: Object.fromEntries(analysisLevels.levels),
       maxLevel: analysisLevels.maxLevel,
       cycleMembers: analysisLevels.cycleMembers,
+      blockedByCycles: analysisLevels.blockedByCycles,
     },
     edgeConfidence: analysis.confidenceSummary(graph.edges),
     // Documentation evidence, counted rather than folded into the import
@@ -378,6 +450,8 @@ async function graphData(payload) {
     unresolvedImports:graph.unresolved, unsupportedLanguages:graph.unsupportedLanguages, unreadableFiles:graph.unreadable, truncatedFiles:graph.truncatedFiles, analysisMode:graph.analysisMode,
     citations: graph.citations,
     truncated: graph.truncated,
+    partial: graph.partial,
+    scanDiagnostics: graph.scanDiagnostics,
     stats: {
       files: nodes.length,
       edges: graph.edges.length,
@@ -401,46 +475,7 @@ const MAX_SYMBOL_BYTES = 64 * 1024;
 
 /** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
 function collectSymbolSources(root) {
-  const entries = [];
-  const candidates = walk(root, MAX_FILES);
-  // Two caps can cut the set short: the walk limit and the symbol file limit.
-  // Either one means a caller must not read the result as complete.
-  let partial = candidates.length >= MAX_FILES;
-  for (const file of candidates) {
-    if (entries.length >= MAX_SYMBOL_FILES) {
-      partial = true;
-      break;
-    }
-    const ext = path.extname(file).toLowerCase().slice(1);
-    if (!symbols.supported.has(ext)) continue;
-    let stat;
-    try {
-      stat = fs.statSync(file);
-    } catch {
-      // A supported file we cannot stat is a hole in the symbol set, not a complete
-      // scan of what happened to be visible.
-      partial = true;
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    if (stat.size > MAX_SYMBOL_BYTES) {
-      // Same reasoning as above: skipping a supported file silently let the response
-      // claim completeness while declarations were missing.
-      partial = true;
-      continue;
-    }
-    let source;
-    try {
-      source = fs.readFileSync(file, "utf8");
-    } catch {
-      partial = true;
-      continue;
-    }
-    entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });
-  }
-  // Carried on the array so every existing caller keeps working unchanged.
-  entries.partial = partial;
-  return entries;
+  return buildGraph(root, { captureSymbols: true }).symbolSources;
 }
 
 /**
@@ -451,44 +486,19 @@ function collectSymbolSources(root) {
  * for an answer it only sometimes needs. Same 4 s window, separate cache entry.
  */
 async function symbolData(payload) {
-  let graph = await graphData(payload || {});
-  if (!graph.ok) return graph;
-  let root = graph.root;
-  // Check the cache before collecting: otherwise every poll re-reads up to 400 files
-  // (~25 MiB) and throws the result away on the next line.
-  const hitAt = Date.now();
-  if (symbolCache.data && symbolCache.root === root && hitAt - symbolCache.at < CACHE_MS) {
-    return symbolCache.data;
-  }
-  let entries = collectSymbolSources(root);
-
-  // The file graph may be up to CACHE_MS old. If any file we are about to parse
-  // changed since that scan, rebuild both halves instead of mixing snapshots:
-  // otherwise a call edge can name an import the file no longer has.
-  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const stale = entries.some((entry) => {
-    const node = byId.get(entry.id);
-    if (!node) return true;
-    try {
-      return Math.round(fs.statSync(path.join(root, entry.id)).mtimeMs) !== node.mtime;
-    } catch {
-      return true;
-    }
-  });
-  if (stale) {
-    cache = { root: null, at: 0, data: null };
-    // The symbol payload is keyed to the same snapshot, so it goes stale with it.
-    symbolCache = { root: null, at: 0, data: null };
-    graph = await graphData(payload || {});
-    if (!graph.ok) return graph;
-    root = graph.root;
-    entries = collectSymbolSources(root);
-  }
-
+  const root = await resolveRoot(payload?.root);
+  if (!root) return { ok: false, error: "No verified workspace is open." };
   const now = Date.now();
-  if (symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
+  if (payload?.force !== true && symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
     return symbolCache.data;
   }
+  try {
+    if (!fs.statSync(root).isDirectory()) return { ok: false, error: "Not a folder." };
+  } catch { return { ok: false, error: "Project folder not found." }; }
+  // Both layers consume the exact same bounded source reads, not matching mtimes.
+  const graph = buildGraph(root, { captureSymbols: true });
+  const entries = graph.symbolSources;
+  const snapshotId = crypto.createHash("sha256").update(JSON.stringify([entries, graph.edges])).digest("hex");
   const built = symbols.buildSymbolGraph(entries, graph.edges, {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,
@@ -497,6 +507,7 @@ async function symbolData(payload) {
     ok: true,
     root,
     partial: symbols.isPartial(entries.partial, built),
+    snapshotId,
     ...built,
     scannedAt: now,
   };
@@ -508,6 +519,30 @@ async function symbolData(payload) {
 
 const CONTEXT_DEFAULT_BUDGET = 12_000;
 const CONTEXT_MAX_BUDGET = 40_000;
+const CONTEXT_MAX_PATHS = 128;
+const CONTEXT_MAX_INPUT_BYTES = 8 * 1024 * 1024;
+const CONTEXT_MAX_CANDIDATES = 4000;
+const CONTEXT_MAX_MS = 5000;
+let activeContextPacks = 0;
+async function readContextFile(file) {
+  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const stat = await fd.stat();
+    if (!stat.isFile() || stat.size > MAX_READ_BYTES) throw new Error("Not a bounded regular file");
+    const buffer = Buffer.alloc(MAX_READ_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await fd.read(buffer, size, buffer.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > MAX_READ_BYTES) throw new Error("File grew beyond limit");
+    const bytes = buffer.subarray(0, size);
+    const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (source.includes("\0")) throw new Error("Binary input");
+    return { source, bytes: size, sourceHash: crypto.createHash("sha256").update(bytes).digest("hex") };
+  } finally { await fd.close(); }
+}
 
 /**
  * `context_pack` — the consumer of `shared/chunk.cjs`.
@@ -546,7 +581,7 @@ function readWorkspaceFile(file) {
 /** How many of the query's tokens this chunk mentions (heading included). */
 function chunkScore(chunk, tokens) {
   if (tokens.length === 0) return 0;
-  const haystack = `${chunk.heading || ""}\n${chunk.text}`.toLowerCase();
+  const haystack = foldText(`${chunk.heading || ""}\n${chunk.text}`);
   let score = 0;
   for (const token of tokens) if (haystack.includes(token)) score += 1;
   return score;
@@ -558,18 +593,32 @@ function chunkHeader(entry) {
   return entry.chunk.heading ? `--- ${entry.path} ${span} ${entry.chunk.heading}` : `--- ${entry.path} ${span}`;
 }
 
-async function contextPack(args) {
+async function contextPack(args, context = {}) {
+  if (context?.signal?.aborted) return { ok: false, error: "Context pack cancelled." };
+  if (activeContextPacks >= 2) return { ok: false, error: "Context pack concurrency limit reached; retry later." };
+  activeContextPacks += 1;
+  try { return await contextPackOnce(args, context); }
+  finally { activeContextPacks -= 1; }
+}
+
+async function contextPackOnce(args, context) {
+  const started = performance.now();
+  const expired = () => performance.now() - started > CONTEXT_MAX_MS;
+  const cancelled = () => context?.signal?.aborted === true;
   const payload = args && typeof args === "object" ? args : {};
   // Workspace-relative input resolved against the same root the panel uses.
   const root = await resolveRoot();
   if (!root) return { ok: false, error: "No verified workspace is open." };
   let realRoot;
   try {
-    realRoot = fs.realpathSync(root);
+    realRoot = await fs.promises.realpath(root);
   } catch {
     return { ok: false, error: "No verified workspace is open." };
   }
 
+  if (Array.isArray(payload.paths) && payload.paths.length > CONTEXT_MAX_PATHS) {
+    return { ok: false, error: "Context pack path limit exceeded (" + CONTEXT_MAX_PATHS + ")." };
+  }
   const requested = (Array.isArray(payload.paths) ? payload.paths : [])
     .filter((entry) => typeof entry === "string" && entry.trim());
   if (requested.length === 0) {
@@ -580,64 +629,87 @@ async function contextPack(args) {
   const budgetChars = Number.isFinite(rawBudget) && rawBudget >= 1
     ? Math.min(CONTEXT_MAX_BUDGET, Math.floor(rawBudget))
     : CONTEXT_DEFAULT_BUDGET;
-  const query = typeof payload.query === "string" ? payload.query.trim() : "";
+  const query = typeof payload.query === "string" ? payload.query.trim().slice(0, 4096) : "";
   // Same tokeniser as graph recall: a second spelling of "token" is one too many.
   const tokens = graphRecall.tokensOf(query);
 
   const files = [];
+  const entries = [];
   const seen = new Set();
   const skipped = [];
+  let inputBytes = 0;
+  let scanTruncated = false;
+  const skip = (path, reason) => skipped.push({ path, reason, status: "skipped" });
   for (const requestedPath of requested) {
+    if (cancelled()) return { ok: false, error: "Context pack cancelled." };
+    if (expired()) { skip(requestedPath, "processing deadline"); continue; }
+    if (requestedPath.length > 4096) return { ok: false, error: "Path must be at most 4096 characters." };
     const absolute = insideWorkspace(root, requestedPath);
     if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    if (path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative." };
+    if (sensitiveContextPath(path.relative(root, absolute))) {
+      skip(requestedPath, "sensitive path");
+      continue;
+    }
     // The same path twice is the same file; the second copy must not spend budget.
     if (seen.has(absolute)) continue;
     seen.add(absolute);
     let realFile;
     let stat;
     try {
-      realFile = fs.realpathSync(absolute);
+      realFile = await fs.promises.realpath(absolute);
       if (!insideWorkspace(realRoot, realFile)) {
         return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
       }
-      stat = fs.statSync(realFile);
+      if (sensitiveContextPath(path.relative(realRoot, realFile))) {
+        skip(requestedPath, "sensitive canonical path");
+        continue;
+      }
+      stat = await fs.promises.stat(realFile);
     } catch {
-      skipped.push(`${requestedPath} (not found or unreadable)`);
+      skip(requestedPath, "not found or unreadable");
       continue;
     }
     if (!stat.isFile()) {
-      skipped.push(`${requestedPath} (not a file)`);
+      skip(requestedPath, "not a file");
       continue;
     }
     if (stat.size > MAX_READ_BYTES) {
-      skipped.push(`${requestedPath} (${stat.size} bytes, over the ${MAX_READ_BYTES}-byte read limit)`);
+      skip(requestedPath, "per-file read limit");
       continue;
     }
-    let source;
+    let read;
     try {
       // Read the verified canonical target, not the original symlink or junction.
-      source = readWorkspaceFile(realFile);
+      if (inputBytes + stat.size > CONTEXT_MAX_INPUT_BYTES) {
+        skip(requestedPath, "aggregate input byte limit");
+        continue;
+      }
+      read = await readContextFile(realFile);
+      if (inputBytes + read.bytes > CONTEXT_MAX_INPUT_BYTES) {
+        skip(requestedPath, "aggregate input byte limit");
+        continue;
+      }
+      inputBytes += read.bytes;
+      if (hasStrongSecret(read.source)) { skip(requestedPath, "credential-shaped content"); continue; }
     } catch {
-      skipped.push(`${requestedPath} (unreadable)`);
+      skip(requestedPath, "unreadable or invalid UTF-8");
       continue;
     }
-    files.push({ path: path.relative(root, absolute).split(path.sep).join("/"), source });
+    const filePath = path.relative(root, absolute).split(path.sep).join("/");
+    if (entries.length >= CONTEXT_MAX_CANDIDATES || expired()) { skip(filePath, "candidate or processing limit"); continue; }
+    if (cancelled()) return { ok: false, error: "Context pack cancelled." };
+    const { chunks, stats } = chunker.chunkText(read.source, { maxChunks: Math.min(400, CONTEXT_MAX_CANDIDATES - entries.length) });
+    if (stats.truncated) scanTruncated = true;
+    if (!chunks.length) { skip(filePath, "no text chunks"); continue; }
+    files.push({ path: filePath, sourceHash: read.sourceHash, bytes: read.bytes, candidates: chunks.length, chunkerTruncated: stats.truncated });
+    for (const chunk of chunks) entries.push({ path: filePath, chunk, score: chunkScore(chunk, tokens) });
+    await new Promise(resolve => setImmediate(resolve));
   }
   if (files.length === 0) {
-    return { ok: false, error: `No requested file could be read: ${skipped.join("; ")}.` };
+    return { ok: false, skippedFiles: skipped, error: "No requested file could be read: " + skipped.map(entry => entry.path + " (" + entry.reason + ")").join("; ") + "." };
   }
-
-  const entries = [];
-  let scanTruncated = false;
-  for (const file of files) {
-    const { chunks, stats } = chunker.chunkText(file.source);
-    if (stats.truncated) scanTruncated = true;
-    for (const chunk of chunks) {
-      // The requested path is part of the citation. Different files can share a
-      // content-derived chunk id; only repeated paths were de-duplicated above.
-      entries.push({ path: file.path, chunk, score: chunkScore(chunk, tokens) });
-    }
-  }
+  if (cancelled()) return { ok: false, error: "Context pack cancelled." };
   if (entries.length === 0) return { ok: false, error: "The requested files produced no chunks." };
 
   // Rank: query hits first. With no query every score is 0 and a stable sort
@@ -697,7 +769,14 @@ async function contextPack(args) {
     omitted,
     // Honest about both kinds of loss: chunks this budget dropped, and files the
     // chunker itself capped.
-    truncated: omitted > 0 || scanTruncated,
+    truncated: omitted > 0 || scanTruncated || skipped.length > 0,
+    partial: omitted > 0 || scanTruncated || skipped.length > 0,
+    skippedFiles: skipped,
+    inputBytes,
+    fileResults: [...files.map(file => {
+      const included = byPath.get(file.path).length;
+      return { ...file, included, omitted: file.candidates - included, status: included === file.candidates && !file.chunkerTruncated ? "complete" : included ? "partial" : "omitted" };
+    }), ...skipped],
     files: [...byPath.entries()]
       .filter(([, chunks]) => chunks.length > 0)
       .map(([filePath, chunks]) => ({ path: filePath, chunks })),
@@ -709,12 +788,13 @@ const CONTEXT_TOOL = {
   name: "context_pack",
   description:
     "The relevant chunks of workspace files, with byte and line spans, packed into one text. Reads only files under the open workspace root and returns their text to the agent; never writes. Each chunk is prefixed with `--- <path> [bytes a-b] <heading>` so a claim can cite the span instead of paraphrasing a whole file. Paths must be workspace-relative; anything outside the root is refused by name. With a query, chunks that mention its words come first; without one, chunks arrive in document order. Chunks that do not fit `budgetChars` are omitted and counted, never truncated mid-chunk.",
-  risk: "low",
+  risk: "medium",
   schema: {
     type: "object",
     properties: {
       paths: {
         type: "array",
+        maxItems: CONTEXT_MAX_PATHS,
         items: { type: "string" },
         description: "Workspace-relative file paths (for example `src/app.ts`). A path outside the open workspace is rejected by name.",
       },
@@ -738,7 +818,7 @@ async function registerContextTool(host) {
   const api = host || hostPi();
   if (!api || !api.agent || typeof api.agent.registerTool !== "function") return false;
   try {
-    await api.agent.registerTool({ ...CONTEXT_TOOL, execute: (args) => contextPack(args) });
+    await api.agent.registerTool({ ...CONTEXT_TOOL, execute: (args, context) => contextPack(args, context) });
     contextToolRegistered = true;
     return true;
   } catch {
@@ -798,8 +878,12 @@ async function onUnload() {
 async function onPanelInvoke(channel, payload = {}) {
   try {
     switch (channel) {
-      case "graph.data":
-        return { ok: true, data: await graphData(payload) };
+      case "graph.data": {
+        const root = await resolveRoot();
+        if (!root || (payload.root && path.resolve(payload.root) !== path.resolve(root))) return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        const data = await graphData({ root });
+        return data.ok ? { ok: true, data } : data;
+      }
       case "graph.impact": {
         const graph=await graphData({});if(!graph.ok)return graph;
         if(payload.root&&graph.root!==payload.root)return {ok:false,error:"Workspace changed; refresh the graph."};
@@ -819,7 +903,10 @@ async function onPanelInvoke(channel, payload = {}) {
         if(!root||payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
         const absolute=path.resolve(root,target),relative=path.relative(root,absolute);
         if(!relative||relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative))return {ok:false,error:"File is outside the current workspace."};
-        await api.fs.reveal(absolute);
+        const realRoot = fs.realpathSync(root);
+        const realFile = fs.realpathSync(absolute);
+        if (!insideWorkspace(realRoot, realFile) || sensitiveContextPath(relative) || sensitiveContextPath(path.relative(realRoot, realFile))) return { ok: false, error: "File is outside the current workspace or protected." };
+        await api.fs.reveal(realFile);
         return { ok: true };
       }
       case "graph.analysis": {
@@ -833,6 +920,8 @@ async function onPanelInvoke(channel, payload = {}) {
           data: {
             analysisMode: graph.analysisMode,
             truncated: graph.truncated,
+            partial: graph.partial,
+            scanDiagnostics: graph.scanDiagnostics,
             godNodes: graph.analysis.godNodes,
             communities: graph.analysis.communities,
             cycles: graph.analysis.cycles,

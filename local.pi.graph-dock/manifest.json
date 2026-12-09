@@ -52,7 +52,7 @@
       {
         "name": "context_pack",
         "description": "The relevant chunks of workspace files, with byte and line spans, packed into one text. Reads only files under the open workspace root and returns their text to the agent; never writes. Each chunk is prefixed with `--- <path> [bytes a-b] <heading>` so a claim can cite the span instead of paraphrasing a whole file. Paths must be workspace-relative; anything outside the root is refused by name. With a query, chunks that mention its words come first; without one, chunks arrive in document order. Chunks that do not fit `budgetChars` are omitted and counted, never truncated mid-chunk.",
-        "risk": "low",
+        "risk": "medium",
         "schema": {
           "type": "object",
           "properties": {
@@ -61,7 +61,8 @@
               "items": {
                 "type": "string"
               },
-              "description": "Workspace-relative file paths (for example `src/app.ts`). A path outside the open workspace is rejected by name."
+              "description": "Workspace-relative file paths (for example `src/app.ts`). A path outside the open workspace is rejected by name.",
+              "maxItems": 128
             },
             "query": {
               "type": "string",

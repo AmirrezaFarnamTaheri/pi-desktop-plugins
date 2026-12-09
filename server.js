@@ -12,6 +12,7 @@ const { createSessionStore } = require('./shared/workbench-sessions.cjs');
 const { runExtensionSimulation } = require('./shared/workbench-extension-simulator.cjs');
 const { createCompletionAdapter, createBrowserAdapter, createSessionPromptQueue } = require('./shared/workbench-adapters.cjs');
 const { createPluginBus, fetchForPlugin } = require('./shared/workbench-transport.cjs');
+const { atomicWrite } = require('./shared/durable-file.cjs');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.PI_WORKBENCH_HOST || '127.0.0.1';
@@ -321,6 +322,10 @@ function createHostFs(workspaceRoot) {
       const target = resolveWorkspaceTarget(workspaceRoot, rel);
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
       await fs.promises.writeFile(target, String(content), 'utf8');
+    },
+    async writeTextAtomic(rel, content) {
+      const target = resolveWorkspaceTarget(workspaceRoot, rel);
+      atomicWrite(target, String(content));
     },
     async remove(rel) {
       const target = resolveWorkspaceTarget(workspaceRoot, rel);

@@ -234,3 +234,167 @@ describe("failure-recall: repeated failures stage one nudge", () => {
     assert.equal(recall.errorCodeOf(null), "");
   });
 });
+
+it("redacts short explicit credential assignments", () => {
+  assert.equal(guard.redactSecrets("password=abc").text.includes("abc"), false);
+});
+
+it("preserves the prior memory document if replacement fails", () => {
+  const root = makeTempDir("profile-atomic-");
+  const file = path.join(root, "MEMORY.md");
+  fs.writeFileSync(file, "previous valid data");
+  const rename = fs.renameSync;
+  const copy = fs.copyFileSync;
+  try {
+    fs.renameSync = () => { throw new Error("simulated rename failure"); };
+    fs.copyFileSync = () => { throw new Error("simulated copy failure"); };
+    assert.throws(() => store.atomicWrite(file, "replacement"));
+    assert.equal(fs.readFileSync(file, "utf8"), "previous valid data");
+  } finally { fs.renameSync = rename; fs.copyFileSync = copy; }
+});
+
+it("refuses a second memory writer while the store is locked", () => {
+  const root = makeTempDir("profile-lock-");
+  const cfg = store.saveConfig(root, {});
+  const lock = store.fileFor(root, "memory") + ".lock";
+  fs.writeFileSync(lock, "test writer");
+  const result = store.applyAction(root, cfg, { action: "add", target: "memory", content: "Uses durable checkpoints" });
+  assert.equal(result.success, false);
+  assert.match(result.error, /locked/i);
+  assert.equal(fs.readFileSync(lock, "utf8"), "test writer");
+});
+
+it("redacts quoted JSON credential keys and escaped quote values", () => {
+  const text = JSON.stringify({ password: 'a"b', access_token: "xy" });
+  const clean = guard.redactSecrets(text);
+  assert.equal(clean.text.includes("xy"), false);
+  assert.equal(clean.text.includes('a\\"b'), false);
+  assert.ok(clean.redactions.length);
+});
+
+it("never reinjects known credential-shaped legacy entries", () => {
+  const root = makeTempDir("profile-legacy-");
+  const cfg = store.saveConfig(root, {});
+  fs.writeFileSync(store.fileFor(root, "memory"), "password=legacy-fixture\n");
+  assert.doesNotMatch(store.buildInjection(root, cfg), /legacy-fixture/);
+  assert.match(fs.readFileSync(store.fileFor(root, "memory"), "utf8"), /legacy-fixture/);
+});
+
+it("does not return legacy credentials through successful or rejected memory mutations", () => {
+  const root = makeTempDir("profile-legacy-result-");
+  store.ensureDir(root);
+  const old = "password=legacy-secret-value";
+  fs.writeFileSync(store.fileFor(root, "memory"), old + "\n");
+  const failed = store.applyAction(root, {}, { action: "remove", target: "memory", old_text: "unmatched" });
+  assert.equal(failed.success, false);
+  assert.ok(!JSON.stringify(failed).includes("legacy-secret-value"));
+  const added = store.applyAction(root, {}, { action: "add", target: "memory", content: "Project conventions use deterministic fixture clocks." });
+  assert.equal(added.success, true);
+  assert.ok(!JSON.stringify(added).includes("legacy-secret-value"));
+});
+
+it("governs managed entries with revision, identity, provenance and explicit replacement", () => {
+  const root = makeTempDir("profile-governed-");
+  const cfg = store.saveConfig(root, {});
+  const legacy = store.fileFor(root, "memory");
+  fs.writeFileSync(legacy, "Legacy manual project convention.\n");
+  const initial = store.inspect(root, "memory", cfg);
+  assert.equal(initial.success, true);
+  assert.equal(initial.records[0].source, "legacy-unverified");
+  assert.equal(initial.records[0].createdAt, null);
+  const a = store.applyAction(root, cfg, { target: "memory", action: "add", content: "Builds with reproducible offline fixtures.", expected_revision: initial.revision });
+  assert.equal(a.success, true);
+  assert.notEqual(a.revision, initial.revision);
+  assert.equal(a.records[0].id, initial.records[0].id);
+  assert.equal(a.records[1].source, "managed-write");
+  assert.ok(Number.isFinite(Date.parse(a.records[1].createdAt)));
+  const old = a.records[1];
+  const b = store.applyAction(root, cfg, { target: "memory", action: "replace", entry_id: old.id, expected_revision: a.revision, content: "Builds with reproducible integration fixtures." });
+  assert.equal(b.success, true);
+  assert.notEqual(b.records[1].id, old.id);
+  assert.equal(b.records[1].supersedes, old.id);
+  assert.equal(b.records[0].id, initial.records[0].id);
+  const stale = store.applyAction(root, cfg, { target: "memory", action: "remove", entry_id: old.id, expected_revision: a.revision });
+  assert.equal(stale.success, false);
+  assert.match(stale.error, /revision|changed/i);
+  const removed = store.applyAction(root, cfg, { target: "memory", action: "remove", entry_id: b.records[1].id, expected_revision: b.revision });
+  assert.equal(removed.success, true);
+  assert.equal(removed.records.length, 1);
+  const meta = fs.readFileSync(legacy + ".meta.json", "utf8");
+  assert.doesNotMatch(meta, /reproducible|integration fixtures/);
+  assert.ok(!meta.includes(old.id));
+});
+
+it("manual changes invalidate provenance rather than attributing edited text to an old record", () => {
+  const root = makeTempDir("profile-governed-edit-");
+  const cfg = store.saveConfig(root, {});
+  const added = store.applyAction(root, cfg, { target: "user", action: "add", content: "Prefers brief status summaries." });
+  assert.equal(added.success, true);
+  fs.writeFileSync(store.fileFor(root, "user"), "Manually edited preference.\n");
+  const view = store.inspect(root, "user", cfg);
+  assert.equal(view.metadataStatus, "stale");
+  assert.equal(view.records[0].source, "legacy-unverified");
+  assert.equal(view.records[0].createdAt, null);
+  assert.notEqual(view.revision, added.revision);
+  assert.equal(store.applyAction(root, cfg, { target: "user", action: "remove", entry_id: added.records[0].id, expected_revision: added.revision }).success, false);
+});
+
+it("does not allow a managed fact to inject the markdown entry separator", () => {
+  const root = makeTempDir("profile-separator-");
+  const cfg = store.saveConfig(root, {});
+  const added = store.applyAction(root, cfg, { target: "memory", action: "add", content: "A durable convention. § A second unreviewed fact." });
+  assert.equal(added.success, false);
+  assert.match(added.error, /separator/i);
+  assert.deepEqual(store.readEntries(root, "memory"), []);
+});
+
+it("inspection never silently treats unreadable content as an empty governed store", () => {
+  const root = makeTempDir("profile-governed-invalid-");
+  fs.writeFileSync(store.fileFor(root, "memory"), Buffer.from([0xff, 0x00, 0xfe]));
+  const view = store.inspect(root, "memory", store.loadConfig(root));
+  assert.equal(view.success, false);
+  assert.match(view.error, /read/i);
+});
+
+it("a failed metadata publication does not misreport an already committed markdown mutation", () => {
+  const root = makeTempDir("profile-metadata-fault-");
+  const cfg = store.saveConfig(root, {});
+  const rename = fs.renameSync;
+  const file = store.fileFor(root, "memory");
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === file + ".meta.json") throw new Error("metadata publication failure");
+      return rename(from, to);
+    };
+    const result = store.applyAction(root, cfg, { target: "memory", action: "add", content: "Uses durable checkpoint files." });
+    assert.equal(result.success, true);
+    assert.match(result.metadataWarning, /metadata could not be committed/i);
+    assert.equal(result.metadataStatus, "missing");
+    assert.equal(result.records[0].source, "legacy-unverified");
+    assert.match(fs.readFileSync(file, "utf8"), /durable checkpoint/);
+  } finally { fs.renameSync = rename; }
+});
+
+it("redacts complete bare credentials containing ampersands", () => {
+  for (const value of ["&fixtureSecret123", "abc&def", "&amp;fixtureSecret123", "x", '"one&two"']) {
+    const result = guard.sanitizeEntry("Uses password=" + value + " for fixture setup.");
+    assert.match(result.text, /\[redacted credential\]/);
+    assert.ok(!result.text.includes("fixtureSecret123") && !result.text.includes("abc&def") && !result.text.includes("one&two"));
+  }
+});
+
+it("displayed redacted legacy facts remain uniquely addressable without exposing credentials", () => {
+  const root = makeTempDir("profile-redacted-select-");
+  const cfg = store.saveConfig(root, {});
+  const file = store.fileFor(root, "memory");
+  fs.writeFileSync(file, "password=legacy-fixture-one\n");
+  const visible = store.inspect(root, "memory", cfg).records[0].text;
+  const removed = store.applyAction(root, cfg, { action: "remove", target: "memory", old_text: visible });
+  assert.equal(removed.success, true);
+  assert.deepEqual(store.readEntries(root, "memory"), []);
+  fs.writeFileSync(file, "password=legacy-fixture-one\n§\npassword=legacy-fixture-two\n");
+  const ambiguous = store.applyAction(root, cfg, { action: "remove", target: "memory", old_text: visible });
+  assert.equal(ambiguous.success, false);
+  assert.match(ambiguous.error, /matched 2/);
+  assert.doesNotMatch(JSON.stringify(ambiguous), /legacy-fixture/);
+});

@@ -216,6 +216,22 @@ sentence, and launches the code worker on your strongest coding model. Then:
   model for a running turn, or does not use the launch item's task (the brief). It reads only
   `.superagent/state.json` and fails open: no state, no running turn or an error allows the call.
 
+## Interrupted state writes and recovery
+
+The workflow state is kept in `.superagent/state.json`. Before replacing it,
+Superagent writes and reads back `.superagent/state.json.previous`, containing
+the previous verified state (or the intended first state). It refuses to open
+a missing primary when a recovery copy exists, and refuses unreadable,
+unsupported or invalid state. The workbench can use atomic file replacement;
+other hosts use their existing write API with a verified recovery copy.
+
+If a state commit fails, stop active orchestrators and workers, preserve both
+state files, and reconcile the previous revision against actual worker reports,
+worktrees and external actions. Only then restore an inspected revision.
+Do not automatically rerun actions based on an older state. The local
+optimistic revision check is not an atomic multi-process compare-and-swap.
+A terminal ticket is committed before optional removal of its worker evidence.
+
 ## Development
 
 ```sh

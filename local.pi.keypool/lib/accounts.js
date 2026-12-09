@@ -27,7 +27,7 @@
  * injected.
  */
 
-const { BASE_COOLDOWN_MS, classifyStatus, normalizeQuota, clamp } = require("./pool");
+const { BASE_COOLDOWN_MS, classifyStatus, normalizeQuota, clamp, MAX_KEYS_PER_PROVIDER } = require("./pool");
 
 const MAX_ACCOUNTS = 32;
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
@@ -84,7 +84,7 @@ function normalizeDocument(raw, providerId) {
   if (source.affinity && typeof source.affinity === "object") {
     const known = new Set(accounts.map((account) => account.id));
     for (const [sessionId, accountId] of Object.entries(source.affinity)) {
-      if (typeof sessionId === "string" && known.has(accountId)) affinity[sessionId] = accountId;
+      if (sessionId && known.has(accountId)) Object.defineProperty(affinity, sessionId, { value: accountId, enumerable: true, configurable: true, writable: true });
     }
   }
   return { version: 1, providerId: String(source.providerId || providerId || ""), accounts, affinity };
@@ -152,7 +152,8 @@ function selectAccount(document, options) {
     else rejected.push({ id: account.id, reason });
   }
 
-  const pinnedId = sessionId ? document.affinity[sessionId] : null;
+  const pinnedId = sessionId && Object.hasOwn(document.affinity, sessionId) ? document.affinity[sessionId] : null;
+  if (committed && !pinnedId) return { account: null, pinned: false, reason: "deny_no_midstream_rotate", rejected };
   if (pinnedId && committed) {
     const pinned = document.accounts.find((account) => account.id === pinnedId) || null;
     if (pinned && isEligible(pinned, at)) {
@@ -194,13 +195,13 @@ function noteAssign(document, accountId, sessionId, now) {
   const at = nowOr(now);
   account.assignedCount += 1;
   account.lastUsedAt = at;
-  if (sessionId) document.affinity[sessionId] = account.id;
+  if (sessionId) Object.defineProperty(document.affinity, sessionId, { value: account.id, enumerable: true, configurable: true, writable: true });
   return account;
 }
 
 /** Release a session's pin, e.g. when the session ends. */
 function clearAffinity(document, sessionId) {
-  if (!sessionId || !document.affinity[sessionId]) return false;
+  if (!sessionId || !Object.hasOwn(document.affinity, sessionId)) return false;
   delete document.affinity[sessionId];
   return true;
 }
@@ -237,8 +238,8 @@ function noteResult(document, accountId, result, now) {
   const hinted = Number(source.retryAfterMs);
   account.backoffLevel = Math.min(8, account.backoffLevel + 1);
   const backoff = base * 2 ** (account.backoffLevel - 1);
-  const penalty = Number.isFinite(hinted) && hinted > 0 ? Math.max(hinted, backoff) : backoff;
-  account.cooldownUntil = at + clamp(penalty, 1_000, MAX_COOLDOWN_MS);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  account.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   return account;
 }
 
@@ -289,7 +290,7 @@ function documentFromPool(providerPool) {
   const pool = providerPool && typeof providerPool === "object" ? providerPool : {};
   const keys = Array.isArray(pool.keys) ? pool.keys : [];
   const document = emptyDocument(pool.providerId);
-  document.accounts = keys.slice(0, MAX_ACCOUNTS).map((key, index) => ({
+  document.accounts = keys.slice(0, MAX_KEYS_PER_PROVIDER).map((key, index) => ({
     id: String(key.id || `k${index + 1}`),
     label: String(key.label || ""),
     kind: "key",
@@ -306,9 +307,7 @@ function documentFromPool(providerPool) {
   }));
   const affinity = pool.affinity && typeof pool.affinity === "object" ? pool.affinity : {};
   const known = new Set(document.accounts.map((account) => account.id));
-  for (const [sessionId, accountId] of Object.entries(affinity)) {
-    if (typeof sessionId === "string" && sessionId && known.has(accountId)) document.affinity[sessionId] = accountId;
-  }
+  document.affinity = Object.fromEntries(Object.entries(affinity).filter(([sessionId, accountId]) => sessionId && known.has(accountId)));
   return document;
 }
 
@@ -330,10 +329,10 @@ function routeSession(providerPool, options) {
   const committed = Boolean(options && options.committed);
   const document = documentFromPool(providerPool);
 
-  if (!sessionId) return { keyId: null, reason: "no_session", pinned: false };
+  if (!sessionId) return { keyId: null, reason: committed ? "deny_no_midstream_rotate" : "no_session", pinned: false };
 
-  const pinnedId = document.affinity[sessionId];
-  if (!pinnedId) return { keyId: null, reason: "no_affinity", pinned: false };
+  const pinnedId = Object.hasOwn(document.affinity, sessionId) ? document.affinity[sessionId] : null;
+  if (!pinnedId) return { keyId: null, reason: committed ? "deny_no_midstream_rotate" : "no_affinity", pinned: false };
 
   const pinned = document.accounts.find((account) => account.id === pinnedId) || null;
   if (pinned && isEligible(pinned, at)) return { keyId: pinnedId, reason: "affinity", pinned: true };
@@ -351,13 +350,9 @@ function pinSession(providerPool, sessionId, keyId, limit = 64) {
   const pool = providerPool && typeof providerPool === "object" ? providerPool : null;
   if (!pool) return false;
   if (!pool.affinity || typeof pool.affinity !== "object") pool.affinity = {};
-  const next = {};
-  for (const [session, key] of Object.entries(pool.affinity)) {
-    if (session !== sessionId) next[session] = key;
-  }
-  next[sessionId] = keyId;
-  const entries = Object.entries(next);
-  pool.affinity = Object.fromEntries(entries.slice(-limit));
+  const entries = Object.entries(pool.affinity).filter(([session]) => session !== sessionId);
+  entries.push([sessionId, keyId]);
+  pool.affinity = Object.fromEntries(entries.slice(-Math.max(1, Math.min(64, Number.isSafeInteger(limit) ? limit : 64))));
   return true;
 }
 

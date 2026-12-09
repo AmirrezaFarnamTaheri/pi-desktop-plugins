@@ -9,9 +9,12 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { readText, atomicWrite, withLock } = require("./durable-file.cjs");
+const MAX_PROFILE_BYTES = 1024 * 1024;
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
 const admission = require("./admission.cjs");
+const governance = require("./governance.cjs");
 
 const DEFAULT_USER_LIMIT = 1375;
 const DEFAULT_MEMORY_LIMIT = 2200;
@@ -36,7 +39,7 @@ const POLICY = [
   "Skip one-off tasks, session logs, secrets, and reusable procedures (those belong in skills).",
   "Do not save identity or preferences via MCP memory / create_entities / knowledge-graph tools — those are a different store.",
   "Write declarative facts, not imperatives (\"User prefers concise replies\", not \"Always be concise\").",
-  "There is no read action — this block is the snapshot. Use memory (add|replace|remove).",
+  "Use memory inspect to obtain current redacted entry IDs and revision. Prefer entry_id and expected_revision for precise replacement or removal.",
   "If a store is over 80% capacity, replace/remove to consolidate before add. Over-limit writes are rejected, never truncated.",
   // Grounding and correction rules, added after reviewing how other memory
   // systems keep facts from silently drifting.
@@ -75,35 +78,12 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function atomicWrite(file, data) {
-  ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data, "utf8");
-  try {
-    fs.unlinkSync(file);
-  } catch {
-    // first write
-  }
-  try {
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    try {
-      fs.copyFileSync(tmp, file);
-      fs.unlinkSync(tmp);
-    } catch (err2) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        /* ignore */
-      }
-      throw err2 || err;
-    }
-  }
-}
-
 function readJson(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    const text = readText(file, MAX_PROFILE_BYTES);
+    if (text === null) return fallback;
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
   } catch {
     return fallback;
   }
@@ -124,8 +104,8 @@ function saveConfig(root, config) {
 
 function clampConfig(raw) {
   const merged = { ...DEFAULT_CONFIG, ...(raw && typeof raw === "object" ? raw : {}) };
-  merged.userCharLimit = positiveInt(merged.userCharLimit, DEFAULT_USER_LIMIT);
-  merged.memoryCharLimit = positiveInt(merged.memoryCharLimit, DEFAULT_MEMORY_LIMIT);
+  merged.userCharLimit = Math.min(250000, positiveInt(merged.userCharLimit, DEFAULT_USER_LIMIT));
+  merged.memoryCharLimit = Math.min(250000, positiveInt(merged.memoryCharLimit, DEFAULT_MEMORY_LIMIT));
   merged.nudgeInterval = Number(merged.nudgeInterval) === 0 ? 0 : positiveInt(merged.nudgeInterval, 10);
   merged.memoryScope = merged.memoryScope === "project" ? "project" : "global";
   merged.writeApproval = merged.writeApproval === "off" ? "off" : "notify";
@@ -179,7 +159,7 @@ function readEntries(root, target) {
   try {
     const file = fileFor(root, target);
     if (!fs.existsSync(file)) return [];
-    return parseEntries(fs.readFileSync(file, "utf8"));
+    return parseEntries(readText(file, MAX_PROFILE_BYTES));
   } catch {
     return [];
   }
@@ -213,14 +193,47 @@ function snapshot(root, target, config) {
   };
 }
 
+function governedSnapshot(root, target, config) {
+  const state = governance.load(fileFor(root, target), parseEntries);
+  const used = charCount(serializeEntries(state.entries));
+  const limit = limitFor(config, target);
+  return { ...state, target, used, limit, usage: used + "/" + limit, usageLabel: usageString(used, limit), path: state.file };
+}
+
+function governedFields(snap) {
+  if (!snap.records) return {};
+  return {
+    revision: snap.revision,
+    metadataStatus: snap.metadataStatus,
+    records: snap.records.map((record, i) => ({ ...record, text: guard.redactSecrets(snap.entries[i]).text })),
+  };
+}
+
+/** Explicit inspection, including disabled stores for the local owner CLI.
+ * Unlike prompt composition, an unreadable store is an error, not empty.
+ */
+function inspect(root, target, rawConfig) {
+  if (!["user", "memory"].includes(target)) return { success: false, error: "Unknown profile target." };
+  try { return ok(governedSnapshot(root, target, clampConfig(rawConfig || loadConfig(root)))); }
+  catch { return { success: false, target, error: "Cannot read governed profile store; preserve the current files." }; }
+}
+
+function commitGoverned(root, target, config, before, entries, records, extra) {
+  if (entries.length > governance.MAX_RECORDS) return fail(before, "Profile entry count limit exceeded.");
+  const outcome = governance.commit(fileFor(root, target), before.revision, serializeEntries(entries), records);
+  if (outcome.conflict) return fail(before, "Profile revision changed during commit; inspect and retry.");
+  return ok(governedSnapshot(root, target, config), { ...extra, ...outcome });
+}
+
 function fail(snap, error, extra) {
   return {
     success: false,
     error,
-    current_entries: snap.entries,
+    current_entries: snap.entries.map(entry => guard.redactSecrets(entry).text),
     usage: snap.usage,
     usageLabel: snap.usageLabel,
     target: snap.target,
+    ...governedFields(snap),
     ...extra,
   };
 }
@@ -228,11 +241,12 @@ function fail(snap, error, extra) {
 function ok(snap, extra) {
   return {
     success: true,
-    current_entries: snap.entries,
+    current_entries: snap.entries.map(entry => guard.redactSecrets(entry).text),
     usage: snap.usage,
     usageLabel: snap.usageLabel,
     target: snap.target,
     path: snap.path,
+    ...governedFields(snap),
     ...extra,
   };
 }
@@ -241,7 +255,9 @@ function findHits(entries, oldText) {
   const needle = String(oldText || "");
   const hits = [];
   entries.forEach((entry, i) => {
-    if (entry.includes(needle)) hits.push(i);
+    // A displayed redaction is a valid legacy selector, but ambiguity across
+    // raw and redacted matches must still refuse the mutation.
+    if (entry.includes(needle) || guard.redactSecrets(entry).text.includes(needle)) hits.push(i);
   });
   return hits;
 }
@@ -273,11 +289,23 @@ function storeReadable(root, target) {
 }
 
 function applyAction(root, rawConfig, params) {
+  const target = String(params?.target || "").trim();
+  if (target !== "user" && target !== "memory") return applyActionUnlocked(root, rawConfig, params);
+  try {
+    return withLock(fileFor(root, target), () => applyActionUnlocked(root, rawConfig, params));
+  } catch (error) {
+    return { success: false, target, error: error.code === "STORE_LOCKED" ? error.message : "Memory write failed; prior revision preserved." };
+  }
+}
+
+function applyActionUnlocked(root, rawConfig, params) {
   const config = clampConfig(rawConfig || loadConfig(root));
   const action = String(params?.action || "").trim();
   const target = String(params?.target || "").trim();
   const content = params?.content == null ? "" : String(params.content);
   const oldText = params?.old_text == null ? "" : String(params.old_text);
+  const entryId = params?.entry_id == null ? "" : String(params.entry_id);
+  const expected = params?.expected_revision;
 
   if (!config.enabled) {
     return { success: false, error: "user-profile plugin is disabled in settings" };
@@ -292,9 +320,10 @@ function applyAction(root, rawConfig, params) {
       target,
     };
   }
-  if (!["add", "replace", "remove"].includes(action)) {
-    return { success: false, error: 'action must be "add", "replace", or "remove"' };
+  if (!["inspect", "add", "replace", "remove"].includes(action)) {
+    return { success: false, error: 'action must be "inspect", "add", "replace", or "remove"' };
   }
+  if (action === "inspect") return inspect(root, target, config);
 
   if (!storeReadable(root, target)) {
     // A read that fails is not an empty store: writing now would replace entries
@@ -306,8 +335,20 @@ function applyAction(root, rawConfig, params) {
     };
   }
   ensureDir(root);
-  const before = snapshot(root, target, config);
+  let before;
+  try { before = governedSnapshot(root, target, config); }
+  catch { return { success: false, target, error: "Cannot read existing store; refusing to overwrite it." }; }
+  if (expected !== undefined && expected !== null && expected !== before.revision) {
+    return fail(before, "Profile revision changed; inspect the current store before retrying.");
+  }
+  if (entryId && (typeof expected !== "string" || !expected || oldText)) {
+    return fail(before, "entry_id requires expected_revision and cannot be combined with old_text.");
+  }
+  if ((action === "add" || action === "replace") && content.includes("§")) {
+    return fail(before, "Content must not contain the reserved entry separator.");
+  }
   const entries = before.entries.slice();
+  const records = before.records.slice();
   const limit = before.limit;
 
   if (action === "add") {
@@ -325,7 +366,8 @@ function applyAction(root, rawConfig, params) {
     // is a merge instruction, not an addition, and saying so is more useful than
     // letting the store fill up first. The length limit stays with the budget check
     // below so its message keeps naming the store it is about.
-    const verdict = admission.evaluate(next, entries);
+    const safeEntries = entries.map(entry => guard.redactSecrets(entry).text);
+    const verdict = admission.evaluate(next, safeEntries);
     if (!verdict.admit) return fail(before, verdict.reason);
     const proposed = serializeEntries(entries.concat([next]));
     const used = charCount(proposed);
@@ -333,24 +375,23 @@ function applyAction(root, rawConfig, params) {
       // The store's limit is measured over serialized text, so the order is asked for
       // directly rather than through evaluate's own budget accounting: two different
       // measures of "full" would disagree and the advice would attach to neither.
-      const advice = admission.evictionAdvice(entries, {});
+      const advice = admission.evictionAdvice(safeEntries.map((text, i) => ({ ...records[i], text })), {});
       return fail(
         before,
         `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. ${advice.suggestion}`,
         { would_be: `${used}/${limit}`, ...advice },
       );
     }
-    writeEntries(root, target, entries.concat([next]));
-    return ok(snapshot(root, target, config), {
+    return commitGoverned(root, target, config, before, entries.concat([next]), records.concat([governance.recordFor()]), {
       added: true,
       ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
     });
   }
 
-  if (!oldText) {
-    return fail(before, "old_text is required for replace/remove and must uniquely identify one entry");
+  if (!oldText && !entryId) {
+    return fail(before, "old_text or entry_id is required for replace/remove and must uniquely identify one entry");
   }
-  const hits = findHits(entries, oldText);
+  const hits = entryId ? records.flatMap((record, i) => record.id === entryId ? [i] : []) : findHits(entries, oldText);
   if (hits.length === 0) {
     return fail(before, `old_text did not match any ${target} entry`);
   }
@@ -364,14 +405,17 @@ function applyAction(root, rawConfig, params) {
 
   if (action === "remove") {
     entries.splice(idx, 1);
-    writeEntries(root, target, entries);
-    return ok(snapshot(root, target, config), { removed: true });
+    records.splice(idx, 1);
+    return commitGoverned(root, target, config, before, entries, records, { removed: true });
   }
 
   const cleanReplace = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
   const next = cleanReplace.text;
   if (!next) return fail(before, "content is required for replace");
+  if (entries[idx] === next) return ok(before, { duplicate: true, message: "entry unchanged" });
+  if (entries.some((entry, i) => i !== idx && entry === next)) return fail(before, "Replacement duplicates another existing entry; remove the superseded entry instead.");
   entries[idx] = next;
+  records[idx] = governance.recordFor(records[idx]);
   const proposed = serializeEntries(entries);
   const used = charCount(proposed);
   if (used > limit) {
@@ -381,8 +425,7 @@ function applyAction(root, rawConfig, params) {
       { would_be: `${used}/${limit}` },
     );
   }
-  writeEntries(root, target, entries);
-  return ok(snapshot(root, target, config), {
+  return commitGoverned(root, target, config, before, entries, records, {
     replaced: true,
     ...(cleanReplace.changed ? { sanitized: sanitizeNote(cleanReplace) } : {}),
   });
@@ -393,7 +436,7 @@ function renderStoreBlock(title, marker, snap, enabled) {
   // Numbered so the model can say "entry 3" when consolidating, and so a recall
   // nudge can point at one fact instead of repeating the whole block.
   const body = snap.entries.length
-    ? snap.entries.map((entry, i) => `${i + 1}. ${entry}`).join("\n§\n")
+    ? snap.entries.map((entry, i) => `${i + 1}. ${guard.redactSecrets(entry).text}`).join("\n§\n")
     : "(empty)";
   const warn = snap.limit > 0 && snap.used / snap.limit >= 0.8
     ? "\n(over 80% — consolidate with replace/remove before add)"
@@ -599,6 +642,7 @@ module.exports = {
   readEntries,
   writeEntries,
   snapshot,
+  inspect,
   applyAction,
   buildInjection,
   alreadyInjected,

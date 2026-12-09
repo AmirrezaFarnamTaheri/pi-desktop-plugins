@@ -22,6 +22,10 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { atomicWrite, readText } = require("./durable-file.cjs");
+const { redactSecrets } = require("./privacy.cjs");
+const errno = require("node:os").constants.errno;
+const KNOWN_CODES = new Set([...Object.keys(errno), "TOOL_TIMEOUT", "TOOL_ERROR", "TOOL_NOT_FOUND", "RATE_LIMIT", "AUTH_CHANGED", "ABORT_ERR", "ERR_ABORTED"]);
 
 /** How many recent outcomes the window holds. */
 const WINDOW = 5;
@@ -31,7 +35,7 @@ const MARKER = "recall-repair: v1";
 const MAX_STATE_BYTES = 16 * 1024;
 
 /** Error codes worth quoting back: ENOENT, EACCES, and ALL_CAPS constants. */
-const ERROR_CODE = /\b(E[A-Z]{2,}|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/;
+
 
 function statePath(root) {
   return path.join(root, "recall-state.json");
@@ -49,29 +53,13 @@ function ensureDir(dir) {
   }
 }
 
-function atomicWrite(file, data) {
-  ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data, "utf8");
-  try {
-    fs.renameSync(tmp, file);
-  } catch {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
-    }
-    throw new Error(`cannot write ${path.basename(file)}`);
-  }
-}
-
 function readState(root) {
   const empty = { recent: [], pending: null };
   try {
     const file = statePath(root);
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > MAX_STATE_BYTES) return empty;
-    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const raw = JSON.parse(readText(file, MAX_STATE_BYTES));
     const recent = Array.isArray(raw && raw.recent)
       ? raw.recent
           .filter((item) => item && typeof item.name === "string")
@@ -85,7 +73,7 @@ function readState(root) {
       raw && raw.pending && typeof raw.pending.name === "string"
         ? {
             name: String(raw.pending.name).slice(0, 64),
-            code: raw.pending.code ? String(raw.pending.code).slice(0, 64) : "",
+            code: errorCodeOf(raw.pending.code),
             count: Number.isFinite(Number(raw.pending.count)) ? Number(raw.pending.count) : THRESHOLD,
             delivered: raw.pending.delivered === true,
           }
@@ -121,9 +109,9 @@ function errorCodeOf(error) {
   // A credential can look exactly like an error code: `password=SUMMER_SECRET_2026`
   // matches the ALL_CAPS branch. Strip credential assignments before matching, so a
   // failing tool cannot write a secret into recall-state.json and then into a prompt.
-  const scrubbed = text.replace(/\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*("[^"]*"|'[^']*'|\S+)/gi, " ");
-  const match = ERROR_CODE.exec(scrubbed);
-  return match ? match[1] : "";
+  const scrubbed = redactSecrets(text).text;
+  const matches = scrubbed.match(/\b[A-Z][A-Z0-9_]+\b/g) || [];
+  return matches.find(code => KNOWN_CODES.has(code)) || "";
 }
 
 function failuresInWindow(state, name) {

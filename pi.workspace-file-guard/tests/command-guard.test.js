@@ -53,3 +53,35 @@ describe("assess", () => {
     assert.equal(guard.assess("echo $(rm -rf x)").decision, "ask");
   });
 });
+
+it("does not approve mutating subcommands as read-only", () => {
+  for (const command of ["git branch feature", "git tag v1.2.3", "git remote remove upstream", "sort --output=result.txt input.txt", "git diff --output=result.txt"]) {
+    assert.notEqual(guard.assess(command).decision, "allow", command);
+  }
+});
+
+it("only trusts explicitly supported read-only command forms", () => {
+  for (const command of [
+    "git diff --output result.txt",
+    "git log --ext-diff",
+    "git status --arbitrary-option",
+    "rg --pre helper src",
+    "rg --hostname-bin helper src",
+    "sort --compress-program helper src",
+    "./ls",
+    "find . -unknown",
+    "git",
+  ]) assert.notEqual(guard.assess(command).decision, "allow", command);
+  for (const command of ["git status --short", "git log --oneline -n 5", "git diff --stat", "ls -la src", "grep -rn TODO src", "rg --files src", "find . -type f"]) {
+    assert.equal(guard.assess(command).decision, "allow", command);
+  }
+});
+
+it("bounds oversized command assessments and refuses opaque syntax", () => {
+  const result = guard.assess("ls " + "x".repeat(100000));
+  assert.equal(result.decision, "ask");
+  assert.ok(JSON.stringify(result).length < 2000);
+  for (const line of ['ls "unterminated', 'ls (src)', 'ls %VARIABLE%', 'ls ^src', 'ls !variable!']) {
+    assert.notEqual(guard.assess(line).decision, "allow", line);
+  }
+});

@@ -20,12 +20,7 @@
  */
 
 const FIELD_NAMES = ["name", "description", "body"];
-const STOPWORDS = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "how",
-  "if", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "then",
-  "there", "these", "this", "to", "was", "when", "where", "which", "who", "why",
-  "will", "with", "you", "your", "use", "used", "using", "can", "should", "must",
-]);
+const { tokenize } = require("./lexical.cjs");
 /**
  * Tunables, named once.
  *
@@ -48,36 +43,6 @@ function clamp01(value) {
 function finiteOr(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
-}
-
-/**
- * Tokens for matching: lower-case, camelCase and snake_case split, CJK bigrams
- * kept whole (no spaces to split on), short tokens and stopwords dropped.
- */
-function tokenize(text) {
-  const raw = String(text == null ? "" : text);
-  if (!raw) return [];
-
-  const tokens = [];
-  const cjk = raw.match(/[\u3400-\u9FFF\uF900-\uFAFF]+/g) || [];
-  for (const run of cjk) {
-    for (let i = 0; i + 1 < run.length; i += 1) tokens.push(run.slice(i, i + 2));
-    if (run.length === 1) tokens.push(run);
-  }
-
-  const latin = raw
-    .replace(/[\u3400-\u9FFF\uF900-\uFAFF]+/g, " ")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .replace(/_/g, " ")
-    .toLowerCase();
-
-  for (const token of latin.split(/[^a-z0-9]+/)) {
-    if (token.length < 2) continue;
-    if (STOPWORDS.has(token)) continue;
-    tokens.push(token);
-  }
-  return tokens;
 }
 
 function emptyField() {

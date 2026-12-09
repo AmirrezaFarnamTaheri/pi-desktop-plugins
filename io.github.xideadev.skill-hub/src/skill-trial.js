@@ -40,6 +40,10 @@
 
 const crypto = require("node:crypto");
 const rank = require("./skill-rank.js");
+const MAX_INPUT_QUERIES = 4000;
+const MAX_SCORED_QUERIES = 1000;
+const MAX_QUERY_CHARS = 4096;
+const MAX_DESCRIPTION_CHARS = 16384;
 
 /**
  * Default distractor corpus: the hub's own skill names. Names only — a real
@@ -122,9 +126,9 @@ function resolveOptions(options) {
   const fraction = finiteOr(opts.trainFraction, DEFAULTS.trainFraction);
   return {
     trainFraction: fraction > 0 && fraction < 1 ? fraction : DEFAULTS.trainFraction,
-    maxQueries: positiveInt(opts.maxQueries, DEFAULTS.maxQueries),
-    margin: finiteOr(opts.margin, DEFAULTS.margin),
-    z: finiteOr(opts.z, DEFAULTS.z),
+    maxQueries: Math.min(MAX_SCORED_QUERIES, positiveInt(opts.maxQueries, DEFAULTS.maxQueries)),
+    margin: Math.max(0, Math.min(1, finiteOr(opts.margin, DEFAULTS.margin))),
+    z: Math.max(1.96, Math.min(5, finiteOr(opts.z, DEFAULTS.z))),
     falseTriggerTolerance: Math.max(0, finiteOr(opts.falseTriggerTolerance, DEFAULTS.falseTriggerTolerance)),
     regressionTolerance: Math.max(0, finiteOr(opts.regressionTolerance, DEFAULTS.regressionTolerance)),
     skillId: typeof opts.skillId === "string" && opts.skillId ? opts.skillId : DEFAULTS.skillId,
@@ -132,7 +136,7 @@ function resolveOptions(options) {
     ledger: options && options.ledger && typeof options.ledger.isCooled === "function" ? options.ledger : null,
     now: Number.isFinite(Number(options && options.now)) ? Number(options.now) : null,
     shape: options && options.shape !== undefined ? options.shape : null,
-    distractors: Array.isArray(opts.distractors) ? opts.distractors : HUB_DISTRACTORS,
+    distractors: Array.isArray(opts.distractors) ? opts.distractors.slice(0, 128) : HUB_DISTRACTORS,
   };
 }
 
@@ -351,54 +355,49 @@ function annotateWithLedger(result, context) {
  */
 function normalizeQueries(input) {
   const raw = Array.isArray(input) ? input : [];
-  const accepted = [];
-  const dropped = [];
-
-  raw.forEach((item, index) => {
+  const dropped = [], groups = new Map();
+  let duplicateCount = 0;
+  for (let index = 0; index < Math.min(raw.length, MAX_INPUT_QUERIES); index++) {
+    const item = raw[index];
     const isObject = item && typeof item === "object";
-    const text = textOf(isObject ? (item.text !== undefined ? item.text : item.query) : item).trim();
+    const text = textOf(isObject ? (item.text !== undefined ? item.text : item.query) : item);
     const expect = normalizeExpect(isObject ? item.expect : undefined);
-    if (!text) {
-      dropped.push({ index, reason: "empty query text" });
-      return;
+    if (!text.trim() || text.length > MAX_QUERY_CHARS || !expect) {
+      dropped.push({ index, reason: "empty, oversized or unlabelled query" });
+      continue;
     }
-    if (!expect) {
-      dropped.push({ index, reason: "missing or invalid expect (want \"trigger\" or \"no-trigger\")" });
-      return;
+    const normalized = text.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+    const previous = groups.get(normalized);
+    if (previous) {
+      duplicateCount++;
+      if (previous.expect !== expect) previous.conflict = true;
+      continue;
     }
-    accepted.push({ text, expect, index, hash: stableHash(text) });
-  });
-
+    groups.set(normalized, { text: normalized, expect, index, hash: stableHash(normalized), conflict: false });
+  }
+  const conflictingQueries = [...groups.values()].filter(item => item.conflict).length;
+  const accepted = [...groups.values()].filter(item => !item.conflict).map(({ conflict, ...item }) => item);
   accepted.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : a.index - b.index));
-  return { accepted, dropped };
+  return { accepted, dropped, duplicateCount, conflictingQueries, droppedForInputCap: Math.max(0, raw.length - MAX_INPUT_QUERIES) };
 }
 
-/**
- * Deterministic split: hash order, then first `trainFraction` as train.
- * Truncation is reported rather than silently scoring a subset.
+/** Deduplicate before splitting, so repeated queries cannot enter both arms
+ * of the dataset. Contradictory labels are excluded and explicitly reported.
  */
 function splitQueries(input, options) {
   const opts = resolveOptions(options);
-  const { accepted, dropped } = normalizeQueries(input);
-
-  const truncated = accepted.length > opts.maxQueries;
+  const { accepted, dropped, duplicateCount, conflictingQueries, droppedForInputCap } = normalizeQueries(input);
+  const truncated = accepted.length > opts.maxQueries || droppedForInputCap > 0;
   const kept = accepted.slice(0, opts.maxQueries);
   const cut = Math.max(0, Math.min(kept.length, Math.floor(kept.length * opts.trainFraction)));
-
   return {
     queries: kept,
     train: kept.slice(0, cut),
     heldOut: kept.slice(cut),
     dropped,
-    truncation: {
-      truncated,
-      received: Array.isArray(input) ? input.length : 0,
-      valid: accepted.length,
-      used: kept.length,
-      droppedForCap: accepted.length - kept.length,
-      droppedInvalid: dropped.length,
-      maxQueries: opts.maxQueries,
-    },
+    truncation: { truncated, received: Array.isArray(input) ? input.length : 0, valid: accepted.length,
+      used: kept.length, droppedForCap: accepted.length - kept.length, droppedForInputCap,
+      duplicateCount, conflictingQueries, droppedInvalid: dropped.length, maxQueries: opts.maxQueries },
     cut,
   };
 }
@@ -410,7 +409,7 @@ function buildArm(description, opts) {
       id: opts.skillId,
       path: "",
       name: opts.skillName,
-      description: textOf(description),
+      description: textOf(description).slice(0, MAX_DESCRIPTION_CHARS),
       body: "",
     },
   ];
@@ -423,8 +422,8 @@ function buildArm(description, opts) {
       id: name,
       path: "",
       name,
-      description: typeof item === "object" && item && typeof item.description === "string" ? item.description : "",
-      body: typeof item === "object" && item && typeof item.body === "string" ? item.body : "",
+      description: typeof item === "object" && item && typeof item.description === "string" ? item.description.slice(0, MAX_DESCRIPTION_CHARS) : "",
+      body: typeof item === "object" && item && typeof item.body === "string" ? item.body.slice(0, MAX_DESCRIPTION_CHARS) : "",
     });
   }
   return { skillId: opts.skillId, docs, index: rank.buildIndex(docs) };
@@ -592,7 +591,10 @@ function runTrial(input) {
 
   let verdict;
   let reason;
-  if (gates.length) {
+  if (split.truncation.conflictingQueries > 0) {
+    verdict = "Inconclusive";
+    reason = "Conflicting labels for equivalent queries; reconcile the dataset before claiming improvement.";
+  } else if (gates.length) {
     verdict = "Reject";
     reason = `hard gate ${gates[0].gate} failed: ${gates[0].detail}`;
   } else if (records.length < 2) {
@@ -600,6 +602,13 @@ function runTrial(input) {
     reason = split.queries.length
       ? `only ${records.length} usable query: a paired comparison needs at least 2`
       : "no usable labelled queries: pass [{ text, expect: \"trigger\" | \"no-trigger\" }]";
+  } else if (split.truncation.truncated || split.truncation.droppedInvalid > 0 ||
+      textOf(payload.incumbent).length > MAX_DESCRIPTION_CHARS || textOf(payload.candidate).length > MAX_DESCRIPTION_CHARS) {
+    verdict = "Inconclusive";
+    reason = "Input was incomplete or exceeded evaluation limits; no positive claim is supported.";
+  } else if ([train, heldOut].some(part => part.groups.trigger.n < 2 || part.groups.noTrigger.n < 2)) {
+    verdict = "Inconclusive";
+    reason = "Both splits need at least two unique queries of each label.";
   } else if (overall.zeroVariance && train.zeroVariance && heldOut.zeroVariance) {
     verdict = "Inconclusive";
     reason =
@@ -657,6 +666,8 @@ function runTrial(input) {
       distractors: incumbentArm.docs.length - 1,
     },
     writes: false,
+    evaluationKind: "local-ranker-proxy",
+    promotionApplied: false,
   };
 
   // Read-only annotation: the verdict above is final, the ledger only says

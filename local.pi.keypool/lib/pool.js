@@ -155,11 +155,9 @@ function normalizeKey(raw, index) {
 function normalizeAffinity(raw, keys) {
   if (!raw || typeof raw !== "object") return {};
   const known = new Set(keys.map((key) => key.id));
-  const out = {};
   const entries = Object.entries(raw).filter(([session, keyId]) => typeof session === "string" && session && known.has(keyId));
   // Newest last: keep the tail when trimming.
-  for (const [session, keyId] of entries.slice(-MAX_AFFINITY_SESSIONS)) out[session] = keyId;
-  return out;
+  return Object.fromEntries(entries.slice(-MAX_AFFINITY_SESSIONS));
 }
 
 function normalizePool(raw, providerId) {
@@ -184,6 +182,9 @@ function normalizePool(raw, providerId) {
     nextId,
     // sessionId → keyId, so a conversation keeps its key across restarts.
     affinity: normalizeAffinity(source.affinity, normalised),
+    // Receipts are committed with destination keys and survive restarts. Store
+    // validation rejects malformed or oversized receipt arrays before this path.
+    ...(Array.isArray(source.migrationReceipts) && source.migrationReceipts.length ? { migrationReceipts: source.migrationReceipts.map(r => ({ source: r.source, fingerprint: r.fingerprint })) } : {}),
     keys: normalised,
   };
 }
@@ -284,6 +285,42 @@ function findKey(pool, keyId) {
   return pool.keys.find((key) => key.id === String(keyId)) || null;
 }
 
+function clearKeyAffinity(pool, keyId) {
+  pool.affinity = Object.fromEntries(Object.entries(pool.affinity || {}).filter(([, id]) => id !== keyId));
+}
+
+/** Move a credential without making a currently throttled or disabled key eligible.
+ * A duplicate may be encountered again after a crash between destination save and
+ * source removal. Merge conservatively and idempotently; never transfer session pins.
+ */
+function adoptKey(pool, source, now) {
+  const at = nowOr(now);
+  const old = normalizeKey(source, 0);
+  let key = pool.keys.find(entry => entry.secret === old.secret);
+  const added = !key;
+  if (!key) key = addKey(pool, old, at);
+  const before = JSON.stringify(key);
+  const previous = normalizeKey(key, 0);
+  const newest = added || Number(old.lastOutcome?.at || 0) > Number(previous.lastOutcome?.at || 0) ? old : previous;
+  const last = (a, b) => Math.max(a || 0, b || 0) || null;
+  const activeReset = entry => quotaExhausted(entry, at) ? entry.quota.resetAt : 0;
+  key.enabled = previous.enabled && old.enabled;
+  key.createdAt = added ? old.createdAt || key.createdAt : Math.min(old.createdAt || key.createdAt, key.createdAt || old.createdAt);
+  key.assignedCount = Math.max(previous.assignedCount, old.assignedCount);
+  key.lastAssignedAt = last(previous.lastAssignedAt, old.lastAssignedAt);
+  key.lastUsedAt = last(previous.lastUsedAt, old.lastUsedAt);
+  key.cooldownUntil = Math.max(previous.cooldownUntil, old.cooldownUntil, activeReset(previous), activeReset(old));
+  key.backoffLevel = Math.max(previous.backoffLevel, old.backoffLevel);
+  key.lastOutcome = newest.lastOutcome;
+  key.quota = normalizeQuota(newest.quota);
+  const exhaustedUntil = Math.max(activeReset(previous), activeReset(old));
+  if (exhaustedUntil > at) {
+    key.quota.remainingRequests = 0;
+    key.quota.resetAt = exhaustedUntil;
+  }
+  return { added, changed: added || before !== JSON.stringify(key) };
+}
+
 function updateKey(pool, keyId, patch, now) {
   const key = findKey(pool, keyId);
   if (!key) throw new Error(`Unknown key: ${keyId}`);
@@ -295,12 +332,16 @@ function updateKey(pool, keyId, patch, now) {
       throw new Error(`A key needs at least ${MIN_SECRET_LENGTH} characters.`);
     }
     if (replacement.length > MAX_SECRET_LENGTH) throw new Error("That key is too long.");
-    key.secret = replacement;
-    // The old penalty described the old credential.
-    key.cooldownUntil = 0;
-    key.backoffLevel = 0;
-    key.lastOutcome = null;
-    key.quota = emptyQuota();
+    if (replacement !== key.secret) {
+      if (pool.keys.some(entry => entry.id !== key.id && entry.secret === replacement)) throw new Error("That key is already in the pool.");
+      key.secret = replacement;
+      // The old penalty and session pins described a different credential.
+      clearKeyAffinity(pool, key.id);
+      key.cooldownUntil = 0;
+      key.backoffLevel = 0;
+      key.lastOutcome = null;
+      key.quota = emptyQuota();
+    }
   }
   if (Number.isFinite(Number(source.weight))) {
     key.weight = clamp(Math.round(Number(source.weight)), 1, MAX_WEIGHT);
@@ -334,6 +375,7 @@ function removeKey(pool, keyId) {
   if (index === -1) throw new Error(`Unknown key: ${keyId}`);
   const [removed] = pool.keys.splice(index, 1);
   if (pool.cursor === removed.id) pool.cursor = null;
+  clearKeyAffinity(pool, removed.id);
   return removed;
 }
 
@@ -517,12 +559,12 @@ function noteResult(pool, keyId, result, now) {
   // floor still applies so a server that keeps saying "retry in 1s" cannot
   // pin the pool into a hot retry loop.
   const backoff = base * 2 ** (key.backoffLevel - 1);
-  const penalty = Number.isFinite(hinted) && hinted > 0 ? Math.max(hinted, backoff) : backoff;
-  key.cooldownUntil = at + clamp(penalty, 1_000, MAX_COOLDOWN_MS);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   if (kind === "auth") {
     // An auth failure will not heal by waiting a few seconds: hold it until an
     // operator re-probes or re-enables the key.
-    key.cooldownUntil = at + clamp(Math.max(penalty, BASE_COOLDOWN_MS.auth), 1_000, MAX_COOLDOWN_MS);
+    key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + Math.max(penalty, BASE_COOLDOWN_MS.auth));
   }
   if (source.disable === true) key.enabled = false;
   return key;
@@ -634,6 +676,7 @@ module.exports = {
   normalizeKey,
   normalizeQuota,
   addKey,
+  adoptKey,
   parseKeyBatch,
   MAX_BATCH_KEYS,
   updateKey,

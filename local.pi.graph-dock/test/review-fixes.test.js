@@ -78,3 +78,29 @@ test("a real call in the body still produces the edge", () => {
   const built = symbols.buildSymbolGraph([app, UTIL], [{ from: "app.js", to: "util.js" }]);
   assert.equal(built.calls.length, 1);
 });
+
+test("privacy scan recognizes complete and unterminated private-key blocks and supported webhooks", () => {
+  const privacy = require("../shared/privacy.cjs");
+  const begin = "-----BEGIN " + "PRIVATE KEY-----";
+  const end = "-----END " + "PRIVATE KEY-----";
+  for (const input of [
+    begin + "\nfixture-body\n" + end,
+    begin + "\nfixture-body",
+    "https://hooks.slack.com/services/fixture/a/b",
+    "https://discord.com/api/webhooks/fixture/value",
+    "https://discordapp.com/api/webhooks/fixture/value",
+    "https://example.webhook.office.com/webhookb2/fixture",
+  ]) {
+    assert.equal(privacy.hasStrongSecret(input), true);
+    assert.notEqual(privacy.redactSecrets(input).text, input);
+  }
+  assert.doesNotMatch(privacy.redactSecrets(begin + "\nfixture-body").text, /fixture-body/);
+});
+
+test("repeated URL prefixes do not cause repeated suffix scans", () => {
+  const privacy = require("../shared/privacy.cjs");
+  const input = "https://".repeat(32768);
+  const started = performance.now();
+  assert.equal(privacy.hasStrongSecret(input), false);
+  assert.ok(performance.now() - started < 2500, "bounded 256 KiB privacy scan must not stall for seconds");
+});

@@ -141,3 +141,76 @@ test("Graph Dock uses the shared host appearance and has Chinese localization fo
   assert.match(html, /"Project overview":"项目总览"/);
   assert.match(html, /data-i18n="Working tree"/);
 });
+
+test("scanner excludes sensitive paths, strong credential contents and malformed UTF-8 from source evidence", () => {
+  const root = fixture();
+  try {
+    fs.mkdirSync(path.join(root, "secrets"));
+    fs.writeFileSync(path.join(root, "secrets", "private.js"), "export const confidential = 1;");
+    fs.writeFileSync(path.join(root, "credentials.js"), "export const credential = 1;");
+    fs.writeFileSync(path.join(root, "token.js"), "const value = 'sk-" + "A".repeat(32) + "';\nimport './src/app';");
+    fs.writeFileSync(path.join(root, "invalid.js"), Buffer.from([0xff, 0x00, 0xfe]));
+    const graph = buildGraph(root, { captureSymbols: true });
+    assert.ok(!graph.nodes.some(n => n.id === "secrets/private.js" || n.id === "credentials.js"));
+    assert.ok(!graph.symbolSources.some(n => ["token.js", "invalid.js"].includes(n.id)));
+    assert.ok(!graph.edges.some(e => ["token.js", "invalid.js"].includes(e.from)));
+    assert.ok(graph.scanDiagnostics.credentialContent >= 1);
+    assert.ok(graph.scanDiagnostics.invalidText >= 1);
+    assert.equal(graph.partial, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("scanner has deterministic traversal and reports aggregate source budget omissions", () => {
+  const root = fixture();
+  try {
+    const first = buildGraph(root, { maxInputBytes: 64 });
+    const second = buildGraph(root, { maxInputBytes: 64 });
+    assert.deepEqual(first.nodes.map(n => n.id), second.nodes.map(n => n.id));
+    assert.ok(first.scanDiagnostics.inputBytes <= 64);
+    assert.ok(first.scanDiagnostics.budgetSkipped > 0);
+    assert.equal(first.partial, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("panel graph requests cannot select a different workspace root", async () => {
+  const root = fixture(), other = fixture();
+  const old = globalThis.pi;
+  globalThis.pi = { workspace: { get: async () => ({ path: root }) } };
+  try {
+    const result = await require("../main").onPanelInvoke("graph.data", { root: other });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /workspace/i);
+  } finally {
+    globalThis.pi = old;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test("ordinary excluded implementation directories do not falsely mark an otherwise complete scan as partial", () => {
+  const root = fixture();
+  try {
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), "fixture");
+    const graph = buildGraph(root);
+    assert.equal(graph.partial, false);
+    assert.equal(graph.scanDiagnostics.pathSkipped, 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("reveal refuses an alias that points outside the verified workspace", async () => {
+  const root = fixture(), other = fixture();
+  const old = globalThis.pi;
+  const revealed = [];
+  globalThis.pi = { workspace: { get: async () => ({ path: root }) }, fs: { reveal: async file => revealed.push(file) } };
+  try {
+    fs.symlinkSync(other, path.join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const result = await require("../main").onPanelInvoke("graph.reveal", { root, path: "alias/README.md" });
+    assert.equal(result.ok, false);
+    assert.equal(revealed.length, 0);
+  } finally {
+    globalThis.pi = old;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});

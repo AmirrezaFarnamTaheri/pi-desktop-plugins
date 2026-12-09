@@ -45,7 +45,8 @@ function redactValue(value) {
 function isVerifiedOrigin(origin) {
   if (typeof origin !== "string" || !origin || origin === "null") return false;
   try {
-    return new URL(origin).origin === origin;
+    const url = new URL(origin);
+    return ["http:", "https:"].includes(url.protocol) && url.origin === origin;
   } catch {
     return false;
   }
@@ -150,8 +151,9 @@ function exportScript() {
 }
 
 /** One cookie as `Network.setCookie` wants it; unknown fields are dropped. */
-function cookieParams(cookie) {
+function cookieParams(cookie, origin) {
   const params = { name: String(cookie.name), value: String(cookie.value == null ? "" : cookie.value) };
+  if (origin) params.url = origin + "/";
   if (cookie.domain) params.domain = String(cookie.domain);
   if (cookie.path) params.path = String(cookie.path);
   if (typeof cookie.httpOnly === "boolean") params.httpOnly = cookie.httpOnly;
@@ -171,7 +173,10 @@ function cookieParams(cookie) {
  */
 function importScript(state, options) {
   const clear = options && options.clear === true;
+  const expected = options && options.expectedOrigin;
   return `(async () => {
+  const expectedOrigin = ${JSON.stringify(expected || null)};
+  if (expectedOrigin && location.origin !== expectedOrigin) return { ok: false, notes: ["origin changed before page storage write"] };
   const state = ${JSON.stringify(state)};
   const clear = ${clear ? "true" : "false"};
   const MAX_RECORDS = ${MAX_RECORDS};
@@ -214,12 +219,15 @@ function importScript(state, options) {
       try {
         const tx = db.transaction(store.name, "readwrite");
         const objectStore = tx.objectStore(store.name);
+        let written = 0;
         for (const record of (store.records || []).slice(0, MAX_RECORDS)) {
           if (store.keyPath == null && record.key != null) objectStore.put(record.value, record.key);
           else objectStore.put(record.value);
-          result.indexedDB += 1;
+          written += 1;
         }
-        await new Promise((resolve) => { tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve(); });
+        const committed = await new Promise((resolve) => { tx.oncomplete = () => resolve(true); tx.onerror = () => resolve(false); tx.onabort = () => resolve(false); });
+        if (committed) result.indexedDB += written;
+        else result.notes.push("indexedDB:" + database.name + "/" + store.name + ":transaction-failed");
       } catch { result.notes.push("indexedDB:" + database.name + "/" + store.name + ":write-failed"); }
     }
     try { db.close(); } catch { /* nothing to close */ }
@@ -229,8 +237,10 @@ function importScript(state, options) {
 }
 
 /** Page script: the non-HttpOnly cookie fallback when `Network.setCookie` is denied. */
-function cookieScript(cookies) {
+function cookieScript(cookies, expectedOrigin) {
   return `(() => {
+  const expectedOrigin = ${JSON.stringify(expectedOrigin || null)};
+  if (expectedOrigin && location.origin !== expectedOrigin) return { ok: false, written: [], skipped: [] };
   const cookies = ${JSON.stringify(cookies)};
   const written = [], skipped = [];
   for (const cookie of cookies) {
@@ -242,7 +252,9 @@ function cookieScript(cookies) {
       if (cookie.secure) text += "; secure";
       if (cookie.sameSite) text += "; samesite=" + String(cookie.sameSite).toLowerCase();
       document.cookie = text;
-      written.push(cookie.name);
+      const pair = encodeURIComponent(cookie.name) + "=" + encodeURIComponent(cookie.value || "");
+      if (document.cookie.split(";").some(item => item.trim() === pair)) written.push(cookie.name);
+      else skipped.push(cookie.name);
     } catch { skipped.push(cookie.name); }
   }
   return { written: written, skipped: skipped };
@@ -367,7 +379,8 @@ async function exportState(deps, options) {
   const raw = await deps.evaluate(exportScript());
   const { state, notes } = normalizeState(raw);
   if (!state) return { ok: false, error: "Page returned no storage state", notes };
-  if (!state.origin && raw && typeof raw.origin === "string") state.origin = raw.origin;
+  if (!isVerifiedOrigin(state.origin)) return { ok: false, error: "Cannot verify the captured page origin.", notes };
+
   // Cookies with flags (HttpOnly, domain, expiry) only exist on the Network side;
   // document.cookie is the fallback and cannot see the HttpOnly ones.
   let httpOnly = false;
@@ -405,70 +418,94 @@ async function exportState(deps, options) {
  * Write a state into the attached target. Cookies go through CDP when allowed,
  * then everything else through one page script.
  */
+let importActive = false;
+
+async function verifiedTarget(deps) {
+  if (typeof deps.targetId !== "function") return null;
+  try {
+    const id = await deps.targetId();
+    return typeof id === "string" && id.length > 0 && id.length <= 256 ? id : null;
+  } catch { return null; }
+}
+
 async function importState(rawState, deps, options) {
+  if (importActive) return { ok: false, error: "A storage import is already active.", notes: [] };
+  importActive = true;
+  try { return await importStateOnce(rawState, deps, options); }
+  finally { importActive = false; }
+}
+
+async function importStateOnce(rawState, deps, options) {
   const settings = options || {};
   const { state, notes } = normalizeState(rawState);
   if (!state) return { ok: false, error: "state is not an object", notes };
-  // A state is scoped to one origin, and writing it into a page on another origin
-  // hands that site's scripts every exported value. Ask the page what it is first,
-  // unless the caller already knows and passed it in.
-  let pageOrigin = typeof settings.pageOrigin === "string" ? settings.pageOrigin : "";
-  if (settings.allowCrossOrigin !== true) {
-    if (!pageOrigin) {
-      try {
-        pageOrigin = await deps.evaluate("location.origin");
-      } catch {
-        pageOrigin = "";
-      }
-    }
+  const guarded = settings.allowCrossOrigin !== true;
+  let pageOrigin = null;
+  if (guarded) {
+    try { pageOrigin = await deps.evaluate("location.origin"); } catch { /* fail closed */ }
     if (!isVerifiedOrigin(state.origin) || !isVerifiedOrigin(pageOrigin)) {
-      return {
-        ok: false,
-        error: !isVerifiedOrigin(state.origin)
-          ? "Cannot verify the captured state origin. Capture a new state on its original page before importing."
-          : "Cannot verify the attached page origin. Open the matching origin and retry.",
-        notes: [...notes, "origin guard refused the import"],
-      };
+      return { ok: false, error: !isVerifiedOrigin(state.origin)
+        ? "Cannot verify the captured state origin. Capture a new state on its original page before importing."
+        : "Cannot verify the attached page origin. Open the matching origin and retry.",
+        notes: [...notes, "origin guard refused the import"] };
+    }
+    if (state.origin !== pageOrigin || (settings.pageOrigin && settings.pageOrigin !== pageOrigin)) {
+      return { ok: false, error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first and retry.`,
+        notes: [...notes, "origin guard refused the import"] };
     }
   }
-  if (settings.allowCrossOrigin !== true && state.origin !== pageOrigin) {
-    return {
-      ok: false,
-      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first and retry.`,
-      notes: [...notes, "origin guard refused the import"],
-    };
-  }
+  const expectedOrigin = guarded ? pageOrigin : null;
+  const expectedTarget = settings.targetId || null;
+  const targetMatches = async () => !expectedTarget || await verifiedTarget(deps) === expectedTarget;
   const cookieResult = { written: 0, skipped: 0 };
-  let refused = "";
+  let pageWriteStarted = false;
+  const fail = (error) => ({ ok: false, error, partial: cookieResult.written > 0 || pageWriteStarted, cookies: cookieResult, notes });
+  if (!await targetMatches()) return fail("Browser target changed before import.");
+
+  const pending = [];
   for (const cookie of state.cookies) {
+    if (expectedOrigin && cookie.domain && !hostMatches(cookie.domain, hostOf(expectedOrigin))) {
+      cookieResult.skipped += 1;
+      continue;
+    }
+    if (!await targetMatches()) return fail("Browser target changed during import.");
     try {
-      await deps.cdp({ method: "Network.setCookie", params: cookieParams(cookie) });
+      const result = await deps.cdp({ method: "Network.setCookie", params: cookieParams(cookie, expectedOrigin) });
+      if (result?.success !== true && result?.result?.success !== true) throw new Error("Unconfirmed cookie write");
       cookieResult.written += 1;
-    } catch (error) {
-      // The domain is not allowed: write what a page script can, and say what it cannot.
-      refused = String((error && error.message) || error);
-      break;
+    } catch {
+      pending.push(cookie);
     }
   }
-  if (refused && state.cookies.length) {
-    const fallback = await deps.evaluate(cookieScript(state.cookies));
-    cookieResult.written = Array.isArray(fallback && fallback.written) ? fallback.written.length : 0;
-    cookieResult.skipped = Array.isArray(fallback && fallback.skipped) ? fallback.skipped.length : state.cookies.length;
-    notes.push("Network.setCookie refused (" + refused + "); used document.cookie, HttpOnly cookies skipped");
+  if (pending.length) {
+    if (!await targetMatches()) return fail("Browser target changed before cookie fallback.");
+    let fallback;
+    try { fallback = await deps.evaluate(cookieScript(pending, expectedOrigin)); }
+    catch { /* report failed fallback */ }
+    if (fallback?.ok === false) return fail("Page origin changed before cookie fallback.");
+    const written = Array.isArray(fallback?.written) ? Math.min(pending.length, fallback.written.length) : 0;
+    cookieResult.written += written;
+    cookieResult.skipped += pending.length - written;
+    notes.push("Network.setCookie refused or unconfirmed; used document.cookie, HttpOnly cookies skipped");
   }
 
-  const page = await deps.evaluate(importScript(state, { clear: settings.clear === true }));
-  const counts = page && typeof page === "object" ? page : {};
-  if (Array.isArray(counts.notes)) notes.push(...counts.notes);
-  return {
-    ok: true,
-    origin: state.origin || null,
-    cookies: cookieResult,
-    localStorage: Number(counts.localStorage) || 0,
-    sessionStorage: Number(counts.sessionStorage) || 0,
-    indexedDB: Number(counts.indexedDB) || 0,
-    notes: [...new Set(notes)],
-  };
+  if (!await targetMatches()) return fail("Browser target changed before page storage write.");
+  let page;
+  pageWriteStarted = true;
+  try { page = await deps.evaluate(importScript(state, { clear: settings.clear === true, expectedOrigin })); }
+  catch { return fail("Page storage write failed."); }
+  if (!page || typeof page !== "object" || page.ok === false) {
+    return fail("Page storage write was not confirmed; the page may have navigated.");
+  }
+  if (Array.isArray(page.notes)) notes.push(...page.notes);
+  const localStorage = Number(page.localStorage) || 0;
+  const sessionStorage = Number(page.sessionStorage) || 0;
+  const indexedDB = Number(page.indexedDB) || 0;
+  const partial = cookieResult.skipped > 0 || localStorage < state.localStorage.length ||
+    sessionStorage < state.sessionStorage.length || indexedDB < summarize(state).indexedDB.records ||
+    (Array.isArray(page.notes) && page.notes.length > 0);
+  return { ok: true, partial, origin: state.origin || null, cookies: cookieResult,
+    localStorage, sessionStorage, indexedDB, notes: [...new Set(notes)] };
 }
 
 /**
@@ -482,53 +519,62 @@ async function importState(rawState, deps, options) {
  * — a single-page app that drops storage on a route change is what this exists
  * for — and at most MAX_REAPPLY times, so a redirect loop cannot spin.
  */
-let armed = null;
-let lastUrl = "";
-let applied = 0;
+const armedByTarget = new Map();
+const ARM_TTL_MS = 15 * 60 * 1000;
+const MAX_ARMED_TARGETS = 8;
 
-function arm(rawState) {
+function pruneArmed(now = Date.now()) {
+  for (const [id, entry] of armedByTarget) if (entry.expiresAt <= now) armedByTarget.delete(id);
+}
+
+function arm(rawState, targetId) {
   const { state, notes } = normalizeState(rawState);
-  armed = state && state.origin ? state : null;
-  lastUrl = "";
-  applied = 0;
-  if (!armed) return { armed: false, notes: [...notes, "state has no origin; nothing to re-apply"] };
-  return { armed: true, origin: armed.origin, notes };
+  pruneArmed();
+  if (typeof targetId !== "string" || !targetId || !isVerifiedOrigin(state?.origin)) {
+    return { armed: false, notes: [...notes, "Verified browser target and origin are required for automatic reapplication."] };
+  }
+  armedByTarget.delete(targetId);
+  while (armedByTarget.size >= MAX_ARMED_TARGETS) armedByTarget.delete(armedByTarget.keys().next().value);
+  const expiresAt = Date.now() + ARM_TTL_MS;
+  armedByTarget.set(targetId, { state, lastUrl: "", applied: 0, running: false, expiresAt });
+  return { armed: true, origin: state.origin, expiresAt, notes };
 }
 
-function disarm() {
-  armed = null;
-  lastUrl = "";
-  applied = 0;
+function disarm(targetId) {
+  if (typeof targetId === "string" && targetId) armedByTarget.delete(targetId);
+  else if (arguments.length === 0) armedByTarget.clear();
 }
 
-function armedOrigin() {
-  return armed ? armed.origin : null;
+function armedOrigin(targetId) {
+  pruneArmed();
+  return armedByTarget.get(targetId)?.state.origin || null;
 }
 
-/** Apply the armed state once per new URL inside its origin, up to MAX_REAPPLY. */
 async function syncFrom(url, deps) {
-  if (!armed) return null;
+  pruneArmed();
+  if (!armedByTarget.size) return null;
+  const targetId = await verifiedTarget(deps);
+  const entry = armedByTarget.get(targetId);
+  if (!entry || entry.running) return null;
   const href = String(url || "");
-  let origin = "";
+  let origin;
+  try { origin = new URL(href).origin; } catch { return null; }
+  if (origin !== entry.state.origin || href === entry.lastUrl) return null;
+  if (entry.applied >= MAX_REAPPLY) return { ok: false, origin,
+    reason: "re-applied " + MAX_REAPPLY + " times; not again until the state is re-armed", notes: [] };
+  entry.running = true;
+  entry.applied += 1;
   try {
-    origin = new URL(href).origin;
-  } catch {
-    return null;
-  }
-  if (origin !== armed.origin) return null;
-  if (href === lastUrl) return null;
-  if (applied >= MAX_REAPPLY) {
-    return { ok: false, origin, reason: "re-applied " + MAX_REAPPLY + " times; not again until the state is re-armed", notes: [] };
-  }
-  const result = await importState(armed, deps, { clear: false, pageOrigin: origin });
-  lastUrl = href;
-  applied += 1;
-  return { ...result, reapplied: true };
+    const result = await importState(entry.state, deps, { clear: false, pageOrigin: origin, targetId });
+    if (result.ok && !result.partial) entry.lastUrl = href;
+    return { ...result, reapplied: result.ok && !result.partial };
+  } finally { entry.running = false; }
 }
 
 module.exports = {
   exportState,
   importState,
+  verifiedTarget,
   normalizeState,
   redactState,
   summarize,

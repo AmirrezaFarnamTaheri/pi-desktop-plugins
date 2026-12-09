@@ -31,20 +31,61 @@ const DENY = [
   { re: /^(?:net|useradd|usermod|passwd|chpasswd)$/i, why: "changes accounts or passwords" },
 ];
 
-const ALLOW = [
-  // Only git needs a sub-command gate: `git clean` is not read-only, `ls -la` is.
-  { re: /^(?:git)$/i, argRe: /^(?:status|diff|log|show|rev-parse|branch|remote|tag|ls-files)$/i },
-  { re: /^(?:ls|dir|gci|get-childitem|find|where|which)$/i },
-  { re: /^(?:cat|type|gc|get-content|head|tail)$/i },
-  { re: /^(?:grep|rg|findstr|select-string|ag)$/i },
-  { re: /^(?:wc|sort|uniq|measure-object)$/i },
-];
-
-const READ_ONLY_FLAGS = /^(?:-[A-Za-z-]*|--[A-Za-z-]+|\.{0,2}\/[\w./-]+|[\w./-]+|=.*)$/;
+// Deliberately small, reviewable allow lists. A new option is unknown until
+// its semantics have been reviewed. This is not a shell parser or a sandbox:
+// aliases, executable lookup, environment and Git configuration remain ambient.
+const MAX_COMMAND_CHARS = 8192;
+const MAX_LEAVES = 128;
+const flags = (short, long = []) => ({ short: new Set(short), long: new Set(long) });
+const GIT_FLAGS = {
+  status: flags("sb", ["--short", "--branch", "--porcelain", "--long", "--no-ahead-behind", "--untracked-files", "--ignored"]),
+  diff: flags("w", ["--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--check", "--cached", "--staged", "--no-ext-diff", "--no-textconv", "--no-color", "--word-diff", "--ignore-space-change"]),
+  log: flags("np", ["--oneline", "--stat", "--graph", "--decorate", "--all", "--no-merges", "--merges", "--name-only", "--name-status", "--no-color", "--no-ext-diff", "--no-textconv"]),
+  show: flags("s", ["--stat", "--name-only", "--name-status", "--no-color", "--no-ext-diff", "--no-textconv"]),
+  "rev-parse": flags("", ["--show-toplevel", "--git-dir", "--is-inside-work-tree", "--verify", "--short", "--abbrev-ref"]),
+  "ls-files": flags("ctmod", ["--cached", "--others", "--modified", "--deleted", "--exclude-standard"]),
+};
+const COMMAND_FLAGS = {
+  ls: flags("alhArt1dS", ["--all", "--almost-all", "--human-readable", "--recursive", "--directory", "--sort"]),
+  dir: flags("alhArt1dS", ["--all", "--almost-all", "--human-readable", "--directory"]),
+  cat: flags("nbvETAs", ["--number", "--number-nonblank", "--show-all", "--show-ends", "--show-tabs", "--squeeze-blank"]),
+  head: flags("nqc", ["--lines", "--bytes", "--quiet", "--verbose"]),
+  tail: flags("nqc", ["--lines", "--bytes", "--quiet", "--verbose"]),
+  grep: flags("rRniIvclLwoxEFHhqeABC", ["--recursive", "--line-number", "--ignore-case", "--invert-match", "--count", "--files-with-matches", "--fixed-strings", "--extended-regexp", "--include", "--exclude", "--exclude-dir", "--color"]),
+  rg: flags("nivilLwoxFHhqeABCgSsu", ["--files", "--hidden", "--glob", "--fixed-strings", "--line-number", "--ignore-case", "--count", "--files-with-matches", "--no-ignore", "--no-heading", "--color"]),
+  wc: flags("lwmcL", ["--lines", "--words", "--chars", "--bytes", "--max-line-length"]),
+  sort: flags("rnuifbMgh", ["--reverse", "--numeric-sort", "--unique", "--ignore-case", "--check", "--stable"]),
+  uniq: flags("cdui", ["--count", "--repeated", "--unique", "--ignore-case"]),
+  which: flags("a", []),
+  where: flags("", []),
+};
+const PLAIN_ARGUMENT = /^[\w./:@+-]+$/u;
+const FIND_OPTIONS = new Set(["-type", "-name", "-iname", "-path", "-ipath", "-maxdepth", "-mindepth", "-print", "-print0", "-size", "-mtime", "-mmin", "-empty", "-not", "-and", "-or", "-a", "-o"]);
+function knownArguments(args, policy) {
+  return args.every(arg => {
+    if (arg === "--") return true;
+    if (arg.startsWith("--")) return policy.long.has(arg);
+    if (arg.startsWith("-") && arg !== "-") return /^[A-Za-z0-9]+$/.test(arg.slice(1)) && [...arg.slice(1)].every(ch => policy.short.has(ch));
+    return PLAIN_ARGUMENT.test(arg);
+  });
+}
+function knownReadOnly(name, leaf, args) {
+  const executable = leaf.trim().split(/\s+/)[0];
+  if (executable !== name) return false; // qualified or custom executable
+  if (name === "git") {
+    const [sub, ...rest] = args;
+    if (["branch", "tag", "remote"].includes(sub)) return !rest.length || (sub === "remote" && rest.length === 1 && rest[0] === "-v");
+    return Object.hasOwn(GIT_FLAGS, sub) && knownArguments(rest, GIT_FLAGS[sub]);
+  }
+  if (name === "find") return args.length > 0 && args.every(arg => arg.startsWith("-") ? FIND_OPTIONS.has(arg) : PLAIN_ARGUMENT.test(arg));
+  return Object.hasOwn(COMMAND_FLAGS, name) && knownArguments(args, COMMAND_FLAGS[name]);
+}
 
 /** Split a command line into leaf commands, including `$( … )` and backticks. */
 function decompose(command) {
-  const text = String(command || "").replace(/\r/g, "");
+  const raw = String(command || "");
+  if (raw.length > MAX_COMMAND_CHARS) return [];
+  const text = raw.replace(/\r/g, "");
   const leaves = [];
   let current = "";
   let depth = 0;
@@ -141,14 +182,23 @@ function classifyLeaf(leaf) {
     return { decision: "ask", reason: "sort: -o writes a file", command: leaf };
   }
 
-  for (const rule of ALLOW) {
-    if (!rule.re.test(name)) continue;
-    const args = argumentsOf(leaf);
-    if (rule.argRe && args.length > 0 && !rule.argRe.test(args[0])) break; // e.g. `git clean` is not read-only
-    if (args.every((arg) => READ_ONLY_FLAGS.test(arg))) {
-      return { decision: "allow", reason: `${name}: read-only`, command: leaf };
+  // Subcommands with read and write forms need a conservative argument policy.
+  const args = argumentsOf(leaf);
+  if (name === "git") {
+    const [sub, ...rest] = args;
+    if (["branch", "tag", "remote"].includes(sub) && rest.length &&
+        !(sub === "remote" && rest.length === 1 && rest[0] === "-v")) {
+      return { decision: "ask", reason: "git: potentially mutating sub-command arguments", command: leaf };
     }
-    break;
+    if (rest.some(arg => /^(?:--output(?:=|$)|--ext-diff$|--textconv$)/.test(arg))) {
+      return { decision: "ask", reason: "git: output or external execution option", command: leaf };
+    }
+  }
+  if (name === "sort" && args.some(arg => /^-o|^--output(?:=|$)/.test(arg))) {
+    return { decision: "ask", reason: "sort: output option writes a file", command: leaf };
+  }
+  if (knownReadOnly(name, leaf, args)) {
+    return { decision: "allow", reason: `${name}: supported read-only form`, command: leaf };
   }
 
   return { decision: "ask", reason: `${name}: not on the allow list`, command: leaf };
@@ -163,7 +213,9 @@ function assess(command) {
   const raw = String(command || "");
   if (!raw.trim()) return { decision: "ask", reasons: ["empty command line"], leaves: [] };
 
+  if (raw.length > MAX_COMMAND_CHARS) return { decision: "ask", reasons: ["command length exceeds assessment limit"], leaves: [] };
   const leaves = decompose(raw);
+  if (leaves.length > MAX_LEAVES) return { decision: "ask", reasons: ["command count exceeds assessment limit"], leaves: [] };
   const results = leaves.map((leaf) => classifyLeaf(leaf));
   const reasons = results.map((result) => `${result.decision}: ${result.reason}`);
 
@@ -174,6 +226,12 @@ function assess(command) {
     return { decision: "ask", reasons: [...reasons, "redirects output: the destination is not the terminal"], leaves };
   }
 
+  // Unknown shell expansion, background execution and redirection are not
+  // read-only evidence. This remains advisory, not a sandbox.
+  if ((!results.length || /[\x24\x60&<>\\(){}%!?^\r]/.test(raw.replace(/&&/g, ""))) &&
+      !results.some(result => result.decision === "deny")) {
+    return { decision: "ask", reasons: [...reasons, "unverified shell syntax"], leaves };
+  }
   const worst = results.some((result) => result.decision === "deny")
     ? "deny"
     : results.every((result) => result.decision === "allow")

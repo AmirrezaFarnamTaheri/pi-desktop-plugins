@@ -216,3 +216,9 @@ describe("absolute relevance", () => {
   });
 });
 
+
+it("preserves non-Latin words and accent-folded Latin queries", () => {
+  assert.ok(rank.tokenize("déploiement").includes("deploiement"));
+  assert.ok(rank.tokenize("تجارت").includes("تجارت"));
+  assert.ok(rank.tokenize("развертывание").includes("развертывание"));
+});
