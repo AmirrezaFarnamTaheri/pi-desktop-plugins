@@ -330,3 +330,37 @@ test("provider mutation lock rejects overlapping writers and releases after fail
     assert.equal(store.withLock("openai", () => 42), 42);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("recovery, direct writes and removal cannot race with a cooperating writer", () => {
+  const dir = tempDir();
+  try {
+    const owner = storage.createStore(dir);
+    const rival = storage.createStore(dir);
+    const value = { version: 1, providerId: "openai", keys: [] };
+    owner.write("openai", value);
+    owner.write("openai", value);
+    fs.writeFileSync(owner.file("openai"), "{ damaged");
+    owner.withLock("openai", () => {
+      assert.throws(() => rival.read("openai"), /locked/i);
+      assert.throws(() => rival.write("openai", value), /locked/i);
+      assert.throws(() => rival.remove("openai"), /locked/i);
+      assert.equal(fs.readFileSync(owner.file("openai"), "utf8"), "{ damaged");
+      assert.deepEqual(owner.read("openai"), value);
+      owner.write("openai", value);
+    });
+    assert.deepEqual(rival.read("openai"), value);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("multi-provider transaction releases every lock when one provider is busy", () => {
+  const dir = tempDir();
+  try {
+    const owner = storage.createStore(dir);
+    const rival = storage.createStore(dir);
+    owner.withLock("zai", () => {
+      assert.throws(() => rival.withLocks(["zai", "openai"], () => assert.fail("busy transaction ran")), /locked/i);
+      assert.equal(rival.withLock("openai", () => 42), 42);
+    });
+    assert.equal(rival.withLocks(["zai", "openai", "zai"], () => 17), 17);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

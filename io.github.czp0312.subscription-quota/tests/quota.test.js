@@ -174,3 +174,36 @@ test('server cooldown is enforced at the request boundary and isolated by creden
     assert.equal(calls, 2, 'another credential has an independent cooldown');
   } finally { globalThis.pi = prevPi; }
 });
+
+test("an active server cooldown survives plugin restart without persisting credentials", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quota-restart-"));
+  const prevPi = globalThis.pi;
+  const entry = require.resolve("../main.js");
+  const old = require.cache[entry];
+  let calls = 0;
+  globalThis.pi = {
+    plugin: { getDataPath: async () => dir },
+    net: { fetch: async () => {
+      calls++;
+      return { status: 429, headers: { "Retry-After": "600" }, bodyText: "{}" };
+    } },
+  };
+  const vendor = { id: "restart", name: "Restart" };
+  const settings = { sources: [{ vendor: "restart", url: "https://example.com/restart-quota" }], credentials: { restart: "fixture-private-credential" } };
+  try {
+    await assert.rejects(() => quota.collectGeneric(settings, vendor), e => e.retryAt > Date.now());
+    delete require.cache[entry];
+    const restarted = require("../main.js");
+    await assert.rejects(() => restarted.collectGeneric(settings, vendor), e => e.retryAt > Date.now());
+    assert.equal(calls, 1);
+    const ledger = fs.readFileSync(path.join(dir, "quota-cooldowns.json"), "utf8");
+    assert.doesNotMatch(ledger, /fixture-private-credential|example\.com/);
+    fs.writeFileSync(path.join(dir, "quota-cooldowns.json"), "{ damaged");
+    await assert.rejects(() => restarted.collectGeneric({ ...settings, credentials: { restart: "other-fixture" } }, vendor), /cooldown|ledger/i);
+    assert.equal(calls, 1, "damaged persisted cooldowns must not be bypassed");
+  } finally {
+    require.cache[entry] = old;
+    globalThis.pi = prevPi;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

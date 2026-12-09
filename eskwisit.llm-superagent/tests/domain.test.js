@@ -525,3 +525,17 @@ describe("review regressions", () => {
     assert.equal(out.candidates[0].trigger_id, i.trigger_id);
   });
 });
+
+it("retains worker evidence if committing a completed ticket fails", async () => {
+  const env = await setup({ cleanupTickets: true });
+  await accepted(env);
+  env.report("login-timeout", 1, READY);
+  const write = env.pi.fs.writeText;
+  env.pi.fs.writeText = async (p, data) => {
+    if (p === ".superagent/state.json") throw new Error("simulated commit failure");
+    return write(p, data);
+  };
+  await assert.rejects(env.call("ticket", { action: "report", ticket: "login-timeout", turn: 1 }), /commit|state|failure/i);
+  assert.equal(env.pi.removes.length, 0);
+  assert.ok(get(env.dirs, ".superagent/tickets/login-timeout/report-1.md"));
+});
