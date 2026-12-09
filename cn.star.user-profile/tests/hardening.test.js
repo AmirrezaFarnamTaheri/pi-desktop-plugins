@@ -279,3 +279,16 @@ it("never reinjects known credential-shaped legacy entries", () => {
   assert.doesNotMatch(store.buildInjection(root, cfg), /legacy-fixture/);
   assert.match(fs.readFileSync(store.fileFor(root, "memory"), "utf8"), /legacy-fixture/);
 });
+
+it("does not return legacy credentials through successful or rejected memory mutations", () => {
+  const root = makeTempDir("profile-legacy-result-");
+  store.ensureDir(root);
+  const old = "password=legacy-secret-value";
+  fs.writeFileSync(store.fileFor(root, "memory"), old + "\n");
+  const failed = store.applyAction(root, {}, { action: "remove", target: "memory", old_text: "unmatched" });
+  assert.equal(failed.success, false);
+  assert.ok(!JSON.stringify(failed).includes("legacy-secret-value"));
+  const added = store.applyAction(root, {}, { action: "add", target: "memory", content: "Project conventions use deterministic fixture clocks." });
+  assert.equal(added.success, true);
+  assert.ok(!JSON.stringify(added).includes("legacy-secret-value"));
+});
