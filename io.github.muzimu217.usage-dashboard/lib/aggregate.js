@@ -32,10 +32,58 @@
   const TOP_SESSIONS = 8;
   /** Donut slices drawn before everything else collapses into "other". */
   const TOP_MODELS_DRAWN = 6;
+  /**
+   * Ceiling for every counter. An absurd figure must not push a total past
+   * Number.MAX_SAFE_INTEGER: that serialises to `null` in plugin settings, and
+   * the panel's `isCube` then rejects the whole cube.
+   */
+  const MAX_COUNT = Math.floor(Number.MAX_SAFE_INTEGER / 4);
+  /**
+   * Ceiling for timestamps (2100-01-01T00:00:00Z). Anything beyond it would
+   * yield a day key such as "NaN-NaN-NaN" and land in `daily`/`peakDay`.
+   */
+  const MAX_TIMESTAMP = 4_102_444_800_000;
+  /** Longest text field copied out of a turn into the published cube. */
+  const MAX_TEXT = 120;
+  /** Session-id prefix used in the Top-sessions list, grown only on collision. */
+  const SESSION_PREFIX = 8;
 
   function count(value) {
     const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+    return parsed > MAX_COUNT ? MAX_COUNT : parsed;
+  }
+
+  /** Epoch-ms timestamp from a source field; 0 when it cannot be a real date. */
+  function timestamp(value) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_TIMESTAMP ? Math.floor(parsed) : 0;
+  }
+
+  /** Trimmed, length-bounded text copied out of a source field. */
+  function text(value, limit = MAX_TEXT) {
+    const trimmed = String(value ?? "").trim();
+    return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
+  }
+
+  /**
+   * Labels for the Top-sessions list: an 8-character session-id prefix, grown
+   * in 4-character steps only as far as needed when several ids share it, so
+   * two rows can never render as the same label.
+   */
+  function sessionLabels(ids) {
+    const lengths = new Map();
+    for (const id of ids) {
+      let length = Math.min(SESSION_PREFIX, id.length);
+      while (
+        length < id.length &&
+        ids.some((other) => other !== id && other.startsWith(id.slice(0, length)))
+      ) {
+        length += 4;
+      }
+      lengths.set(id, Math.min(length, id.length));
+    }
+    return (id) => id.slice(0, lengths.get(id) ?? SESSION_PREFIX);
   }
 
   function pad2(value) {
@@ -120,19 +168,25 @@
     return count(turn && turn.inputTokens) + count(turn && turn.outputTokens);
   }
 
-  /** Defensive copy of one host turn; hostile or missing fields become 0/"". */
-  function normalizeTurn(turn, index) {
+  /** Defensive copy of one host turn; hostile or missing fields become 0/"".
+   *  Text is trimmed and bounded, timestamps must be plausible, and counters
+   *  are clamped — everything in the result ends up in the published cube. */
+  function normalizeTurn(turn) {
     const source = turn && typeof turn === "object" ? turn : {};
-    const startedAt = count(source.startedAt) || 0;
-    const endedAt = count(source.endedAt) || startedAt;
-    const turnId = String(source.turnId ?? "").trim();
+    const sessionId = text(source.sessionId);
+    const startedAt = timestamp(source.startedAt);
+    const endedAt = timestamp(source.endedAt) || startedAt;
+    const turnId = text(source.turnId);
     return {
-      turnId: turnId || `turn:${String(source.sessionId ?? "")}:${endedAt}:${index}`,
-      sessionId: String(source.sessionId ?? "").trim(),
-      sessionTitle: String(source.sessionTitle ?? "").trim(),
-      projectId: String(source.projectId ?? "").trim(),
-      providerId: String(source.providerId ?? "").trim(),
-      modelId: String(source.modelId ?? "").trim(),
+      // The fallback identity comes from source fields only. A page or window
+      // index shifts whenever a host re-serves a turn at a window seam, which
+      // is exactly the case this id has to survive.
+      turnId: turnId || `turn:${sessionId}:${startedAt}:${endedAt}`,
+      sessionId,
+      sessionTitle: text(source.sessionTitle),
+      projectId: text(source.projectId),
+      providerId: text(source.providerId),
+      modelId: text(source.modelId),
       startedAt,
       endedAt,
       inputTokens: count(source.inputTokens),
@@ -262,16 +316,17 @@
       }))
       .sort((left, right) => right.tokens - left.tokens);
 
-    cube.topSessions = [...sessions.values()]
+    const ranked = [...sessions.values()]
       .sort((left, right) => right.tokens - left.tokens)
-      .slice(0, TOP_SESSIONS)
-      .map((session) => ({
-        sessionId: session.sessionId.slice(0, 8),
-        sessionTitle: session.sessionTitle,
-        tokens: session.tokens,
-        turnCount: session.turnCount,
-        lastEndedAt: session.lastEndedAt,
-      }));
+      .slice(0, TOP_SESSIONS);
+    const label = sessionLabels(ranked.map((session) => session.sessionId));
+    cube.topSessions = ranked.map((session) => ({
+      sessionId: label(session.sessionId),
+      sessionTitle: session.sessionTitle,
+      tokens: session.tokens,
+      turnCount: session.turnCount,
+      lastEndedAt: session.lastEndedAt,
+    }));
 
     const peak = cube.daily.reduce(
       (best, day) => (day.tokens > best.tokens ? { date: day.date, tokens: day.tokens } : best),
@@ -293,6 +348,10 @@
     UNKNOWN_MODEL,
     TOP_SESSIONS,
     TOP_MODELS_DRAWN,
+    MAX_COUNT,
+    MAX_TEXT,
+    MAX_TIMESTAMP,
+    SESSION_PREFIX,
     aggregateCube,
     count,
     dayKeyFromDate,
@@ -302,8 +361,11 @@
     headlineOf,
     isCube,
     normalizeTurn,
+    sessionLabels,
     shiftDayKey,
     streakFromDays,
+    text,
+    timestamp,
     todayKey,
   };
 });

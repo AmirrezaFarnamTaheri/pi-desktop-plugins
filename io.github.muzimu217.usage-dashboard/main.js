@@ -23,6 +23,8 @@ const DAY_MS = 86_400_000;
 const WINDOW_DAYS = 365;
 /** A window with zero turns ends the walk; this cap bounds a lying host. */
 const MAX_WINDOWS = 8;
+/** Pages per window; a host that never drops its cursor must not spin forever. */
+const MAX_PAGES_PER_WINDOW = 64;
 /** Contract maximum page size — fewest round trips per window. */
 const PAGE_LIMIT = 500;
 
@@ -37,12 +39,33 @@ function listTurnsApi() {
 }
 
 /**
+ * Validate one `listTurns` page and normalise its cursor. The contract is
+ * `{turns, nextCursor}`; anything else is reported instead of being read as
+ * an empty history, which would publish an empty board and look like "no usage".
+ */
+function readPage(response) {
+  const page = response && typeof response === "object" && !Array.isArray(response) ? response : null;
+  if (!page || !Array.isArray(page.turns)) {
+    const shape = Array.isArray(response) ? "a bare array" : response === null ? "null" : typeof response;
+    throw new Error(
+      `usage.listTurns returned an unrecognised page (expected { turns: [...], nextCursor }); refusing to publish an empty board. Received ${shape}.`,
+    );
+  }
+  const nextCursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
+  return { turns: page.turns, nextCursor };
+}
+
+/**
  * Walk the whole history backwards from `nowMs` in 365-day windows:
  * the next window ends one millisecond before the previous one began, each
  * window pages by cursor until the host reports `nextCursor: null`, and the
  * first fully empty window proves there is nothing older to find. A turnId
  * set dedupes across window boundaries, since an inclusive-endpoint window
  * can re-serve a turn whose `endedAt` sits exactly on the seam.
+ *
+ * Both loops are bounded: at most MAX_WINDOWS windows of at most
+ * MAX_PAGES_PER_WINDOW pages, and a cursor that does not advance ends the
+ * walk with a stated reason instead of looping forever.
  */
 async function collectTurns(listTurns, nowMs, onWindowDone) {
   const seen = new Set();
@@ -53,21 +76,38 @@ async function collectTurns(listTurns, nowMs, onWindowDone) {
   for (let window = 0; window < MAX_WINDOWS; window += 1) {
     const fromMs = toMs - (WINDOW_DAYS * DAY_MS - 1);
     let cursor = null;
+    let pagesWalked = 0;
     let rowsInWindow = 0;
 
-    do {
-      // `cursor` is omitted rather than null: the contract calls it opaque,
-      // so the first page is sent without it instead of with a null value.
-      const page = await listTurns({ fromMs, toMs, cursor: cursor || undefined, limit: PAGE_LIMIT });
-      for (const raw of page?.turns || []) {
+    for (;;) {
+      if (pagesWalked >= MAX_PAGES_PER_WINDOW) {
+        throw new Error(
+          `usage.listTurns still returned a cursor after ${MAX_PAGES_PER_WINDOW} pages in one window; stopping the walk instead of looping forever.`,
+        );
+      }
+      // `cursor` is only sent once the host has handed one back: the contract
+      // calls it opaque, and a present-but-undefined key is still a key.
+      const query = { fromMs, toMs, limit: PAGE_LIMIT };
+      if (cursor) query.cursor = cursor;
+      const page = readPage(await listTurns(query));
+      pagesWalked += 1;
+
+      for (const raw of page.turns) {
         rowsInWindow += 1;
-        const turn = normalizeTurn(raw, turns.length);
+        const turn = normalizeTurn(raw);
         if (seen.has(turn.turnId)) continue;
         seen.add(turn.turnId);
         turns.push(turn);
       }
-      cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
-    } while (cursor);
+
+      if (!page.nextCursor) break;
+      if (page.nextCursor === cursor) {
+        throw new Error(
+          `usage.listTurns repeated the cursor "${cursor}" without advancing; stopping the walk instead of looping forever.`,
+        );
+      }
+      cursor = page.nextCursor;
+    }
 
     windowsWalked += 1;
     if (onWindowDone) onWindowDone({ windowsWalked, turnsFound: turns.length });
@@ -160,13 +200,28 @@ async function onLoad() {
       // Open now, walk behind it: the panel renders the previous cube and
       // switches to the fresh one as soon as it lands in settings.
       await pi.ui.openPanel();
-      void refreshCube("command").catch((error) =>
-        pi.ui.showToast(`Usage Dashboard walk failed: ${error.message}`, "warn"),
-      );
+      void refreshCube("command").catch((error) => notifyWalkFailure(error));
     },
   });
 
   void refreshCube("load").catch(() => undefined);
+}
+
+/* ------------------------------------------------------------- notification */
+
+/**
+ * Best-effort failure toast. `scanState` already carries the message, so a
+ * host that refuses `notify` (or the whole ui surface) must not turn this into
+ * an unhandled rejection.
+ */
+function notifyWalkFailure(error) {
+  try {
+    const message = `Usage Dashboard walk failed: ${error?.message || error}`;
+    const shown = pi.ui?.showToast?.(message, "warn");
+    if (shown && typeof shown.then === "function") shown.then(undefined, () => undefined);
+  } catch {
+    // Silent by design: the failure is already published through scanState.
+  }
 }
 
 async function onUnload() {
@@ -183,6 +238,7 @@ module.exports = {
     normalizeTurn,
     refreshCube,
     DAY_MS,
+    MAX_PAGES_PER_WINDOW,
     MAX_WINDOWS,
     PAGE_LIMIT,
     WINDOW_DAYS,

@@ -52,14 +52,18 @@ The panel bridge is read-only, so the plugin process does all host access
 ## Privacy
 
 Read-only aggregation over the official interface. Counts only — never message
-text, tool arguments, project paths or credentials. At most an 8-character
-session id prefix is kept. Nothing is written outside this plugin's own
-settings, and no network request is made. Every number stays on this device.
+text, tool arguments, project paths or credentials. Only a short session id
+prefix is kept (8 characters, longer only when two sessions share it), and
+session titles and model ids are clamped to 120 characters. Nothing is written
+outside this plugin's own settings, and no network request is made. Every
+number stays on this device.
 
 ## Permissions
 
 - `ui.panel` — the dashboard panel
 - `usage.read` — read aggregate token usage through the host's official interface
+- `notify` — one warning toast when a scan walk fails (`scanState` carries the
+  same message for the panel)
 
 ## Panel
 

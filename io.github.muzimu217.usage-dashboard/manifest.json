@@ -29,7 +29,7 @@
     "en": {
       "name": "Usage Dashboard",
       "description": "Shows PI-Desktop usage as a 365-day heatmap, a model-share donut and daily trends, read through the official usage contract.",
-      "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps at most an 8-character session id prefix; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files."
+      "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps only a short session id prefix (8 characters, longer only when two sessions share it) and clamps session titles and model ids to 120 characters; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files."
     },
     "zh-CN": {
       "name": "用量统计看板",
@@ -42,9 +42,10 @@
   "name": "Usage Dashboard",
   "permissions": [
     "ui.panel",
-    "usage.read"
+    "usage.read",
+    "notify"
   ],
-  "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps at most an 8-character session id prefix; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files.",
+  "safetyNotes": "Read-only aggregation over the host's official usage interface (pi.usage.listTurns). Counts tokens per turn only — never reads message text, tool arguments, project paths or credentials; keeps only a short session id prefix (8 characters, longer only when two sessions share it) and clamps session titles and model ids to 120 characters; writes nothing outside its own plugin settings; makes no network requests. Covers PI-Desktop's native usage only and reads no other tool's files.",
   "schemaVersion": 1,
   "ui": {
     "height": 720,
