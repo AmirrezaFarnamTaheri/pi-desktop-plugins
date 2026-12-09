@@ -571,50 +571,45 @@ function adoptReplacedPools() {
       // Still served in its own right (another card owns it): not ours to drain.
       if (presets.hasPreset(staleId)) continue;
 
-      let orphan;
       try {
-        orphan = readPool(staleId);
-      } catch (cause) {
-        log("warn", `could not read the replaced ${staleId} pool: ${cause && cause.message}`);
-        continue;
-      }
-
-      const target = readPool(preset.id);
-      let moved = 0;
-      for (const key of orphan.keys) {
-        if (target.keys.some((existing) => existing.secret === key.secret)) continue;
-        try {
-          pool.addKey(
-            target,
-            { label: key.label || key.id, secret: key.secret, weight: key.weight, enabled: key.enabled },
-            Date.now(),
+        requireStore().withLocks([staleId, preset.id], () => {
+          const orphan = readPool(staleId);
+          const target = readPool(preset.id);
+          let moved = 0;
+          for (const key of orphan.keys) {
+            if (target.keys.some((existing) => existing.secret === key.secret)) continue;
+            try {
+              pool.addKey(
+                target,
+                { label: key.label || key.id, secret: key.secret, weight: key.weight, enabled: key.enabled },
+                Date.now(),
+              );
+              moved += 1;
+            } catch (cause) {
+              log("warn", `could not adopt ${staleId}/${key.id}: ${cause && cause.message}`);
+            }
+          }
+          if (moved > 0) {
+            writePool(target);
+            adopted += moved;
+          }
+    
+          const stranded = orphan.keys.filter(
+            (key) => !target.keys.some((existing) => existing.secret === key.secret),
           );
-          moved += 1;
-        } catch (cause) {
-          log("warn", `could not adopt ${staleId}/${key.id}: ${cause && cause.message}`);
-        }
-      }
-      if (moved > 0) {
-        writePool(target);
-        adopted += moved;
-      }
-
-      const stranded = orphan.keys.filter(
-        (key) => !target.keys.some((existing) => existing.secret === key.secret),
-      );
-      if (stranded.length === 0) {
-        try {
-          requireStore().remove(staleId);
-        } catch {
-          /* the file may already be gone */
-        }
-      }
-      if (moved > 0 || stranded.length === 0) {
-        log(
-          "warn",
-          `adopted ${moved} key(s) from the replaced ${staleId} pool into ${preset.id}` +
-            (stranded.length > 0 ? `, ${stranded.length} left in place` : ""),
-        );
+          if (stranded.length === 0) {
+            requireStore().remove(staleId);
+          }
+          if (moved > 0 || stranded.length === 0) {
+            log(
+              "warn",
+              `adopted ${moved} key(s) from the replaced ${staleId} pool into ${preset.id}` +
+                (stranded.length > 0 ? `, ${stranded.length} left in place` : ""),
+            );
+          }
+        });
+      } catch (cause) {
+        log("warn", `could not migrate ${staleId} into ${preset.id}: ${cause && cause.message}`);
       }
     }
   }

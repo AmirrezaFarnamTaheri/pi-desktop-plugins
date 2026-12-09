@@ -1462,21 +1462,24 @@ async function withState(fn) {
   await scheduleProofs(state, cfg, out);
   await scheduleMerges(state, cfg, out);
   await promote(state, cfg, out);
-  await cleanupEnded(state, cfg, out);
+  // Persist the completed ticket before removing the evidence needed to recover it.
+  await saveState(state);
+  if (await cleanupEnded(state, cfg, out)) await saveState(state);
   // stages as they stand after the launch
   const refresh = (v) => {
     if (isObj(v) && typeof v.stage === "string" && v.ticket && state.tickets[v.ticket]) v.stage = stageLabel(state.tickets[v.ticket]);
   };
   refresh(value);
   if (isObj(value) && Array.isArray(value.results)) value.results.forEach(refresh);
-  await saveState(state);
   return result(out, value);
 }
 
 /** With cleanupTickets on, remove the briefs and reports of every ticket that ended; a ticket that comes back is cleaned again when it ends again. */
 async function cleanupEnded(state, cfg, out) {
+  let changed = false;
   for (const t of Object.values(state.tickets)) {
     if (!t.ended) {
+      if (t.cleaned) changed = true;
       delete t.cleaned;
       continue;
     }
@@ -1486,13 +1489,18 @@ async function cleanupEnded(state, cfg, out) {
       const entries = await pi.fs.list(dir);
       for (const e of entries) if (!e.isDirectory) await pi.fs.remove(e.path);
       t.cleaned = now();
+      changed = true;
       // the empty folder is cosmetic: a host that cannot remove it leaves no file behind
       if (!entries.some((e) => e.isDirectory)) await pi.fs.remove(dir).catch(() => {});
     } catch (err) {
-      if (/NOT_FOUND|not found/i.test(str(err && err.message))) t.cleaned = now();
+      if (err?.code === "ENOENT" || err?.code === "NOT_FOUND" || /NOT_FOUND|not found/i.test(str(err && err.message))) {
+        t.cleaned = now();
+        changed = true;
+      }
       else out.warnings.push(`${t.id}: could not clean up ${dir}: ${str(err && err.message) || err}`);
     }
   }
+  return changed;
 }
 
 function requireTicket(state, id) {

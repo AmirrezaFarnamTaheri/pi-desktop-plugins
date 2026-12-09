@@ -12,7 +12,7 @@ const SHARED_TARGETS = [
   {
     name: 'durable-file.cjs',
     canonical: 'shared/durable-file.cjs',
-    copies: ['cn.star.user-profile/src/durable-file.cjs', 'local.pi.keypool/lib/durable-file.cjs'],
+    copies: ['cn.star.user-profile/src/durable-file.cjs', 'local.pi.keypool/lib/durable-file.cjs', 'io.github.czp0312.subscription-quota/lib/durable-file.cjs'],
   },
   {
     name: 'privacy.cjs',

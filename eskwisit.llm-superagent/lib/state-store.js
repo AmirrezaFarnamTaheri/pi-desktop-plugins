@@ -1,20 +1,33 @@
 "use strict";
 
 const { fail } = require("./model-routing");
+const MAX_STATE_BYTES = 16 * 1024 * 1024;
 
 function createStateStore({ getPi, stateFile: STATE_FILE }) {
+  const PREVIOUS_FILE = STATE_FILE + ".previous";
+  const loaded = new WeakMap();
+
   function emptyState() {
     return { schema: 1, seq: 0, triggers: {}, dispositions: {}, threads: {}, tickets: {}, decisions: [], outbox: [] };
   }
-  async function loadState() {
-    let text = null;
+
+  async function read(p) {
     try {
-      text = await getPi().fs.readText(STATE_FILE);
+      const api = getPi().fs;
+      if (typeof api.stat === "function") {
+        const info = await api.stat(p);
+        if (info?.isFile === false || info?.size > MAX_STATE_BYTES) throw new Error("Invalid state file size or type");
+      }
+      const text = await api.readText(p);
+      if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_STATE_BYTES) throw new Error("Invalid state file");
+      return text;
     } catch (error) {
-      // Only a positively identified absent file permits initialization.
-      if (error?.code === "ENOENT" || error?.code === "NOT_FOUND") return emptyState();
-      fail("Cannot read workflow state; repair access before resuming.");
+      if (error?.code === "ENOENT" || error?.code === "NOT_FOUND") return null;
+      fail("Cannot read workflow state or recovery copy; repair access before resuming.");
     }
+  }
+
+  function parse(text) {
     try {
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== 1 ||
@@ -27,22 +40,56 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
       }
       return { ...emptyState(), ...parsed };
     } catch {
-      fail("Workflow state is not valid JSON or uses an unsupported schema; preserve the file and repair it before resuming.");
+      fail("Workflow state is not valid JSON or uses an unsupported schema; preserve the file and inspect the .previous recovery copy before resuming.");
     }
   }
+
+  async function loadState() {
+    const text = await read(STATE_FILE);
+    if (text === null && await read(PREVIOUS_FILE) !== null) {
+      fail("Workflow state is missing but a .previous recovery copy exists. Inspect and restore it explicitly; refusing to initialize a new workflow.");
+    }
+    const state = text === null ? emptyState() : parse(text);
+    loaded.set(state, text);
+    return state;
+  }
+
+  async function writeVerified(p, text) {
+    const api = getPi().fs;
+    // The workbench exposes this optional capability. Existing native hosts
+    // can still use writeText; the recovery copy is verified before replacement.
+    const write = typeof api.writeTextAtomic === "function" ? api.writeTextAtomic : api.writeText;
+    await write.call(api, p, text);
+    if (await read(p) !== text) fail("Workflow state write did not verify; preserve the .previous recovery copy.");
+  }
+
   async function saveState(state) {
-    await getPi().fs.writeText(STATE_FILE, JSON.stringify(state, null, 1));
-  }
-  const nextId = (state, prefix) => `${prefix}${++state.seq}`;
-
-  async function readOrNull(p) {
+    if (!loaded.has(state)) fail("Workflow state must be loaded before saving.");
+    const expected = loaded.get(state);
+    const current = await read(STATE_FILE);
+    if (current !== expected) fail("Workflow state changed since it was loaded; reload before saving.");
+    if (current === null && await read(PREVIOUS_FILE) !== null) fail("Workflow recovery copy appeared; inspect it before saving.");
+    const next = JSON.stringify(state, null, 1);
+    if (Buffer.byteLength(next, "utf8") > MAX_STATE_BYTES) fail("Workflow state exceeds the size limit; preserve the current revision.");
+    parse(next);
+    if (next === current) return;
     try {
-      return await getPi().fs.readText(p);
+      // The first commit preserves its intended content, subsequent commits
+      // retain the last verified revision. Never automatically roll back work.
+      await writeVerified(PREVIOUS_FILE, current ?? next);
+      if (await read(STATE_FILE) !== expected) fail("Workflow state changed during commit; reload before saving.");
+      await writeVerified(STATE_FILE, next);
     } catch {
-      return null;
+      fail("Workflow state commit failed; inspect the primary and .previous recovery copy before resuming.");
     }
+    loaded.set(state, next);
   }
 
+  const nextId = (state, prefix) => `${prefix}${++state.seq}`;
+  async function readOrNull(p) {
+    try { return await getPi().fs.readText(p); }
+    catch { return null; }
+  }
 
   return { emptyState, loadState, saveState, nextId, readOrNull };
 }

@@ -16,6 +16,7 @@ const { createAuth } = require("./lib/oauth");
 const { recommendAccounts } = require("./lib/recommendations");
 const { nextDelayMs, backoffDelayMs } = require("./lib/refresh-policy.cjs");
 const crypto = require("node:crypto");
+const { createCooldownLedger } = require("./lib/cooldown-ledger.cjs");
 
 // Only digests and deadlines are retained; credentials never become map keys or diagnostics.
 const cooldowns = new Map();
@@ -185,10 +186,21 @@ async function httpJson(url, headers, init) {
       request.headers = { ...(headers || {}), "content-type": "application/json" };
     }
   }
-  const key = requestDigest(request);
+  const digest = requestDigest(request);
+  let ledger = null;
+  if (typeof pi?.plugin?.getDataPath === "function") {
+    const dir = await pi.plugin.getDataPath();
+    if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new Error("Quota cooldown ledger location is invalid.");
+    ledger = createCooldownLedger(path.join(dir, "quota-cooldowns.json"));
+  }
+  // Scope process-local state by the private data directory; the file contains
+  // only bounded request digests, statuses and deadlines.
+  const key = JSON.stringify([ledger?.file ?? null, digest]);
   const now = Date.now();
   for (const [id, entry] of cooldowns) if (entry.retryAt <= now) cooldowns.delete(id);
-  const cooling = cooldowns.get(key);
+  const persisted = ledger?.lookup(digest, now);
+  const local = cooldowns.get(key);
+  const cooling = persisted && (!local || persisted.retryAt > local.retryAt) ? persisted : local;
   if (cooling) throw cooldownError(cooling.retryAt, cooling.status);
   if (pendingRequests.has(key)) return pendingRequests.get(key);
   if (cooldowns.size + pendingRequests.size >= MAX_TRACKED_REQUESTS) {
@@ -206,6 +218,12 @@ async function httpJson(url, headers, init) {
     if (response.status === 429 || (response.status === 503 && hint !== null)) {
       retryAt = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + backoffDelayMs(0, undefined, hint));
       cooldowns.set(key, { retryAt, status: response.status });
+      if (ledger) {
+        try { ledger.record(digest, { retryAt, status: response.status }, Date.now()); }
+        catch {
+          throw Object.assign(new Error("Quota cooldown ledger could not be saved; polling remains blocked in this process."), { code: "COOLDOWN_STORE", retryAt, status: response.status });
+        }
+      }
     }
     let data = null;
     try { data = JSON.parse(response.bodyText); } catch { data = null; }

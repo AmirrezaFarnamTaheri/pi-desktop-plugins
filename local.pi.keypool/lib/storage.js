@@ -342,37 +342,50 @@ function createStore(dir, options) {
     }
   };
 
+  const held = new Set();
+  function withLock(providerId, fn) {
+    const file = poolFile(dir, providerId);
+    if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
+    return durable.withLock(file, () => {
+      held.add(file);
+      try { return fn(); }
+      finally { held.delete(file); }
+    });
+  }
+  // Internal calls made by an existing synchronous transaction reuse its lock.
+  const access = (providerId, fn) => held.has(poolFile(dir, providerId)) ? fn() : withLock(providerId, fn);
+  function withLocks(providerIds, fn) {
+    const ids = [...new Set(providerIds)].sort();
+    const acquire = index => index === ids.length ? fn() : withLock(ids[index], () => acquire(index + 1));
+    return acquire(0);
+  }
+  function reported(providerId) {
+    const report = access(providerId, () => readJsonReported(poolFile(dir, providerId), validPool(providerId)));
+    notify(report);
+    return report;
+  }
+
   return {
     dir,
     file: (providerId) => poolFile(dir, providerId),
-    // Lock the whole read-modify-write transaction, not merely its rename.
-    withLock(providerId, fn) {
-      return durable.withLock(poolFile(dir, providerId), fn);
-    },
-    /** The parsed document; an unreadable file is quarantined, not thrown. */
-    read(providerId) {
-      const report = readJsonReported(poolFile(dir, providerId), validPool(providerId));
-      notify(report);
-      return report.value;
-    },
-    /** The same read, with the path it took: file / backup / empty / absent. */
-    readReported(providerId) {
-      const report = readJsonReported(poolFile(dir, providerId), validPool(providerId));
-      notify(report);
-      return report;
-    },
+    withLock,
+    withLocks,
+    /** Recovery can rename and restore files, so even reads participate. */
+    read(providerId) { return reported(providerId).value; },
+    readReported: reported,
     write(providerId, value) {
-      return writeJsonAtomic(poolFile(dir, providerId), value, { validate: validPool(providerId) });
+      return access(providerId, () => writeJsonAtomic(poolFile(dir, providerId), value, { validate: validPool(providerId) }));
     },
     remove(providerId) {
-      const file = poolFile(dir, providerId);
-      for (const target of [file, backupPathFor(file)]) {
-        try {
-          fs.unlinkSync(target);
-        } catch (error) {
-          if (!error || error.code !== "ENOENT") throw error;
+      return access(providerId, () => {
+        const file = poolFile(dir, providerId);
+        // Remove the backup first so a crash after removing the primary cannot
+        // resurrect the deleted pool on the next read.
+        for (const target of [backupPathFor(file), file]) {
+          try { fs.unlinkSync(target); }
+          catch (error) { if (!error || error.code !== "ENOENT") throw error; }
         }
-      }
+      });
     },
     listFiles() {
       try {
