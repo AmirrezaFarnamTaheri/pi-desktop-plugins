@@ -443,3 +443,27 @@ test("rejects requests exceeding the aggregate path limit", async () => {
     assert.match(result.error, /limit/i);
   } finally { await settle(root); }
 });
+
+test("sensitive canonical targets cannot be read through an innocuous alias", async () => {
+  const root = fixture();
+  try {
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), "synthetic private config");
+    fs.symlinkSync(path.join(root, ".git"), path.join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["alias/config"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("valid UTF-8 BOM and multibyte offsets preserve exact original bytes", async () => {
+  const root = fixture();
+  try {
+    const source = "\uFEFFUnicode: café 🌿\r\n";
+    fs.writeFileSync(path.join(root, "unicode.txt"), source);
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["unicode.txt"] });
+    assert.equal(result.ok, true);
+    assert.equal(result.files[0].chunks[0].endByte, Buffer.byteLength(source));
+  } finally { await settle(root); }
+});

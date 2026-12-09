@@ -252,3 +252,14 @@ it("preserves the prior memory document if replacement fails", () => {
     assert.equal(fs.readFileSync(file, "utf8"), "previous valid data");
   } finally { fs.renameSync = rename; fs.copyFileSync = copy; }
 });
+
+it("refuses a second memory writer while the store is locked", () => {
+  const root = makeTempDir("profile-lock-");
+  const cfg = store.saveConfig(root, {});
+  const lock = store.fileFor(root, "memory") + ".lock";
+  fs.writeFileSync(lock, "test writer");
+  const result = store.applyAction(root, cfg, { action: "add", target: "memory", content: "Uses durable checkpoints" });
+  assert.equal(result.success, false);
+  assert.match(result.error, /locked/i);
+  assert.equal(fs.readFileSync(lock, "utf8"), "test writer");
+});

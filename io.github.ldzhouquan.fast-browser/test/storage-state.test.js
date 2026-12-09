@@ -338,3 +338,33 @@ test("explicit protocol failure is not counted as a cookie write", async () => {
   assert.equal(result.cookies.written, 0);
   assert.equal(result.cookies.skipped, 1);
 });
+
+test("armed storage is isolated by verified browser target", async () => {
+  storage.disarm();
+  const deps = stubDeps({ evaluated: [PAGE_STATE.origin, { notes: [] }] });
+  deps.targetId = async () => "target-b";
+  assert.equal(storage.arm(PAGE_STATE, "target-a").armed, true);
+  assert.equal(await storage.syncFrom(PAGE_STATE.origin + "/next", deps), null);
+  assert.equal(deps.calls.evaluate.length, 0);
+  assert.equal(storage.arm(PAGE_STATE, "").armed, false);
+  storage.disarm();
+});
+
+test("export does not collect browser-wide cookies when the captured origin is unknown", async () => {
+  const deps = stubDeps({ evaluated: [{ ...PAGE_STATE, origin: "" }], cdpImpl: () => ({ cookies: [{ name: "unrelated", value: "fixture", domain: "other.example" }] }) });
+  const result = await storage.exportState(deps, { includeValues: true });
+  assert.equal(result.ok, false);
+  assert.equal(deps.calls.cdp.length, 0);
+});
+
+test("page storage script checks the receiving origin before mutation", async () => {
+  const vm = require("node:vm");
+  const calls = [];
+  const sandbox = { location: { origin: "https://other.example" }, window: {
+    localStorage: { setItem: (...args) => calls.push(args) },
+    sessionStorage: { setItem: (...args) => calls.push(args) },
+  } };
+  const result = await vm.runInNewContext(storage.importScript({ ...PAGE_STATE, indexedDB: [] }, { expectedOrigin: PAGE_STATE.origin }), sandbox);
+  assert.equal(result.ok, false);
+  assert.equal(calls.length, 0);
+});
