@@ -647,7 +647,7 @@ async function contextPack(args) {
       continue;
     }
     if (stat.size > MAX_READ_BYTES) {
-      skip(requestedPath, "per-file byte limit");
+      skip(requestedPath, "per-file read limit");
       continue;
     }
     let source;

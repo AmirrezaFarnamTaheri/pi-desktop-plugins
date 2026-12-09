@@ -397,9 +397,11 @@ async function testArmedStorageOnObserve() {
   pi.services = { register: async () => {}, unregister: async () => {} };
   let imported = false;
   pi.browser.cdp = async ({ method, params }) => {
-    if (method === "Network.setCookie") return {};
+    if (method === "Network.setCookie") return { success: true };
+    if (method === "Target.getTargetInfo") return { targetInfo: { targetId: "fixture-target" } };
     if (method !== "Runtime.evaluate") throw new Error(`unexpected ${method} in storage test`);
     const expression = String((params && params.expression) || "");
+    if (expression === "location.origin") return { result: { value: "https://example.com" } };
     if (expression.includes("__jevFast")) {
       return { result: { value: { url: "https://example.com/cart", title: "Cart", w: 800, h: 600, actions: [] } } };
     }
@@ -416,7 +418,7 @@ async function testArmedStorageOnObserve() {
       state: { origin: "https://example.com", localStorage: [["a", "b"]] },
       keep: true,
     });
-    assert.strictEqual(armed.reapply.armed, true, "the state is armed before any page is known");
+    assert.strictEqual(armed.reapply.armed, true, "the state is armed after a verified complete import");
     const observed = await tools.jev_observe.execute({});
     // Reading info.url before observe() resolved threw, the catch swallowed it,
     // and the armed state was never applied during observation.

@@ -339,9 +339,9 @@ function applyActionUnlocked(root, rawConfig, params) {
     entries = [];
   }
   const body = serializeEntries(entries);
-  const used = charCount(body);
+  const priorUsed = charCount(body);
   const max = limitFor(config, target);
-  const before = { target, entries, used, limit: max, usage: used + "/" + max, usageLabel: usageString(used, max), path: fileFor(root, target) };
+  const before = { target, entries: entries.slice(), used: priorUsed, limit: max, usage: priorUsed + "/" + max, usageLabel: usageString(priorUsed, max), path: fileFor(root, target) };
   const limit = before.limit;
 
   if (action === "add") {

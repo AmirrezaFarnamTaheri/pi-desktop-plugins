@@ -14,13 +14,14 @@ function stubDeps({ evaluated = [], cdpImpl } = {}) {
   const queue = [...evaluated];
   return {
     calls,
+    targetId: async () => "fixture-target",
     async evaluate(expression) {
       calls.evaluate.push(expression);
       return queue.length > 1 ? queue.shift() : queue[0];
     },
     async cdp(args) {
       calls.cdp.push(args);
-      return cdpImpl ? cdpImpl(args) : {};
+      return cdpImpl ? cdpImpl(args) : { success: true };
     },
   };
 }
@@ -123,7 +124,7 @@ test("export refuses a page that returns nothing", async () => {
 test("import writes cookies over CDP when allowed", async () => {
   const deps = stubDeps({
     evaluated: ["https://example.com", { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }],
-    cdpImpl: () => ({}),
+    cdpImpl: () => ({ success: true }),
   });
   const result = await storage.importState(PAGE_STATE, deps);
   assert.equal(result.ok, true);
@@ -176,8 +177,8 @@ test("import passes clear through to the page script", async () => {
 
 test("an armed state is re-applied once per new URL in its origin", async () => {
   storage.disarm();
-  const deps = stubDeps({ evaluated: [{ notes: [] }] });
-  assert.equal(storage.arm(PAGE_STATE).armed, true);
+  const deps = stubDeps({ evaluated: [PAGE_STATE.origin, { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }, PAGE_STATE.origin, { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }] });
+  assert.equal(storage.arm(PAGE_STATE, "fixture-target").armed, true);
 
   assert.equal((await storage.syncFrom("https://example.com/cart", deps)).reapplied, true);
   assert.equal(await storage.syncFrom("https://example.com/cart", deps), null, "the same URL is not rewritten");
@@ -201,8 +202,8 @@ test("a state without an origin is not armed, so nothing is re-applied", async (
 
 test("re-application stops after the cap", async () => {
   storage.disarm();
-  const deps = stubDeps({ evaluated: [{ notes: [] }] });
-  storage.arm(PAGE_STATE);
+  const deps = stubDeps({ evaluated: Array.from({ length: 8 }, () => [PAGE_STATE.origin, { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }]).flat() });
+  storage.arm(PAGE_STATE, "fixture-target");
   for (let i = 0; i < 8; i += 1) {
     await storage.syncFrom(`https://example.com/p${i}`, deps);
   }
