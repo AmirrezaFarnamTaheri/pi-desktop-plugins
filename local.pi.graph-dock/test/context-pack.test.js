@@ -467,3 +467,27 @@ test("valid UTF-8 BOM and multibyte offsets preserve exact original bytes", asyn
     assert.equal(result.files[0].chunks[0].endByte, Buffer.byteLength(source));
   } finally { await settle(root); }
 });
+
+test("supports cancellation before opening any workspace files", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js"] }, { signal: AbortSignal.abort() });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cancel/i);
+  } finally { await settle(root); }
+});
+
+test("reports per-file provenance including a source digest and budget omissions", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "notes/topics.md", "missing.js"], budgetChars: 40000 });
+    assert.equal(result.ok, true);
+    assert.equal(result.fileResults.length, 3);
+    const app = result.fileResults.find(entry => entry.path === "src/app.js");
+    assert.equal(app.sourceHash, require("node:crypto").createHash("sha256").update(APP, "utf8").digest("hex"));
+    assert.ok(app.included > 0);
+    assert.equal(result.fileResults.find(entry => entry.path === "missing.js").status, "skipped");
+  } finally { await settle(root); }
+});

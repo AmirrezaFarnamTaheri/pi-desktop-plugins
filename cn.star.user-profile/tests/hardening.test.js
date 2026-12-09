@@ -263,3 +263,19 @@ it("refuses a second memory writer while the store is locked", () => {
   assert.match(result.error, /locked/i);
   assert.equal(fs.readFileSync(lock, "utf8"), "test writer");
 });
+
+it("redacts quoted JSON credential keys and escaped quote values", () => {
+  const text = JSON.stringify({ password: 'a"b', access_token: "xy" });
+  const clean = guard.redactSecrets(text);
+  assert.equal(clean.text.includes("xy"), false);
+  assert.equal(clean.text.includes('a\\"b'), false);
+  assert.ok(clean.redactions.length);
+});
+
+it("never reinjects known credential-shaped legacy entries", () => {
+  const root = makeTempDir("profile-legacy-");
+  const cfg = store.saveConfig(root, {});
+  fs.writeFileSync(store.fileFor(root, "memory"), "password=legacy-fixture\n");
+  assert.doesNotMatch(store.buildInjection(root, cfg), /legacy-fixture/);
+  assert.match(fs.readFileSync(store.fileFor(root, "memory"), "utf8"), /legacy-fixture/);
+});

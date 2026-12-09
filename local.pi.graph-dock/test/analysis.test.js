@@ -258,3 +258,13 @@ test("graphData carries analysis alongside the file graph", async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("levels distinguishes cyclic components from upstream nodes blocked by cycles", () => {
+  const result = analysis.levels({
+    nodes: nodesOf(["a.js", "b.js", "upstream.js", "leaf.js"]),
+    edges: [link("a.js", "b.js"), link("b.js", "a.js"), link("upstream.js", "a.js")],
+  });
+  assert.deepEqual(result.cycleMembers, ["a.js", "b.js"]);
+  assert.deepEqual(result.blockedByCycles, ["upstream.js"]);
+  assert.equal(result.levels.get("leaf.js"), 0);
+});

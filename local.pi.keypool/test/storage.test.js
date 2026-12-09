@@ -298,3 +298,25 @@ test("oversized pool reads are rejected before readFileSync allocation", () => {
     assert.throws(() => storage.readJsonReported(file), /larger than/);
   } finally { fs.readFileSync = original; fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("lists a recoverable provider whose primary is missing", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    fs.writeFileSync(storage.backupPathFor(store.file("openai")), JSON.stringify({ version: 1, providerId: "openai", keys: [] }));
+    assert.deepEqual(store.listFiles(), ["openai"]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("never replaces a valid backup with invalid primary bytes on save", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const valid = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "fixture" }] };
+    store.write("openai", valid);
+    store.write("openai", { ...valid, keys: [] });
+    fs.writeFileSync(store.file("openai"), "{ invalid");
+    store.write("openai", { ...valid, keys: [] });
+    assert.deepEqual(JSON.parse(fs.readFileSync(storage.backupPathFor(store.file("openai")), "utf8")), valid);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
