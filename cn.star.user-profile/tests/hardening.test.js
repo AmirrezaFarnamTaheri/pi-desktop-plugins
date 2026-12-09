@@ -292,3 +292,66 @@ it("does not return legacy credentials through successful or rejected memory mut
   assert.equal(added.success, true);
   assert.ok(!JSON.stringify(added).includes("legacy-secret-value"));
 });
+
+it("governs managed entries with revision, identity, provenance and explicit replacement", () => {
+  const root = makeTempDir("profile-governed-");
+  const cfg = store.saveConfig(root, {});
+  const legacy = store.fileFor(root, "memory");
+  fs.writeFileSync(legacy, "Legacy manual project convention.\n");
+  const initial = store.inspect(root, "memory", cfg);
+  assert.equal(initial.success, true);
+  assert.equal(initial.records[0].source, "legacy-unverified");
+  assert.equal(initial.records[0].createdAt, null);
+  const a = store.applyAction(root, cfg, { target: "memory", action: "add", content: "Builds with reproducible offline fixtures.", expected_revision: initial.revision });
+  assert.equal(a.success, true);
+  assert.notEqual(a.revision, initial.revision);
+  assert.equal(a.records[0].id, initial.records[0].id);
+  assert.equal(a.records[1].source, "managed-write");
+  assert.ok(Number.isFinite(Date.parse(a.records[1].createdAt)));
+  const old = a.records[1];
+  const b = store.applyAction(root, cfg, { target: "memory", action: "replace", entry_id: old.id, expected_revision: a.revision, content: "Builds with reproducible integration fixtures." });
+  assert.equal(b.success, true);
+  assert.notEqual(b.records[1].id, old.id);
+  assert.equal(b.records[1].supersedes, old.id);
+  assert.equal(b.records[0].id, initial.records[0].id);
+  const stale = store.applyAction(root, cfg, { target: "memory", action: "remove", entry_id: old.id, expected_revision: a.revision });
+  assert.equal(stale.success, false);
+  assert.match(stale.error, /revision|changed/i);
+  const removed = store.applyAction(root, cfg, { target: "memory", action: "remove", entry_id: b.records[1].id, expected_revision: b.revision });
+  assert.equal(removed.success, true);
+  assert.equal(removed.records.length, 1);
+  const meta = fs.readFileSync(legacy + ".meta.json", "utf8");
+  assert.doesNotMatch(meta, /reproducible|integration fixtures/);
+  assert.ok(!meta.includes(old.id));
+});
+
+it("manual changes invalidate provenance rather than attributing edited text to an old record", () => {
+  const root = makeTempDir("profile-governed-edit-");
+  const cfg = store.saveConfig(root, {});
+  const added = store.applyAction(root, cfg, { target: "user", action: "add", content: "Prefers brief status summaries." });
+  assert.equal(added.success, true);
+  fs.writeFileSync(store.fileFor(root, "user"), "Manually edited preference.\n");
+  const view = store.inspect(root, "user", cfg);
+  assert.equal(view.metadataStatus, "stale");
+  assert.equal(view.records[0].source, "legacy-unverified");
+  assert.equal(view.records[0].createdAt, null);
+  assert.notEqual(view.revision, added.revision);
+  assert.equal(store.applyAction(root, cfg, { target: "user", action: "remove", entry_id: added.records[0].id, expected_revision: added.revision }).success, false);
+});
+
+it("does not allow a managed fact to inject the markdown entry separator", () => {
+  const root = makeTempDir("profile-separator-");
+  const cfg = store.saveConfig(root, {});
+  const added = store.applyAction(root, cfg, { target: "memory", action: "add", content: "A durable convention. § A second unreviewed fact." });
+  assert.equal(added.success, false);
+  assert.match(added.error, /separator/i);
+  assert.deepEqual(store.readEntries(root, "memory"), []);
+});
+
+it("inspection never silently treats unreadable content as an empty governed store", () => {
+  const root = makeTempDir("profile-governed-invalid-");
+  fs.writeFileSync(store.fileFor(root, "memory"), Buffer.from([0xff, 0x00, 0xfe]));
+  const view = store.inspect(root, "memory", store.loadConfig(root));
+  assert.equal(view.success, false);
+  assert.match(view.error, /read/i);
+});
