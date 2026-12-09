@@ -14,6 +14,7 @@ const MAX_PROFILE_BYTES = 1024 * 1024;
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
 const admission = require("./admission.cjs");
+const governance = require("./governance.cjs");
 
 const DEFAULT_USER_LIMIT = 1375;
 const DEFAULT_MEMORY_LIMIT = 2200;
@@ -38,7 +39,7 @@ const POLICY = [
   "Skip one-off tasks, session logs, secrets, and reusable procedures (those belong in skills).",
   "Do not save identity or preferences via MCP memory / create_entities / knowledge-graph tools — those are a different store.",
   "Write declarative facts, not imperatives (\"User prefers concise replies\", not \"Always be concise\").",
-  "There is no read action — this block is the snapshot. Use memory (add|replace|remove).",
+  "Use memory inspect to obtain current redacted entry IDs and revision. Prefer entry_id and expected_revision for precise replacement or removal.",
   "If a store is over 80% capacity, replace/remove to consolidate before add. Over-limit writes are rejected, never truncated.",
   // Grounding and correction rules, added after reviewing how other memory
   // systems keep facts from silently drifting.
@@ -192,6 +193,38 @@ function snapshot(root, target, config) {
   };
 }
 
+function governedSnapshot(root, target, config) {
+  const state = governance.load(fileFor(root, target), parseEntries);
+  const used = charCount(serializeEntries(state.entries));
+  const limit = limitFor(config, target);
+  return { ...state, target, used, limit, usage: used + "/" + limit, usageLabel: usageString(used, limit), path: state.file };
+}
+
+function governedFields(snap) {
+  if (!snap.records) return {};
+  return {
+    revision: snap.revision,
+    metadataStatus: snap.metadataStatus,
+    records: snap.records.map((record, i) => ({ ...record, text: guard.redactSecrets(snap.entries[i]).text })),
+  };
+}
+
+/** Explicit inspection, including disabled stores for the local owner CLI.
+ * Unlike prompt composition, an unreadable store is an error, not empty.
+ */
+function inspect(root, target, rawConfig) {
+  if (!["user", "memory"].includes(target)) return { success: false, error: "Unknown profile target." };
+  try { return ok(governedSnapshot(root, target, clampConfig(rawConfig || loadConfig(root)))); }
+  catch { return { success: false, target, error: "Cannot read governed profile store; preserve the current files." }; }
+}
+
+function commitGoverned(root, target, config, before, entries, records, extra) {
+  if (entries.length > governance.MAX_RECORDS) return fail(before, "Profile entry count limit exceeded.");
+  const outcome = governance.commit(fileFor(root, target), before.revision, serializeEntries(entries), records);
+  if (outcome.conflict) return fail(before, "Profile revision changed during commit; inspect and retry.");
+  return ok(governedSnapshot(root, target, config), { ...extra, ...outcome });
+}
+
 function fail(snap, error, extra) {
   return {
     success: false,
@@ -200,6 +233,7 @@ function fail(snap, error, extra) {
     usage: snap.usage,
     usageLabel: snap.usageLabel,
     target: snap.target,
+    ...governedFields(snap),
     ...extra,
   };
 }
@@ -212,6 +246,7 @@ function ok(snap, extra) {
     usageLabel: snap.usageLabel,
     target: snap.target,
     path: snap.path,
+    ...governedFields(snap),
     ...extra,
   };
 }
@@ -267,6 +302,8 @@ function applyActionUnlocked(root, rawConfig, params) {
   const target = String(params?.target || "").trim();
   const content = params?.content == null ? "" : String(params.content);
   const oldText = params?.old_text == null ? "" : String(params.old_text);
+  const entryId = params?.entry_id == null ? "" : String(params.entry_id);
+  const expected = params?.expected_revision;
 
   if (!config.enabled) {
     return { success: false, error: "user-profile plugin is disabled in settings" };
@@ -281,9 +318,10 @@ function applyActionUnlocked(root, rawConfig, params) {
       target,
     };
   }
-  if (!["add", "replace", "remove"].includes(action)) {
-    return { success: false, error: 'action must be "add", "replace", or "remove"' };
+  if (!["inspect", "add", "replace", "remove"].includes(action)) {
+    return { success: false, error: 'action must be "inspect", "add", "replace", or "remove"' };
   }
+  if (action === "inspect") return inspect(root, target, config);
 
   if (!storeReadable(root, target)) {
     // A read that fails is not an empty store: writing now would replace entries
@@ -295,17 +333,20 @@ function applyActionUnlocked(root, rawConfig, params) {
     };
   }
   ensureDir(root);
-  let entries;
-  try {
-    entries = parseEntries(readText(fileFor(root, target), MAX_PROFILE_BYTES));
-  } catch (error) {
-    if (error.code !== "ENOENT") return { success: false, target, error: "Cannot read existing store; refusing to overwrite it." };
-    entries = [];
+  let before;
+  try { before = governedSnapshot(root, target, config); }
+  catch { return { success: false, target, error: "Cannot read existing store; refusing to overwrite it." }; }
+  if (expected !== undefined && expected !== null && expected !== before.revision) {
+    return fail(before, "Profile revision changed; inspect the current store before retrying.");
   }
-  const body = serializeEntries(entries);
-  const priorUsed = charCount(body);
-  const max = limitFor(config, target);
-  const before = { target, entries: entries.slice(), used: priorUsed, limit: max, usage: priorUsed + "/" + max, usageLabel: usageString(priorUsed, max), path: fileFor(root, target) };
+  if (entryId && (typeof expected !== "string" || !expected || oldText)) {
+    return fail(before, "entry_id requires expected_revision and cannot be combined with old_text.");
+  }
+  if ((action === "add" || action === "replace") && content.includes("§")) {
+    return fail(before, "Content must not contain the reserved entry separator.");
+  }
+  const entries = before.entries.slice();
+  const records = before.records.slice();
   const limit = before.limit;
 
   if (action === "add") {
@@ -332,24 +373,23 @@ function applyActionUnlocked(root, rawConfig, params) {
       // The store's limit is measured over serialized text, so the order is asked for
       // directly rather than through evaluate's own budget accounting: two different
       // measures of "full" would disagree and the advice would attach to neither.
-      const advice = admission.evictionAdvice(safeEntries, {});
+      const advice = admission.evictionAdvice(safeEntries.map((text, i) => ({ ...records[i], text })), {});
       return fail(
         before,
         `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. ${advice.suggestion}`,
         { would_be: `${used}/${limit}`, ...advice },
       );
     }
-    writeEntries(root, target, entries.concat([next]));
-    return ok(snapshot(root, target, config), {
+    return commitGoverned(root, target, config, before, entries.concat([next]), records.concat([governance.recordFor()]), {
       added: true,
       ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
     });
   }
 
-  if (!oldText) {
-    return fail(before, "old_text is required for replace/remove and must uniquely identify one entry");
+  if (!oldText && !entryId) {
+    return fail(before, "old_text or entry_id is required for replace/remove and must uniquely identify one entry");
   }
-  const hits = findHits(entries, oldText);
+  const hits = entryId ? records.flatMap((record, i) => record.id === entryId ? [i] : []) : findHits(entries, oldText);
   if (hits.length === 0) {
     return fail(before, `old_text did not match any ${target} entry`);
   }
@@ -363,14 +403,17 @@ function applyActionUnlocked(root, rawConfig, params) {
 
   if (action === "remove") {
     entries.splice(idx, 1);
-    writeEntries(root, target, entries);
-    return ok(snapshot(root, target, config), { removed: true });
+    records.splice(idx, 1);
+    return commitGoverned(root, target, config, before, entries, records, { removed: true });
   }
 
   const cleanReplace = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
   const next = cleanReplace.text;
   if (!next) return fail(before, "content is required for replace");
+  if (entries[idx] === next) return ok(before, { duplicate: true, message: "entry unchanged" });
+  if (entries.some((entry, i) => i !== idx && entry === next)) return fail(before, "Replacement duplicates another existing entry; remove the superseded entry instead.");
   entries[idx] = next;
+  records[idx] = governance.recordFor(records[idx]);
   const proposed = serializeEntries(entries);
   const used = charCount(proposed);
   if (used > limit) {
@@ -380,8 +423,7 @@ function applyActionUnlocked(root, rawConfig, params) {
       { would_be: `${used}/${limit}` },
     );
   }
-  writeEntries(root, target, entries);
-  return ok(snapshot(root, target, config), {
+  return commitGoverned(root, target, config, before, entries, records, {
     replaced: true,
     ...(cleanReplace.changed ? { sanitized: sanitizeNote(cleanReplace) } : {}),
   });
@@ -598,6 +640,7 @@ module.exports = {
   readEntries,
   writeEntries,
   snapshot,
+  inspect,
   applyAction,
   buildInjection,
   alreadyInjected,

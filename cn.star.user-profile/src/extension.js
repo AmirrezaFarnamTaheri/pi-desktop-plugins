@@ -42,16 +42,18 @@ function stringParam(description, optional) {
 function buildParameters() {
   if (Type) {
     return Type.Object({
-      action: stringParam("add | replace | remove"),
+      action: stringParam("inspect | add | replace | remove"),
       target: stringParam("user (identity/preferences) or memory (environment/conventions)"),
       content: stringParam("Entry text for add/replace. Declarative fact, not an imperative.", true),
-      old_text: stringParam("Unique substring of one existing entry (replace/remove)", true),
+      old_text: stringParam("Unique substring of one existing entry (legacy replace/remove)", true),
+      entry_id: stringParam("Exact ID returned by inspect (requires expected_revision)", true),
+      expected_revision: stringParam("Revision returned by inspect; rejects stale writes", true),
     });
   }
   return {
     type: "object",
     properties: {
-      action: { type: "string", description: "add | replace | remove" },
+      action: { type: "string", description: "inspect | add | replace | remove" },
       target: {
         type: "string",
         description: "user (identity/preferences) or memory (environment/conventions)",
@@ -62,8 +64,10 @@ function buildParameters() {
       },
       old_text: {
         type: "string",
-        description: "Unique substring of one existing entry (replace/remove)",
+        description: "Unique substring of one existing entry (legacy replace/remove)",
       },
+      entry_id: { type: "string", description: "Exact ID returned by inspect (requires expected_revision)" },
+      expected_revision: { type: "string", description: "Revision returned by inspect; rejects stale writes" },
     },
     required: ["action", "target"],
   };
@@ -118,7 +122,7 @@ function userProfileExtension(pi) {
     name: "memory",
     label: "Memory",
     description:
-      "Save or update durable facts in the local user profile. action=add|replace|remove. target=user (name, communication style, stable habits) or memory (environment, project conventions, tool quirks). replace/remove: old_text uniquely identifies one entry. No read action — the system prompt already contains the snapshot. Do not store secrets, one-off tasks, or procedures (those belong in skills). Do not use MCP memory/create_entities for those facts. Over-limit writes are rejected; consolidate with replace/remove, then retry add.",
+      "Save or update durable facts in the local user profile. action=inspect|add|replace|remove. target=user (name, communication style, stable habits) or memory (environment, project conventions, tool quirks). Inspect returns redacted facts, IDs, provenance and a revision. Prefer entry_id plus expected_revision for replace/remove; legacy old_text must uniquely identify one entry. Do not store secrets, one-off tasks, or procedures (those belong in skills). Do not use MCP memory/create_entities for those facts. Over-limit writes are rejected; consolidate with replace/remove, then retry add.",
     parameters: buildParameters(),
     async execute(_id, params) {
       try {
