@@ -382,3 +382,26 @@ describe("strike ledger", () => {
     assert.equal(other.cooled, false);
   });
 });
+
+it("does not count repeated queries as independent held-out evidence", () => {
+  const queries = ACCEPT_QUERIES.flatMap(q => [q, { ...q, text: q.text.toUpperCase() }]);
+  const result = trial.runTrial({ queries, incumbent: WEAK_DESC, candidate: DEPLOY_DESC });
+  assert.equal(result.work.used, ACCEPT_QUERIES.length);
+  assert.equal(result.work.duplicateCount, ACCEPT_QUERIES.length);
+  const split = trial.splitQueries(queries);
+  const train = new Set(split.train.map(q => q.text.toLowerCase()));
+  assert.ok(split.heldOut.every(q => !train.has(q.text.toLowerCase())));
+});
+
+it("refuses a positive verdict on conflicting labels, incomplete coverage or truncated datasets", () => {
+  const conflict = trial.runTrial({ queries: [...ACCEPT_QUERIES, { ...ACCEPT_QUERIES[0], expect: "no-trigger" }], incumbent: WEAK_DESC, candidate: DEPLOY_DESC });
+  assert.equal(conflict.verdict, "Inconclusive");
+  assert.ok(conflict.work.conflictingQueries > 0);
+  const oneClass = trial.runTrial({ queries: ACCEPT_QUERIES.filter(q => q.expect === "trigger"), incumbent: WEAK_DESC, candidate: DEPLOY_DESC });
+  assert.equal(oneClass.verdict, "Inconclusive");
+  const truncated = trial.runTrial({ queries: ACCEPT_QUERIES, incumbent: WEAK_DESC, candidate: DEPLOY_DESC, options: { maxQueries: 12 } });
+  assert.notEqual(truncated.verdict, "Accept");
+  const hostile = trial.runTrial({ queries: ACCEPT_QUERIES, incumbent: WEAK_DESC, candidate: DEPLOY_DESC, options: { z: -100, margin: -1, maxQueries: 100000 } });
+  assert.ok(hostile.decision.z > 0 && hostile.decision.margin >= 0);
+  assert.ok(hostile.work.maxQueries <= 1000);
+});
