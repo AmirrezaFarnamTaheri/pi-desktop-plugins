@@ -53,3 +53,9 @@ describe("assess", () => {
     assert.equal(guard.assess("echo $(rm -rf x)").decision, "ask");
   });
 });
+
+it("does not approve mutating subcommands as read-only", () => {
+  for (const command of ["git branch feature", "git tag v1.2.3", "git remote remove upstream", "sort --output=result.txt input.txt", "git diff --output=result.txt"]) {
+    assert.notEqual(guard.assess(command).decision, "allow", command);
+  }
+});

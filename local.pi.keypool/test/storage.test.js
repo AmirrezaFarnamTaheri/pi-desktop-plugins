@@ -272,3 +272,29 @@ test("a valid backup is recovered even when the primary is already missing", () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("refuses a syntactically valid but structurally invalid pool backup", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const file = store.file("openai");
+    fs.writeFileSync(storage.backupPathFor(file), JSON.stringify({ version: 1, keys: "not-an-array" }));
+    assert.equal(store.read("openai"), null);
+    assert.equal(fs.existsSync(file), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("oversized pool reads are rejected before readFileSync allocation", () => {
+  const dir = tempDir();
+  const original = fs.readFileSync;
+  try {
+    const file = storage.poolFile(dir, "openai");
+    fs.writeFileSync(file, "");
+    fs.truncateSync(file, storage.MAX_FILE_BYTES + 1);
+    fs.readFileSync = function (target, ...args) {
+      if (target === file) assert.fail("unbounded read attempted");
+      return original.call(this, target, ...args);
+    };
+    assert.throws(() => storage.readJsonReported(file), /larger than/);
+  } finally { fs.readFileSync = original; fs.rmSync(dir, { recursive: true, force: true }); }
+});

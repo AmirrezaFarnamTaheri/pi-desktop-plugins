@@ -324,3 +324,17 @@ test("origin refusal gives actionable guidance without advertising an unsupporte
     assert.deepEqual(deps.calls.evaluate, ["location.origin"]);
   }
 });
+
+test("caller origin is an expectation, never proof of live document identity", async () => {
+  const deps = stubDeps({ evaluated: ["https://other.example.net", { notes: [] }] });
+  const result = await storage.importState(PAGE_STATE, deps, { pageOrigin: PAGE_STATE.origin });
+  assert.equal(result.ok, false);
+  assert.equal(deps.calls.cdp.length, 0);
+});
+
+test("explicit protocol failure is not counted as a cookie write", async () => {
+  const deps = stubDeps({ evaluated: [PAGE_STATE.origin, { written: [], skipped: ["sid"] }, { notes: [] }], cdpImpl: () => ({ success: false }) });
+  const result = await storage.importState(PAGE_STATE, deps);
+  assert.equal(result.cookies.written, 0);
+  assert.equal(result.cookies.skipped, 1);
+});

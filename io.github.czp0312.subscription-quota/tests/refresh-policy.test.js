@@ -211,8 +211,8 @@ test('backoff: exponential growth, exponent cap and the 6 h ceiling', () => {
   // 3 600 000 · 2^6 would be 230 400 000; the ceiling wins.
   assert.equal(backoffDelayMs(6, HOUR), DEFAULTS.maxBackoffMs);
   assert.equal(backoffDelayMs(6, HOUR), 21_600_000);
-  // A Retry-After beyond the ceiling is bounded too.
-  assert.equal(backoffDelayMs(0, 60_000, 10 * HOUR), 21_600_000);
+  // An explicit server delay is a minimum, even beyond the exponential ceiling.
+  assert.equal(backoffDelayMs(0, 60_000, 10 * HOUR), 10 * HOUR);
   // Junk arguments degrade to the documented fallbacks.
   assert.equal(backoffDelayMs('abc', null, 'null'), 60_000);
 });
@@ -352,4 +352,10 @@ test('adaptiveRefresh: false leaves the fixed cadence untouched, and true only a
     await quota.onUnload();
     globalThis.pi = prevPi;
   }
+});
+
+test("known reset deadlines are not multiplied by idle cadence or moved by jitter", () => {
+  const options = { ...NEUTRAL, random: () => 1 };
+  const result = nextDelayMs(account([{ usedPercent: 100, resetsAt: iso(NOW + HOUR) }], { active: false }), NOW, options);
+  assert.equal(result.delayMs, HOUR + DEFAULTS.resetGraceMs);
 });

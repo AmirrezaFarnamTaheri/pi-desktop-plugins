@@ -402,3 +402,44 @@ test("an internal directory link retains its requested attribution", async () =>
     await settle(root);
   }
 });
+
+test("reports missing files when other files are successfully packed", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "missing.js"] });
+    assert.equal(result.ok, true);
+    assert.equal(result.truncated, true);
+    assert.ok(result.skippedFiles.some(entry => entry.path === "missing.js"));
+  } finally { await settle(root); }
+});
+
+test("rejects malformed UTF-8 rather than returning invalid byte spans", async () => {
+  const root = fixture();
+  try {
+    fs.writeFileSync(path.join(root, "bad.txt"), Buffer.from([0xff, 0xfe, 0x80]));
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["bad.txt"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("does not return sensitive workspace configuration", async () => {
+  const root = fixture();
+  try {
+    fs.writeFileSync(path.join(root, ".env"), "PASSWORD=synthetic-test-value");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: [".env"] });
+    assert.equal(result.ok, false);
+  } finally { await settle(root); }
+});
+
+test("rejects requests exceeding the aggregate path limit", async () => {
+  const root = fixture();
+  try {
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: Array.from({length: 1000}, (_, i) => "missing-" + i + ".js").concat("src/app.js") });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /limit/i);
+  } finally { await settle(root); }
+});

@@ -234,3 +234,21 @@ describe("failure-recall: repeated failures stage one nudge", () => {
     assert.equal(recall.errorCodeOf(null), "");
   });
 });
+
+it("redacts short explicit credential assignments", () => {
+  assert.equal(guard.redactSecrets("password=abc").text.includes("abc"), false);
+});
+
+it("preserves the prior memory document if replacement fails", () => {
+  const root = makeTempDir("profile-atomic-");
+  const file = path.join(root, "MEMORY.md");
+  fs.writeFileSync(file, "previous valid data");
+  const rename = fs.renameSync;
+  const copy = fs.copyFileSync;
+  try {
+    fs.renameSync = () => { throw new Error("simulated rename failure"); };
+    fs.copyFileSync = () => { throw new Error("simulated copy failure"); };
+    assert.throws(() => store.atomicWrite(file, "replacement"));
+    assert.equal(fs.readFileSync(file, "utf8"), "previous valid data");
+  } finally { fs.renameSync = rename; fs.copyFileSync = copy; }
+});
