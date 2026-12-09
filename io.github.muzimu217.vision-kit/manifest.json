@@ -5,11 +5,11 @@
     "developer-tools",
     "productivity"
   ],
-  "changelog": "0.2.0: Adds two read-only tools - image_info (format/pixel dimensions/size without decoding, pure-JS header parsing, supports PNG/GIF/JPEG/WEBP) and list_images (enumerate workspace images with sizes, capped at 200) - so the agent can discover images first and then read them closely. 0.1.0: read_image (validate existence/format/size -> read via pi.fs.readRange -> return as a multimodal images block; silent reads inside the workspace, per-path host grants outside it; planSafeActions declared so it works in Plan/Goal modes).",
+  "changelog": "0.2.0: Adds two read-only tools - image_info (format/pixel dimensions/size without decoding, pure-JS header parsing, supports PNG/GIF/JPEG/WEBP) and list_images (enumerate workspace images with sizes, capped at 200) - so the agent can discover images first and then read them closely; read_image now reads in host-sized 8MiB slices so 8-10MB images actually load, takes the MIME type from the magic bytes instead of the file extension, and every tool returns the same bare block array. 0.1.0: read_image (validate existence/format/size -> read via pi.fs.readRange -> return as a multimodal images block; silent reads inside the workspace, paths outside the workspace root refused by the host; planSafeActions declared so it works in Plan/Goal modes).",
   "contributes": {
     "agentTools": [
       {
-        "description": "Read ONE local image file and attach it to the conversation as a multimodal image block, so a vision-capable model can actually see it (the built-in Read tool is text-only and cannot do this). Use it whenever the user references a screenshot, mockup, diagram, photo or any image file by path and wants the agent to look at it. Supports png, jpg, jpeg, webp and gif up to 10MB. Images inside the open workspace read without prompts; paths outside the workspace trigger a one-time user grant. Returns a short text summary plus the attached image — never echo base64 image data into your reply.",
+        "description": "Read ONE local image file and attach it to the conversation as a multimodal image block, so a vision-capable model can actually see it (the built-in Read tool is text-only and cannot do this). Use it whenever the user references a screenshot, mockup, diagram, photo or any image file by path and wants the agent to look at it. Supports png, jpg, jpeg, webp and gif up to 10MB. Only files inside the open workspace are readable; paths outside it are refused, so do not retry them. Returns a short text summary plus the attached image — never echo base64 image data into your reply.",
         "name": "read_image",
         "planSafeActions": [
           "read_image"
@@ -116,7 +116,7 @@
     "en": {
       "name": "Vision Kit",
       "description": "Reads local images into tool results, reports image metadata without decoding, and lists the images in the workspace so a vision model can look at them.",
-      "safetyNotes": "Read-only. No network egress, no writes or deletes, nothing executed from image content. File access goes exclusively through the host's scoped fs API: workspace images per the declared glob scope, anything else requires an explicit user grant per path; the host's secret-file denylist always applies. Image bytes are attached to the current agent conversation as multimodal input only."
+      "safetyNotes": "Read-only. No network egress, no writes or deletes, nothing executed from image content. File access goes exclusively through the host's scoped fs API: workspace images per the declared glob scope, and every path outside the plugin's workspace root is refused by the host (fs.read has no consent prompt, so there is nothing to approve). The host's secret-file denylist always applies. Image bytes are attached to the current agent conversation as multimodal input only."
     },
     "zh-CN": {
       "name": "视觉工具套件",
@@ -131,7 +131,7 @@
     "fs.read",
     "agent.tool.register"
   ],
-  "safetyNotes": "Read-only plugin: declares no network egress domains, performs no writes or deletes, and never executes image content. All file access goes through the host's fs policy API: inside the workspace it reads per the declared glob scope, and every path outside requires explicit user authorization; the host's secret-file denylist (.env, keys, .git, etc.) always applies. Image bytes are attached to the current agent conversation as multimodal input only and are never uploaded anywhere else.",
+  "safetyNotes": "Read-only plugin: declares no network egress domains, performs no writes or deletes, and never executes image content. All file access goes through the host's fs policy API: inside the workspace it reads per the declared glob scope, and every path outside the workspace root is refused by the host (fs.read has no consent prompt, so there is nothing to approve); the host's secret-file denylist (.env, keys, .git, etc.) always applies. Image bytes are attached to the current agent conversation as multimodal input only and are never uploaded anywhere else.",
   "schemaVersion": 1,
   "version": "0.2.0"
 }

@@ -3,13 +3,17 @@
  *
  * MVP tool: read_image
  *   - Inputs: action + path (absolute or workspace-relative)
- *   - Validation: extension allow-list (png/jpg/jpeg/webp/gif) → existence and size (pi.fs.stat,
- *     10MB cap, aligned with the host's MAX_INLINE_IMAGE_BYTES)
- *   - Read: pi.fs.readRange — the whole path goes through the host fs policy API (no prompt inside
- *     the scope, per-call host grants outside it, host-level denial for key files); this plugin
- *     never does raw file IO
- *   - Return: the tool result's images field carries a {type:"image", mimeType, data(base64)}
- *     multimodal block (the community has verified this channel works); text holds only a short
+ *   - Validation: the extension allow-list (png/jpg/jpeg/webp/gif) is only a cheap first gate →
+ *     existence and size (pi.fs.stat, 10MB cap, aligned with the host's MAX_INLINE_IMAGE_BYTES)
+ *   - Format: the MIME type comes from the file's magic bytes (image-meta.probeImage), so a JPEG
+ *     file named "*.png" is attached as image/jpeg. The extension is a hint, never the authority.
+ *   - Read: pi.fs.readRange in slices of at most 8MiB, because the host refuses a single call
+ *     longer than MAX_FS_READ_RANGE_BYTES = 8MiB; an 8-10MB image therefore needs two calls.
+ *     Everything goes through the host fs policy API: only paths inside the plugin's workspace
+ *     root are readable and the host refuses anything else (there is no consent prompt for
+ *     fs.read); this plugin never does raw file IO
+ *   - Return: a bare block array ([{type:"text"},{type:"image", mimeType, data(base64)}]), which is
+ *     the engine's tool-result content contract (see buildToolResult); text holds only a short
  *     summary, and base64 never enters any text field, so the model context stays clean
  *
  * Permission surface: fs.read (scope=workspace, image extensions) + agent.tool.register.
@@ -31,28 +35,60 @@ const SUPPORTED_EXTENSIONS = {
 /** Aligned with MAX_INLINE_IMAGE_BYTES in the host's packages/shared attachment-limits. */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
+/** The host rejects any fs.readRange call longer than this (MAX_FS_READ_RANGE_BYTES, 8MiB). */
+const MAX_READ_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** Header probe size: enough for PNG/JPEG/WEBP/GIF magic bytes and dimensions, same as image_info. */
+const PROBE_BYTES = 256 * 1024;
+
 const TOOL_DESCRIPTION =
   "Read ONE local image file and attach it to the conversation as a multimodal image block, so a " +
   "vision-capable model can actually see it (the built-in Read tool is text-only and cannot do " +
   "this). Use it whenever the user references a screenshot, mockup, diagram, photo or any image " +
   "file by path and wants the agent to look at it. Supports png, jpg, jpeg, webp and gif up to " +
-  "10MB. Images inside the open workspace read without prompts; paths outside the workspace " +
-  "trigger a one-time user grant. Returns a short text summary plus the attached image — never " +
-  "echo base64 image data into your reply.";
+  "10MB. Only files inside the open workspace are readable; paths outside it are refused, so do " +
+  "not retry them. Returns a short text summary plus the attached image — never echo base64 " +
+  "image data into your reply.";
 
 const INFO_DESCRIPTION =
   "Inspect ONE local image's metadata WITHOUT loading it into the conversation: format (by magic " +
   "bytes), pixel dimensions and file size. Use it to check an image before reading it visually " +
   "(read_image), or to answer size/dimension questions cheaply. Same path rules and supported " +
-  "formats as read_image.";
+  "formats as read_image: only files inside the open workspace are readable.";
 
 const LIST_DESCRIPTION =
   "List image files in the open workspace (png/jpg/jpeg/webp/gif) with sizes, so the agent can " +
   "discover which images exist before reading any. Optionally scope to a workspace-relative " +
   "directory. Read-only, results capped at 200 entries.";
 
+/**
+ * The engine's tool-result content contract is a bare array of blocks: the desktop forwards
+ * execute's return value verbatim (payload.content = result) and the engine's provider adapters
+ * iterate it as the tool-result message content (`msg.content.some(c => c.type === "image")`,
+ * then `{inlineData:{mimeType, data}}`). Wrapping the blocks in `{content: [...]}` would break
+ * that, so every tool returns this shape — read_image adds the image block.
+ */
+function textResult(text) {
+  return [{ type: "text", text }];
+}
+
+/**
+ * Each schema requires `action`, and each handler implements exactly one action. A mismatched
+ * value (e.g. action:"info" sent to read_image) must be refused instead of silently running the
+ * tool as if the model had asked for something else.
+ */
+function assertAction(args, expected, toolName) {
+  const action = args ? args.action : undefined;
+  if (action === expected) return;
+  throw new Error(
+    `${toolName}: unsupported action ${JSON.stringify(action === undefined ? null : action)} — ` +
+      `expected "${expected}".`,
+  );
+}
+
 /** image_info: sniff format, dimensions and size from the header — no decoding, no base64. */
 async function executeImageInfo(args /* , ctx */) {
+  assertAction(args, "info", "image_info");
   const pi = globalThis.pi;
   if (!pi || !pi.fs) throw new Error("vision-kit: host fs API unavailable");
   const rawPath = args && typeof args.path === "string" ? args.path.trim() : "";
@@ -76,18 +112,15 @@ async function executeImageInfo(args /* , ctx */) {
       const stat = await pi.fs.stat(candidate);
       const size = stat ? stat.size : NaN;
       assertReadableImage(candidate, size);
-      const probeLen = Math.min(size, 256 * 1024);
-      const range = await pi.fs.readRange(candidate, 0, probeLen);
-      const bytes = range && range.bytes ? range.bytes : range;
+      const probeLen = Math.max(1, Math.min(size, PROBE_BYTES));
+      const bytes = toBytes(await pi.fs.readRange(candidate, 0, probeLen));
       const meta = imageMeta.probeImage(bytes);
       const dims = meta && meta.width ? `${meta.width}x${meta.height}` : "unknown dimensions";
       const mime = meta && meta.mimeType ? meta.mimeType : declaredMime;
-      return {
-        content: [{
-          type: "text",
-          text: `${candidate}: ${mime}, ${dims}, ${humanSize(size)} (${size} bytes). Metadata only — call read_image to attach the visual content.`,
-        }],
-      };
+      return textResult(
+        `${candidate}: ${mime}, ${dims}, ${humanSize(size)} (${size} bytes). ` +
+          "Metadata only — call read_image to attach the visual content.",
+      );
     } catch (err) {
       lastError = err;
     }
@@ -102,9 +135,10 @@ async function executeImageInfo(args /* , ctx */) {
 
 /** list_images: glob the workspace for images by extension, merge, dedupe, sort, cap the count and add sizes. */
 async function executeListImages(args /* , ctx */) {
+  assertAction(args, "list", "list_images");
   const pi = globalThis.pi;
   if (!pi || !pi.fs || !pi.fs.glob) throw new Error("vision-kit: host fs API unavailable");
-  const dir = args && typeof args.dir === "string" ? args.dir.trim().replace(/^\/+|\/+$/g, "") : "";
+  const dir = normalizeDir(args ? args.dir : undefined);
   const LIMIT = 200;
   const all = new Set();
   for (const ext of Object.keys(SUPPORTED_EXTENSIONS)) {
@@ -119,7 +153,9 @@ async function executeListImages(args /* , ctx */) {
   const paths = [...all].sort().slice(0, LIMIT);
   if (paths.length === 0) {
     const scope = dir ? ` under "${dir}"` : "";
-    return { content: [{ type: "text", text: `No image files found${scope} in the workspace (searched png/jpg/jpeg/webp/gif).` }] };
+    return textResult(
+      `No image files found${scope} in the workspace (searched png/jpg/jpeg/webp/gif).`,
+    );
   }
   const lines = [];
   for (const p of paths) {
@@ -131,18 +167,42 @@ async function executeListImages(args /* , ctx */) {
     lines.push(`- ${p}${sizeNote}`);
   }
   const truncated = all.size > LIMIT ? `\n(+${all.size - LIMIT} more not shown)` : "";
-  return {
-    content: [{
-      type: "text",
-      text: `${paths.length} image file(s) in the workspace:\n${lines.join("\n")}${truncated}`,
-    }],
-  };
+  return textResult(
+    `${paths.length} image file(s) in the workspace:\n${lines.join("\n")}${truncated}`,
+  );
 }
 
 function extensionToMime(filePath) {
   const m = /\.([A-Za-z0-9]+)$/.exec(String(filePath || ""));
   if (!m) return null;
   return SUPPORTED_EXTENSIONS[m[1].toLowerCase()] || null;
+}
+
+/**
+ * list_images `dir`: optional, and must stay root-relative. The host's fs.glob patterns are
+ * resolved against the plugin root, so an absolute path or a ".." segment can never match —
+ * rejecting them gives the model an error instead of an empty listing. A leading "./" is
+ * normalized away for the same reason.
+ */
+function normalizeDir(rawDir) {
+  if (rawDir === undefined || rawDir === null) return "";
+  if (typeof rawDir !== "string") {
+    throw new Error(
+      `list_images \`dir\` must be a string (a workspace-relative directory); got ${typeof rawDir}.`,
+    );
+  }
+  const given = rawDir.trim().replace(/\\/g, "/");
+  if (!given) return "";
+  if (/^[A-Za-z]:/.test(given) || given.startsWith("/")) {
+    throw new Error(`list_images \`dir\` must be workspace-relative, not absolute: ${rawDir}`);
+  }
+  if (given.split("/").includes("..")) {
+    throw new Error(`list_images \`dir\` must stay inside the workspace: ${rawDir}`);
+  }
+  return given
+    .split("/")
+    .filter((segment) => segment && segment !== ".")
+    .join("/");
 }
 
 /** Validate extension and size together; returns the mimeType or throws an error with guidance. */
@@ -169,9 +229,9 @@ function assertReadableImage(filePath, sizeBytes) {
 
 /**
  * fs path candidates tried in order (the earlier ones disturb the user least):
- *   1. An absolute path inside the workspace → try the workspace-relative path first (no prompt in scope)
- *   2. The path exactly as the model gave it (a workspace-relative form hits directly; an absolute
- *      form falls back to per-call host grants)
+ *   1. An absolute path inside the workspace → try the workspace-relative path first
+ *   2. The path exactly as the model gave it (a workspace-relative form hits directly; anything
+ *      outside the plugin's root is refused by the host — there is no grant fallback)
  */
 function pathCandidates(rawPath, workspacePath) {
   const given = String(rawPath || "").trim();
@@ -194,6 +254,55 @@ function humanSize(bytes) {
     : Math.max(1, Math.round(bytes / 1024)) + "KB";
 }
 
+/** readRange returns {bytes,totalSize} on the host; tolerate a bare byte array from a shim. */
+function toBytes(range) {
+  const value = range && range.bytes !== undefined ? range.bytes : range;
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  throw new Error("host fs.readRange did not return image bytes.");
+}
+
+function concatBytes(parts, totalLength) {
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+/**
+ * Read the file in host-sized slices and take the MIME type from the magic bytes.
+ * The host refuses any single fs.readRange call longer than MAX_READ_CHUNK_BYTES (8MiB), so an
+ * 8-10MB image needs at least two calls; the first slice doubles as the header probe, so a JPEG
+ * named "*.png" is reported (and attached) as image/jpeg instead of trusting the extension.
+ */
+async function readImageBytes(pi, candidate, size) {
+  const probeLength = Math.max(1, Math.min(size, PROBE_BYTES));
+  const probe = toBytes(await pi.fs.readRange(candidate, 0, probeLength));
+  if (probe.length === 0) throw new Error(`File is empty or unreadable: ${candidate}`);
+  const meta = imageMeta.probeImage(probe);
+  if (!meta) {
+    throw new Error(
+      `Not a supported image: ${candidate} — its magic bytes are not png, jpeg, webp or gif.`,
+    );
+  }
+  const parts = [probe];
+  let offset = probe.length;
+  while (offset < size) {
+    const length = Math.min(MAX_READ_CHUNK_BYTES, size - offset);
+    const chunk = toBytes(await pi.fs.readRange(candidate, offset, length));
+    if (chunk.length === 0) {
+      throw new Error(`Reading ${candidate} stopped at byte ${offset} of ${size}.`);
+    }
+    parts.push(chunk);
+    offset += chunk.length;
+  }
+  return { bytes: concatBytes(parts, offset), mimeType: meta.mimeType };
+}
+
 function toBase64(bytes) {
   if (typeof Buffer !== "undefined" && Buffer.from) {
     return Buffer.from(bytes).toString("base64");
@@ -207,9 +316,10 @@ function toBase64(bytes) {
 }
 
 function buildToolResult({ path, mimeType, sizeBytes, base64 }) {
-  // The engine's native AgentToolResult.content shape: an array of blocks (TextContent | ImageContent).
+  // The engine's native tool-result content shape: a bare array of blocks (TextContent | ImageContent).
   // The desktop wraps execute's return value wholesale into ToolsExecuteResult.content, and the
-  // host/engine pass the block array straight to the model — the image block must live at this
+  // engine's provider adapters iterate that array directly (tool-result image blocks become
+  // {inlineData:{mimeType,data}} / {type:"image_url"}), so the image block must live at this
   // level; any nested object field gets downgraded to plain text.
   const summary =
     `Read image ${path} [${mimeType}, ${humanSize(sizeBytes)}]. ` +
@@ -221,6 +331,7 @@ function buildToolResult({ path, mimeType, sizeBytes, base64 }) {
 }
 
 async function executeReadImage(args /* , ctx */) {
+  assertAction(args, "read_image", "read_image");
   const pi = globalThis.pi;
   if (!pi || !pi.fs) throw new Error("vision-kit: host fs API unavailable");
 
@@ -248,10 +359,14 @@ async function executeReadImage(args /* , ctx */) {
     try {
       const stat = await pi.fs.stat(candidate);
       const size = stat ? stat.size : NaN;
-      const mimeType = assertReadableImage(candidate, size);
-      const range = await pi.fs.readRange(candidate, 0, size);
-      const bytes = range && range.bytes ? range.bytes : range;
-      return buildToolResult({ path: candidate, mimeType, sizeBytes: size, base64: toBase64(bytes) });
+      assertReadableImage(candidate, size);
+      const { bytes, mimeType } = await readImageBytes(pi, candidate, size);
+      return buildToolResult({
+        path: candidate,
+        mimeType,
+        sizeBytes: bytes.length,
+        base64: toBase64(bytes),
+      });
     } catch (err) {
       lastError = err;
     }
@@ -260,8 +375,9 @@ async function executeReadImage(args /* , ctx */) {
     (
       `read_image could not read ${rawPath}.` +
       (lastError ? ` Last error: ${lastError.message}.` : "") +
-      " Check the file exists and its extension is png/jpg/jpeg/webp/gif." +
-      " Images inside the open workspace read without prompts; paths outside the workspace need a one-time user grant."
+      " Check the file exists and its contents are png, jpg/jpeg, webp or gif." +
+      " Only files inside the open workspace are readable — nothing outside the plugin's" +
+      " workspace root is accessible, and there is no user-grant fallback."
     ).trim(),
   );
 }
@@ -347,11 +463,20 @@ module.exports = {
   _internal: {
     SUPPORTED_EXTENSIONS,
     MAX_IMAGE_BYTES,
+    MAX_READ_CHUNK_BYTES,
+    PROBE_BYTES,
+    TOOL_DESCRIPTION,
     extensionToMime,
+    assertAction,
+    normalizeDir,
     assertReadableImage,
     pathCandidates,
     humanSize,
+    toBytes,
+    concatBytes,
+    readImageBytes,
     toBase64,
+    textResult,
     buildToolResult,
   },
 };
