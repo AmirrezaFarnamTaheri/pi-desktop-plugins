@@ -152,7 +152,8 @@ function selectAccount(document, options) {
     else rejected.push({ id: account.id, reason });
   }
 
-  const pinnedId = sessionId ? document.affinity[sessionId] : null;
+  const pinnedId = sessionId && Object.hasOwn(document.affinity, sessionId) ? document.affinity[sessionId] : null;
+  if (committed && !pinnedId) return { account: null, pinned: false, reason: "deny_no_midstream_rotate", rejected };
   if (pinnedId && committed) {
     const pinned = document.accounts.find((account) => account.id === pinnedId) || null;
     if (pinned && isEligible(pinned, at)) {
@@ -330,10 +331,10 @@ function routeSession(providerPool, options) {
   const committed = Boolean(options && options.committed);
   const document = documentFromPool(providerPool);
 
-  if (!sessionId) return { keyId: null, reason: "no_session", pinned: false };
+  if (!sessionId) return { keyId: null, reason: committed ? "deny_no_midstream_rotate" : "no_session", pinned: false };
 
-  const pinnedId = document.affinity[sessionId];
-  if (!pinnedId) return { keyId: null, reason: "no_affinity", pinned: false };
+  const pinnedId = Object.hasOwn(document.affinity, sessionId) ? document.affinity[sessionId] : null;
+  if (!pinnedId) return { keyId: null, reason: committed ? "deny_no_midstream_rotate" : "no_affinity", pinned: false };
 
   const pinned = document.accounts.find((account) => account.id === pinnedId) || null;
   if (pinned && isEligible(pinned, at)) return { keyId: pinnedId, reason: "affinity", pinned: true };

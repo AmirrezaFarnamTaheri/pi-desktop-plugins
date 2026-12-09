@@ -348,9 +348,15 @@ Two rules from prodex's provider routing apply on top of the rotation strategies
   remembered per provider — on disk, in the pool file — and reused on later requests
   while it stays eligible. That keeps a provider's prompt cache warm across turns.
 - **No rotation after commit.** When a request arrives with `committed: true`, the key
-  it started on is reused; if that key has become ineligible the hook refuses instead of
-  switching, because rotating mid-stream would mix two accounts inside one response.
+  it started on is reused only when the session has a known, eligible affinity.
+  Missing identity, missing affinity, and replacement or removal of the pinned credential
+  are refusals, not permission to borrow the last credential used by another session.
   A retry starts a fresh request and may land on another key.
+
+Provider migration preserves cooldown and observed quota constraints instead of treating
+a migrated credential as new. Session pins are not transferred across provider IDs.
+The host supplies session-level identity; this does not certify per-request identity
+when the host runs overlapping responses within one session.
 
 Fresh requests still rotate per the provider's strategy. Eligibility gates (disabled,
 cooling down, out of quota) always win: no strategy can select a benched key.

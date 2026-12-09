@@ -48,9 +48,6 @@ const CREDENTIAL_TTL_MS = 1_000;
 const AUTO_PROBE_INTERVAL_MS = 60_000;
 const AUTO_PROBE_PER_TICK = 3;
 
-/** providerId → keyId of the credential served most recently. */
-const lastServed = new Map();
-
 let store = null;
 let autoProbeTimer = null;
 let autoProbeRunning = false;
@@ -217,17 +214,9 @@ function assignKeyLocked(providerId, options) {
 
   let key = route.keyId && eligible.has(route.keyId) ? keyById(route.keyId) : null;
 
-  // A response that has already started keeps the credential it started with. If
-  // that credential is gone, refusing is correct: rotating underneath a live stream
-  // would mix two accounts inside one response.
+  // A provider-global last key is not proof of a session's credential.
   if (!key && committed) {
-    const previous = lastServed.get(providerId);
-    if (previous && eligible.has(previous)) key = keyById(previous);
-    else if (previous) {
-      throw new Error(
-        `${preset.name}: the key serving this response became unavailable. Start a new request to continue on another key.`,
-      );
-    }
+    throw new Error(`${preset.name}: cannot verify the credential for this committed response. Start a new request.`);
   }
 
   let selection;
@@ -247,7 +236,6 @@ function assignKeyLocked(providerId, options) {
   pool.noteAssign(providerPool, selection.key.id, now);
   if (sessionId) accounts.pinSession(providerPool, sessionId, selection.key.id);
   writePool(providerPool);
-  lastServed.set(providerId, selection.key.id);
 
   return { preset, key: selection.key, selection, providerPool };
 }
@@ -576,24 +564,19 @@ function adoptReplacedPools() {
           const orphan = readPool(staleId);
           const target = readPool(preset.id);
           let moved = 0;
+          let changed = false;
           for (const key of orphan.keys) {
-            if (target.keys.some((existing) => existing.secret === key.secret)) continue;
             try {
-              pool.addKey(
-                target,
-                { label: key.label || key.id, secret: key.secret, weight: key.weight, enabled: key.enabled },
-                Date.now(),
-              );
-              moved += 1;
+              const result = pool.adoptKey(target, key, Date.now());
+              if (result.added) moved += 1;
+              if (result.changed) changed = true;
             } catch (cause) {
               log("warn", `could not adopt ${staleId}/${key.id}: ${cause && cause.message}`);
             }
           }
-          if (moved > 0) {
-            writePool(target);
-            adopted += moved;
-          }
-    
+          if (changed) writePool(target);
+          adopted += moved;
+
           const stranded = orphan.keys.filter(
             (key) => !target.keys.some((existing) => existing.secret === key.secret),
           );
