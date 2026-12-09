@@ -252,10 +252,11 @@ describe("regressions the review found", () => {
       { text: "rewrite the marketing copy paragraph", expect: "no-trigger" },
     ];
     const result = trial.runTrial({ queries, incumbent: DEPLOY_DESC, candidate: MIXED_DESC });
-    assert.equal(result.overall.count, 4);
-    // Keying records by text folded the duplicate onto the last one, so the two
-    // split counts summed to fewer queries than the set contained.
-    assert.equal(result.work.trainCount + result.work.heldOutCount, 4);
+    // Contradictory labels cannot be treated as independent measurements.
+    assert.equal(result.overall.count, 2);
+    assert.equal(result.work.conflictingQueries, 1);
+    assert.equal(result.verdict, "Inconclusive");
+    assert.equal(result.work.trainCount + result.work.heldOutCount, 2);
   });
 
   it("the standard error follows the group-balanced mean", () => {
