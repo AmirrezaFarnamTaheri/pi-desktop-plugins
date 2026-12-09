@@ -1097,7 +1097,11 @@ function refreshPlanFor(accounts, now, refreshSeconds) {
       if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
       continue;
     }
-    if (!Array.isArray(account?.windows) || !account.windows.length) continue;
+    if (!Array.isArray(account?.windows) || !account.windows.length || !account.windows.some(w => w && (num(w.usedPercent) !== null || w.resetsAt))) {
+      const candidate = { delayMs: baseIntervalMs, reason: "base" };
+      if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
+      continue;
+    }
     let candidate;
     try {
       // `refresh-policy` caps the short interval by the base and keeps hostile
@@ -1108,7 +1112,7 @@ function refreshPlanFor(accounts, now, refreshSeconds) {
         { baseIntervalMs },
       );
     } catch {
-      continue;
+      candidate = { delayMs: baseIntervalMs, reason: "base" };
     }
     if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
   }

@@ -4,7 +4,9 @@
 const RULES = [
   {
     id: "private-key",
-    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    // Consume an unterminated private-key block through EOF, rather than
+    // trying every BEGIN marker against the same remaining suffix.
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
     mask: "[redacted private key]",
   },
   {
@@ -34,7 +36,9 @@ const RULES = [
   // Webhook URLs are bearer credentials in disguise: whoever holds the URL can post.
   {
     id: "webhook-url",
-    re: /https:\/\/[^\s"']*(?:hooks\.slack\.com\/services|discord(?:app)?\.com\/api\/webhooks|webhook\.office\.com)[^\s"']*/gi,
+    // Match the supported hosts directly. Bound optional DNS labels so a
+    // non-webhook HTTPS prefix cannot rescan an arbitrarily long suffix.
+    re: /https:\/\/(?:hooks\.slack\.com\/services|(?:[a-z0-9-]{1,63}\.){0,8}discord(?:app)?\.com\/api\/webhooks|(?:[a-z0-9-]{1,63}\.){0,8}webhook\.office\.com(?=[:/?#\s"'<>]|$))[^\s"'<>]*/gi,
     mask: "[redacted webhook]",
   },
   { id: "npm-token", re: /\bnpm_[A-Za-z0-9]{36}\b/g, mask: "[redacted npm token]" },
@@ -42,7 +46,7 @@ const RULES = [
   {
     id: "assignment",
     // Quotes redact the whole value whatever its length; explicit assignments redact even short unquoted values.
-    re: /\b(?:api[_-]?key|access[_-]?(?:token|key)|refresh[_-]?token|token|secret|password|passwd|pwd|client[_-]?secret)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"',;&]+)/gi,
+    re: /\b(?:api[_-]?key|access[_-]?(?:token|key)|refresh[_-]?token|token|secret|password|passwd|pwd|client[_-]?secret)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:&amp;|[^\s"',;])+)/gi,
     mask: "[redacted credential]",
   },
 ];

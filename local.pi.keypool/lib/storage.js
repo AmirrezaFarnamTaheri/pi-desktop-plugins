@@ -224,8 +224,13 @@ function quarantineFile(file, date) {
  * corruption to route around, it is a file this plugin must not load.
  */
 function readJsonReported(file, validate = () => true) {
-  const raw = readTextFile(file);
+  let raw = null;
   let reason = null;
+  try { raw = readTextFile(file); }
+  catch (error) {
+    if (error?.code !== "INVALID_UTF8") throw error;
+    reason = "Invalid UTF-8 document";
+  }
   let quarantine = { path: null, error: null };
   if (raw !== null) {
     if (Buffer.byteLength(raw, "utf8") > MAX_FILE_BYTES) {
@@ -238,8 +243,8 @@ function readJsonReported(file, validate = () => true) {
     } catch (cause) {
       reason = cause instanceof SyntaxError ? "Invalid JSON document" : "Invalid pool document schema";
     }
-    quarantine = quarantineFile(file);
   }
+  if (reason) quarantine = quarantineFile(file);
 
   const backup = backupPathFor(file);
   let backupRaw = null;
@@ -279,10 +284,10 @@ function readJsonReported(file, validate = () => true) {
     }
   }
 
-  if (raw === null && backupRaw === null && !backupUnreadable) {
+  if (!reason && raw === null && backupRaw === null && !backupUnreadable) {
     return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
   }
-  if (raw === null) reason = "Backup exists but is unreadable or invalid";
+  if (!reason && raw === null) reason = "Backup exists but is unreadable or invalid";
   return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
 }
 
@@ -300,7 +305,9 @@ function writeJsonAtomic(file, value, { validate = () => true, skipBackup = fals
   if (bytes > MAX_FILE_BYTES) throw new Error(path.basename(file) + " would exceed " + MAX_FILE_BYTES + " bytes; refusing to save it.");
   let previous = null;
   if (!skipBackup) {
-    const raw = readTextFile(file);
+    let raw = null;
+    try { raw = readTextFile(file); }
+    catch (error) { if (error?.code !== "INVALID_UTF8") throw error; }
     if (raw !== null) {
       try { if (validate(JSON.parse(raw))) previous = raw; } catch { /* preserve the last valid backup */ }
     }
@@ -330,8 +337,14 @@ function createStore(dir, options) {
     value.version === 1 && Array.isArray(value.keys) &&
     (value.providerId === undefined || value.providerId === providerId) &&
     value.keys.length <= 50 && value.keys.every(key => key && typeof key === "object" && !Array.isArray(key) &&
-      typeof key.id === "string" && key.id.length > 0 && typeof key.secret === "string") &&
-    new Set(value.keys.map(key => key.id)).size === value.keys.length);
+      typeof key.id === "string" && key.id.length > 0 && typeof key.secret === "string" &&
+      (key.enabled === undefined || typeof key.enabled === "boolean")) &&
+    new Set(value.keys.map(key => key.id)).size === value.keys.length &&
+    (value.migrationReceipts === undefined || (Array.isArray(value.migrationReceipts) &&
+      value.migrationReceipts.length <= 1024 &&
+      value.migrationReceipts.every(r => r && typeof r.source === "string" && safeId(r.source) &&
+        typeof r.fingerprint === "string" && /^[a-f0-9]{64}$/.test(r.fingerprint)) &&
+      new Set(value.migrationReceipts.map(r => r.source + ":" + r.fingerprint)).size === value.migrationReceipts.length)));
   const notify = (report) => {
     if (!onReport) return;
     if (report.source === "file" || report.source === "absent") return;

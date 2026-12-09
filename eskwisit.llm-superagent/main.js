@@ -66,7 +66,7 @@ const {
   allowedThinking
 } = require("./lib/model-routing");
 const { createPersonaManager } = require("./lib/personas");
-const { createStateStore } = require("./lib/state-store");
+const { createStateStore, isMissingPath } = require("./lib/state-store");
 
 
 const SOURCE = "chat";
@@ -1464,7 +1464,14 @@ async function withState(fn) {
   await promote(state, cfg, out);
   // Persist the completed ticket before removing the evidence needed to recover it.
   await saveState(state);
-  if (await cleanupEnded(state, cfg, out)) await saveState(state);
+  if (await cleanupEnded(state, cfg, out)) {
+    try { await saveState(state); }
+    catch {
+      // The first revision and launch/handoff decisions were committed.
+      // Cleanup metadata is best effort; never lose those committed outputs.
+      out.warnings.push("Operation committed, but cleanup metadata could not be saved. Inspect the workflow state and .previous recovery copy before further changes.");
+    }
+  }
   // stages as they stand after the launch
   const refresh = (v) => {
     if (isObj(v) && typeof v.stage === "string" && v.ticket && state.tickets[v.ticket]) v.stage = stageLabel(state.tickets[v.ticket]);
@@ -1485,20 +1492,33 @@ async function cleanupEnded(state, cfg, out) {
     }
     if (!cfg.cleanupTickets || t.cleaned) continue;
     const dir = ticketDir(t.id);
+    let entries;
     try {
-      const entries = await pi.fs.list(dir);
-      for (const e of entries) if (!e.isDirectory) await pi.fs.remove(e.path);
-      t.cleaned = now();
-      changed = true;
-      // the empty folder is cosmetic: a host that cannot remove it leaves no file behind
-      if (!entries.some((e) => e.isDirectory)) await pi.fs.remove(dir).catch(() => {});
+      entries = await pi.fs.list(dir);
     } catch (err) {
-      if (err?.code === "ENOENT" || err?.code === "NOT_FOUND" || /NOT_FOUND|not found/i.test(str(err && err.message))) {
+      if (isMissingPath(err)) {
         t.cleaned = now();
         changed = true;
+      } else {
+        out.warnings.push(`${t.id}: could not list cleanup directory ${dir}: ${str(err && err.message) || err}`);
       }
-      else out.warnings.push(`${t.id}: could not clean up ${dir}: ${str(err && err.message) || err}`);
+      continue;
     }
+    let complete = true;
+    for (const e of entries) {
+      if (e.isDirectory) continue;
+      try { await pi.fs.remove(e.path); }
+      catch (err) {
+        if (isMissingPath(err)) continue;
+        complete = false;
+        out.warnings.push(`${t.id}: could not clean up ${e.path}: ${str(err && err.message) || err}`);
+      }
+    }
+    if (!complete) continue;
+    t.cleaned = now();
+    changed = true;
+    // The empty folder is cosmetic; child-level absence cannot skip other files.
+    if (!entries.some(e => e.isDirectory)) await pi.fs.remove(dir).catch(() => {});
   }
   return changed;
 }

@@ -182,6 +182,9 @@ function normalizePool(raw, providerId) {
     nextId,
     // sessionId → keyId, so a conversation keeps its key across restarts.
     affinity: normalizeAffinity(source.affinity, normalised),
+    // Receipts are committed with destination keys and survive restarts. Store
+    // validation rejects malformed or oversized receipt arrays before this path.
+    ...(Array.isArray(source.migrationReceipts) && source.migrationReceipts.length ? { migrationReceipts: source.migrationReceipts.map(r => ({ source: r.source, fingerprint: r.fingerprint })) } : {}),
     keys: normalised,
   };
 }

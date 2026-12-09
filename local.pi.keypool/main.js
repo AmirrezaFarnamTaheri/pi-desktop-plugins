@@ -328,12 +328,18 @@ async function probeOne(providerId, keyId) {
         currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
         return current;
       }
-      if (live.cooldownUntil !== snapshot.cooldownUntil || live.backoffLevel !== snapshot.backoffLevel ||
-          JSON.stringify(live.lastOutcome ?? null) !== snapshot.outcome) {
+      const conflict = live.cooldownUntil !== snapshot.cooldownUntil || live.backoffLevel !== snapshot.backoffLevel ||
+          JSON.stringify(live.lastOutcome ?? null) !== snapshot.outcome;
+      // An overlapping success is stale, but a failure is still evidence about
+      // this same credential. Apply it conservatively without shortening a
+      // previously observed deadline or active exhausted quota window.
+      if (conflict && result.ok) {
         discarded = "outcome_changed";
         currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
         return current;
       }
+      const priorCooldown = live.cooldownUntil;
+      const priorQuota = { ...live.quota };
       pool.noteResult(
         current,
         live.id,
@@ -346,6 +352,14 @@ async function probeOne(providerId, keyId) {
         },
         Date.now(),
       );
+      if (!result.ok) {
+        live.cooldownUntil = Math.max(priorCooldown, live.cooldownUntil);
+        if (priorQuota.remainingRequests === 0 && priorQuota.resetAt > Date.now() &&
+            !(live.quota.remainingRequests === 0 && live.quota.resetAt >= priorQuota.resetAt)) {
+          live.quota.remainingRequests = 0;
+          live.quota.resetAt = priorQuota.resetAt;
+        }
+      }
       applied = true;
       return current;
     });
@@ -565,30 +579,56 @@ function adoptReplacedPools() {
           const target = readPool(preset.id);
           let moved = 0;
           let changed = false;
+          const transferred = new Set();
+          const receipts = target.migrationReceipts || [];
+          const known = new Set(receipts.filter(r => r.source === staleId).map(r => r.fingerprint));
           for (const key of orphan.keys) {
+            // An opaque identity of the source credential generation, not its
+            // mutable health. Persist the receipt in the same destination write.
+            const fingerprint = crypto.createHash("sha256").update(JSON.stringify([staleId, key.id, key.createdAt, key.secret])).digest("hex");
+            if (known.has(fingerprint)) {
+              transferred.add(key.id);
+              continue;
+            }
+            if (receipts.length >= 1024) {
+              log("warn", "Migration receipt capacity reached; source keys retained.");
+              break;
+            }
             try {
               const result = pool.adoptKey(target, key, Date.now());
+              receipts.push({ source: staleId, fingerprint });
+              known.add(fingerprint);
+              transferred.add(key.id);
               if (result.added) moved += 1;
-              if (result.changed) changed = true;
+              changed = true;
             } catch (cause) {
               log("warn", `could not adopt ${staleId}/${key.id}: ${cause && cause.message}`);
             }
           }
-          if (changed) writePool(target);
-          adopted += moved;
-
-          const stranded = orphan.keys.filter(
-            (key) => !target.keys.some((existing) => existing.secret === key.secret),
-          );
-          if (stranded.length === 0) {
-            requireStore().remove(staleId);
+          if (changed) {
+            target.migrationReceipts = receipts;
+            writePool(target);
           }
-          if (moved > 0 || stranded.length === 0) {
-            log(
-              "warn",
-              `adopted ${moved} key(s) from the replaced ${staleId} pool into ${preset.id}` +
-                (stranded.length > 0 ? `, ${stranded.length} left in place` : ""),
-            );
+          adopted += moved;
+          // Only drain source keys after the destination (including the receipt)
+          // is committed. A failed drain or recovered source backup is replay-safe.
+          for (const id of transferred) pool.removeKey(orphan, id);
+          if (orphan.keys.length === 0) {
+            requireStore().remove(staleId);
+            // Both the source primary and backup are gone. Release its receipts
+            // to avoid exhausting the bounded ledger on future migrations.
+            const remaining = receipts.filter(r => r.source !== staleId);
+            if (remaining.length !== receipts.length) {
+              if (remaining.length) target.migrationReceipts = remaining;
+              else delete target.migrationReceipts;
+              writePool(target);
+            }
+          } else if (transferred.size) {
+            writePool(orphan);
+          }
+          if (moved > 0 || transferred.size > 0) {
+            log("warn", `adopted ${moved} key(s) from the replaced ${staleId} pool into ${preset.id}` +
+              (orphan.keys.length ? `, ${orphan.keys.length} left in place` : ""));
           }
         });
       } catch (cause) {

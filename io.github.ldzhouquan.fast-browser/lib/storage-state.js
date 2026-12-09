@@ -458,7 +458,8 @@ async function importStateOnce(rawState, deps, options) {
   const expectedTarget = settings.targetId || null;
   const targetMatches = async () => !expectedTarget || await verifiedTarget(deps) === expectedTarget;
   const cookieResult = { written: 0, skipped: 0 };
-  const fail = (error) => ({ ok: false, error, partial: cookieResult.written > 0, cookies: cookieResult, notes });
+  let pageWriteStarted = false;
+  const fail = (error) => ({ ok: false, error, partial: cookieResult.written > 0 || pageWriteStarted, cookies: cookieResult, notes });
   if (!await targetMatches()) return fail("Browser target changed before import.");
 
   const pending = [];
@@ -490,6 +491,7 @@ async function importStateOnce(rawState, deps, options) {
 
   if (!await targetMatches()) return fail("Browser target changed before page storage write.");
   let page;
+  pageWriteStarted = true;
   try { page = await deps.evaluate(importScript(state, { clear: settings.clear === true, expectedOrigin })); }
   catch { return fail("Page storage write failed."); }
   if (!page || typeof page !== "object" || page.ok === false) {
@@ -539,8 +541,8 @@ function arm(rawState, targetId) {
 }
 
 function disarm(targetId) {
-  if (targetId) armedByTarget.delete(targetId);
-  else armedByTarget.clear();
+  if (typeof targetId === "string" && targetId) armedByTarget.delete(targetId);
+  else if (arguments.length === 0) armedByTarget.clear();
 }
 
 function armedOrigin(targetId) {

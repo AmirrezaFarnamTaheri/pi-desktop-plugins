@@ -3,6 +3,15 @@
 const { fail } = require("./model-routing");
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
 
+/** Native hosts sometimes return message-only filesystem errors. Only
+ * recognized missing-path forms initialize state; unrelated errors fail closed.
+ */
+function isMissingPath(error) {
+  if (error?.code === "ENOENT" || error?.code === "NOT_FOUND") return true;
+  if (error?.code) return false;
+  return /^(?:NOT_FOUND(?:\s*:|$)|ENOENT(?:\s*:|$)|(?:file|path|directory) not found(?:\s*:|$)|no such file or directory(?:[,\s:]|$))/i.test(String(error?.message ?? error ?? "").trim());
+}
+
 function createStateStore({ getPi, stateFile: STATE_FILE }) {
   const PREVIOUS_FILE = STATE_FILE + ".previous";
   const loaded = new WeakMap();
@@ -22,7 +31,7 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
       if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_STATE_BYTES) throw new Error("Invalid state file");
       return text;
     } catch (error) {
-      if (error?.code === "ENOENT" || error?.code === "NOT_FOUND") return null;
+      if (isMissingPath(error)) return null;
       fail("Cannot read workflow state or recovery copy; repair access before resuming.");
     }
   }
@@ -94,4 +103,4 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
   return { emptyState, loadState, saveState, nextId, readOrNull };
 }
 
-module.exports = { createStateStore };
+module.exports = { createStateStore, isMissingPath };

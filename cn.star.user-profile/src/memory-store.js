@@ -255,7 +255,9 @@ function findHits(entries, oldText) {
   const needle = String(oldText || "");
   const hits = [];
   entries.forEach((entry, i) => {
-    if (entry.includes(needle)) hits.push(i);
+    // A displayed redaction is a valid legacy selector, but ambiguity across
+    // raw and redacted matches must still refuse the mutation.
+    if (entry.includes(needle) || guard.redactSecrets(entry).text.includes(needle)) hits.push(i);
   });
   return hits;
 }

@@ -23,7 +23,8 @@ function readText(file, maxBytes) {
       if (total > maxBytes) throw tooLarge();
       parts.push(buf.subarray(0, count));
     }
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts, total));
+    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts, total)); }
+    catch (cause) { throw Object.assign(new Error("File contains invalid UTF-8", { cause }), { code: "INVALID_UTF8" }); }
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;

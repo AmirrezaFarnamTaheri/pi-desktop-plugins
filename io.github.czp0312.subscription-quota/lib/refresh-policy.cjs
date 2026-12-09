@@ -61,6 +61,7 @@ const DEFAULTS = Object.freeze({
   maxBackoffExponent: 6,
   maxBackoffMs: 21_600_000,
   minRetryAfterMs: 5_000,
+  maxRetryAfterMs: 7 * 24 * 3_600_000,
   maxAgeMs: 3_600_000,
   futureSkewMs: 60_000,
 });
@@ -207,7 +208,7 @@ function nextDelayMs(account, now, options) {
 /**
  * Retry delay after a failed poll. A `Retry-After` value (minimum 5 s) outranks
  * the exponential; otherwise `baseMs · 2^min(failures, 6)`. Only exponential backoff is capped by
- * `maxBackoffMs`; the explicit server delay is a minimum. No jitter, so the result stays predictable for callers.
+ * `maxBackoffMs`; explicit server hints have a separate seven-day safety ceiling. No jitter.
  *
  * @param {number} failures  consecutive failures; junk counts as 0.
  * @param {number} [baseMs]  first-step delay; defaults to 60 s.
@@ -220,7 +221,9 @@ function backoffDelayMs(failures, baseMs, retryAfterMs, options) {
   const maxBackoffMs = Math.max(0, cfg.maxBackoffMs);
   const retryAfter = numberOrNull(retryAfterMs);
   if (retryAfter !== null && retryAfter >= 0) {
-    return Math.max(retryAfter, Math.max(0, cfg.minRetryAfterMs));
+    // Independent safety ceiling for hostile or accidentally oversized server hints.
+    const ceiling = Math.max(5_000, Math.min(DEFAULTS.maxRetryAfterMs, cfg.maxRetryAfterMs));
+    return Math.min(ceiling, Math.max(retryAfter, Math.max(0, cfg.minRetryAfterMs)));
   }
   const base = numberOrNull(baseMs) ?? cfg.baseBackoffMs;
   const exponent = Math.floor(clamp(numberOrNull(failures) ?? 0, 0, Math.max(0, cfg.maxBackoffExponent)));

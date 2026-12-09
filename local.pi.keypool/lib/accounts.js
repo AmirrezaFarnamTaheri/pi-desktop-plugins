@@ -84,7 +84,7 @@ function normalizeDocument(raw, providerId) {
   if (source.affinity && typeof source.affinity === "object") {
     const known = new Set(accounts.map((account) => account.id));
     for (const [sessionId, accountId] of Object.entries(source.affinity)) {
-      if (typeof sessionId === "string" && known.has(accountId)) affinity[sessionId] = accountId;
+      if (sessionId && known.has(accountId)) Object.defineProperty(affinity, sessionId, { value: accountId, enumerable: true, configurable: true, writable: true });
     }
   }
   return { version: 1, providerId: String(source.providerId || providerId || ""), accounts, affinity };
@@ -195,13 +195,13 @@ function noteAssign(document, accountId, sessionId, now) {
   const at = nowOr(now);
   account.assignedCount += 1;
   account.lastUsedAt = at;
-  if (sessionId) document.affinity[sessionId] = account.id;
+  if (sessionId) Object.defineProperty(document.affinity, sessionId, { value: account.id, enumerable: true, configurable: true, writable: true });
   return account;
 }
 
 /** Release a session's pin, e.g. when the session ends. */
 function clearAffinity(document, sessionId) {
-  if (!sessionId || !document.affinity[sessionId]) return false;
+  if (!sessionId || !Object.hasOwn(document.affinity, sessionId)) return false;
   delete document.affinity[sessionId];
   return true;
 }
@@ -307,9 +307,7 @@ function documentFromPool(providerPool) {
   }));
   const affinity = pool.affinity && typeof pool.affinity === "object" ? pool.affinity : {};
   const known = new Set(document.accounts.map((account) => account.id));
-  for (const [sessionId, accountId] of Object.entries(affinity)) {
-    if (typeof sessionId === "string" && sessionId && known.has(accountId)) document.affinity[sessionId] = accountId;
-  }
+  document.affinity = Object.fromEntries(Object.entries(affinity).filter(([sessionId, accountId]) => sessionId && known.has(accountId)));
   return document;
 }
 
@@ -352,13 +350,9 @@ function pinSession(providerPool, sessionId, keyId, limit = 64) {
   const pool = providerPool && typeof providerPool === "object" ? providerPool : null;
   if (!pool) return false;
   if (!pool.affinity || typeof pool.affinity !== "object") pool.affinity = {};
-  const next = {};
-  for (const [session, key] of Object.entries(pool.affinity)) {
-    if (session !== sessionId) next[session] = key;
-  }
-  next[sessionId] = keyId;
-  const entries = Object.entries(next);
-  pool.affinity = Object.fromEntries(entries.slice(-limit));
+  const entries = Object.entries(pool.affinity).filter(([session]) => session !== sessionId);
+  entries.push([sessionId, keyId]);
+  pool.affinity = Object.fromEntries(entries.slice(-Math.max(1, Math.min(64, Number.isSafeInteger(limit) ? limit : 64))));
   return true;
 }
 

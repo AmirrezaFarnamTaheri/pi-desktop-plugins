@@ -404,11 +404,11 @@ async function onLoad() {
       const outcome = decision ? { ...result, confirmed: true } : result;
       // A plain import also disarms anything left over from an earlier one.
       if (args?.keep !== true) {
-        storage.disarm(targetId);
+        if (targetId) storage.disarm(targetId);
         return outcome;
       }
       if (!result.ok || result.partial) {
-        storage.disarm(targetId);
+        if (targetId) storage.disarm(targetId);
         return { ...outcome, reapply: { armed: false, notes: ["Import was incomplete; automatic reapplication was not armed."] } };
       }
       return { ...outcome, reapply: storage.arm(state, targetId) };
