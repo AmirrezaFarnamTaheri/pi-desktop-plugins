@@ -369,3 +369,20 @@ test("page storage script checks the receiving origin before mutation", async ()
   assert.equal(result.ok, false);
   assert.equal(calls.length, 0);
 });
+
+test("unconfirmed page storage execution reports possible partial mutation without cookies", async () => {
+  for (const response of [null, { ok: false }, new Error("evaluation disconnected")]) {
+    const result = await storage.importState({ origin: "https://example.com", localStorage: [["a","b"]] }, {
+      targetId: async () => "fixture-target",
+      async evaluate(expression) {
+        if (expression === "location.origin") return "https://example.com";
+        if (response instanceof Error) throw response;
+        return response;
+      },
+      async cdp() { throw new Error("no cookies"); },
+    }, { targetId: "fixture-target" });
+    assert.equal(result.ok, false);
+    assert.equal(result.partial, true);
+    assert.equal(result.cookies.written, 0);
+  }
+});

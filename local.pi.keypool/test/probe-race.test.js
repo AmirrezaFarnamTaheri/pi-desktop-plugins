@@ -180,3 +180,31 @@ test("an older in-flight success cannot erase a newly recorded cooldown", async 
   assert.equal(result.pool.keys.find(k => k.id === added.keyId).state, "cooldown");
   assert.throws(() => plugin.__internals.assignKey("openai"), /cooldown|unavailable|benched/i);
 });
+
+test("an overlapping success cannot discard a subsequently received rate limit", async () => {
+  const added = await plugin.onPanelInvoke("keypool.addKey", { providerId: "openai", label: "late failure", secret: "fixture-late-failure-key" });
+  assert.equal(added.ok, true);
+  const success = probe(added.keyId);
+  const failure = probe(added.keyId);
+  inflight.at(-2).resolve({ status: 200, headers: {}, bodyText: "{}" });
+  await success;
+  inflight.at(-1).resolve({ status: 429, headers: { "retry-after": "120" }, bodyText: "" });
+  const result = await failure;
+  assert.equal(result.results[0].applied, true);
+  const key = result.pool.keys.find(k => k.id === added.keyId);
+  assert.equal(key.state, "cooldown");
+  assert.ok(key.cooldownMs >= 119000);
+});
+
+test("overlapping failures preserve the longest recorded deadline", async () => {
+  const added = await plugin.onPanelInvoke("keypool.addKey", { providerId: "openai", label: "long failure", secret: "fixture-long-failure-key" });
+  assert.equal(added.ok, true);
+  const long = probe(added.keyId);
+  const short = probe(added.keyId);
+  inflight.at(-2).resolve({ status: 429, headers: { "retry-after": "600" }, bodyText: "" });
+  await long;
+  inflight.at(-1).resolve({ status: 429, headers: { "retry-after": "5" }, bodyText: "" });
+  const result = await short;
+  assert.equal(result.results[0].applied, true);
+  assert.ok(result.pool.keys.find(k => k.id === added.keyId).cooldownMs >= 599000);
+});

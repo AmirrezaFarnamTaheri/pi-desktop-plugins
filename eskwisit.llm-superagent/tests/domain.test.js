@@ -539,3 +539,45 @@ it("retains worker evidence if committing a completed ticket fails", async () =>
   assert.equal(env.pi.removes.length, 0);
   assert.ok(get(env.dirs, ".superagent/tickets/login-timeout/report-1.md"));
 });
+
+it("cleanup metadata save failure returns the committed result and warning", async () => {
+  const env = await setup({ cleanupTickets: true });
+  await accepted(env);
+  env.report("login-timeout", 1, READY);
+  const original = env.pi.fs.writeText;
+  let writes = 0;
+  env.pi.fs.writeText = async (p, value) => {
+    if (p === ".superagent/state.json" && ++writes === 2) throw new Error("simulated cleanup metadata failure");
+    return original(p, value);
+  };
+  const result = await env.call("ticket", { action: "report", ticket: "login-timeout", turn: 1 });
+  assert.equal(result.stage, "ended/completed");
+  assert.equal(result.handoff.kind, "result");
+  assert.ok(result.warnings.some(w => /cleanup|committed/i.test(w)));
+  assert.equal(writes, 2);
+  assert.ok(env.state().tickets["login-timeout"].ended);
+});
+
+it("a disappearing cleanup child never skips remaining reports", async () => {
+  const env = await setup({ cleanupTickets: true });
+  await accepted(env);
+  env.report("login-timeout", 1, READY);
+  const remove = env.pi.fs.remove;
+  const first = ".superagent/tickets/login-timeout/turn-1.md";
+  const list = env.pi.fs.list;
+  env.pi.fs.list = async p => {
+    const entries = await list(p);
+    return p === ".superagent/tickets/login-timeout" ? entries.sort((a,b) => a.path === first ? -1 : b.path === first ? 1 : 0) : entries;
+  };
+  env.pi.fs.remove = async p => {
+    if (p === first) {
+      await remove(p);
+      throw Object.assign(new Error("already absent"), { code: "ENOENT" });
+    }
+    return remove(p);
+  };
+  const result = await env.call("ticket", { action: "report", ticket: "login-timeout", turn: 1 });
+  assert.equal(result.stage, "ended/completed");
+  assert.equal(fs.existsSync(env.dirs.workspace + "/.superagent/tickets/login-timeout/report-1.md"), false);
+  assert.ok(env.state().tickets["login-timeout"].cleaned);
+});

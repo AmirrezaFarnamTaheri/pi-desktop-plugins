@@ -1258,4 +1258,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric };
+module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric, refreshPlanFor };

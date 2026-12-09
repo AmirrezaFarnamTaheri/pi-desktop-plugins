@@ -374,3 +374,27 @@ it("a failed metadata publication does not misreport an already committed markdo
     assert.match(fs.readFileSync(file, "utf8"), /durable checkpoint/);
   } finally { fs.renameSync = rename; }
 });
+
+it("redacts complete bare credentials containing ampersands", () => {
+  for (const value of ["&fixtureSecret123", "abc&def", "&amp;fixtureSecret123", "x", '"one&two"']) {
+    const result = guard.sanitizeEntry("Uses password=" + value + " for fixture setup.");
+    assert.match(result.text, /\[redacted credential\]/);
+    assert.ok(!result.text.includes("fixtureSecret123") && !result.text.includes("abc&def") && !result.text.includes("one&two"));
+  }
+});
+
+it("displayed redacted legacy facts remain uniquely addressable without exposing credentials", () => {
+  const root = makeTempDir("profile-redacted-select-");
+  const cfg = store.saveConfig(root, {});
+  const file = store.fileFor(root, "memory");
+  fs.writeFileSync(file, "password=legacy-fixture-one\n");
+  const visible = store.inspect(root, "memory", cfg).records[0].text;
+  const removed = store.applyAction(root, cfg, { action: "remove", target: "memory", old_text: visible });
+  assert.equal(removed.success, true);
+  assert.deepEqual(store.readEntries(root, "memory"), []);
+  fs.writeFileSync(file, "password=legacy-fixture-one\n§\npassword=legacy-fixture-two\n");
+  const ambiguous = store.applyAction(root, cfg, { action: "remove", target: "memory", old_text: visible });
+  assert.equal(ambiguous.success, false);
+  assert.match(ambiguous.error, /matched 2/);
+  assert.doesNotMatch(JSON.stringify(ambiguous), /legacy-fixture/);
+});

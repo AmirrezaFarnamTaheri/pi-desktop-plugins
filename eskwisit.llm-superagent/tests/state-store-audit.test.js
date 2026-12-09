@@ -81,3 +81,16 @@ test("workbench atomic-write capability is used when available", async () => {
   assert.ok(writes > 0);
   assert.equal(JSON.parse(host.files.get("state.json")).schema, 1);
 });
+
+test("native host message-only missing-path errors initialize fresh workspaces", async () => {
+  for (const message of ["NOT_FOUND: path not found: state.json", "File not found: state.json"]) {
+    for (const fromStat of [false, true]) {
+      const missing = async () => { throw new Error(message); };
+      const api = { readText: missing, ...(fromStat ? { stat: missing } : {}) };
+      const instance = createStateStore({ getPi: () => ({ fs: api }), stateFile: "state.json" });
+      assert.equal((await instance.loadState()).seq, 0);
+    }
+  }
+  await assert.rejects(() => store(async () => { throw new Error("Permission denied: file not found in policy"); }).loadState(), /read|state|permission/i);
+  await assert.rejects(() => store(async () => { throw Object.assign(new Error("File not found: state.json"), { code: "EACCES" }); }).loadState(), /read|state|permission/i);
+});

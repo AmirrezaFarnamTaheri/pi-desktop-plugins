@@ -396,9 +396,10 @@ async function testArmedStorageOnObserve() {
   pi.agent.unregisterTool = async () => {};
   pi.services = { register: async () => {}, unregister: async () => {} };
   let imported = false;
+  let targetAvailable = true;
   pi.browser.cdp = async ({ method, params }) => {
     if (method === "Network.setCookie") return { success: true };
-    if (method === "Target.getTargetInfo") return { targetInfo: { targetId: "fixture-target" } };
+    if (method === "Target.getTargetInfo") return targetAvailable ? { targetInfo: { targetId: "fixture-target" } } : {};
     if (method !== "Runtime.evaluate") throw new Error(`unexpected ${method} in storage test`);
     const expression = String((params && params.expression) || "");
     if (expression === "location.origin") return { result: { value: "https://example.com" } };
@@ -419,6 +420,10 @@ async function testArmedStorageOnObserve() {
       keep: true,
     });
     assert.strictEqual(armed.reapply.armed, true, "the state is armed after a verified complete import");
+    targetAvailable = false;
+    const plain = await tools.storage_import.execute({ state: { origin: "https://example.com", localStorage: [["b", "c"]] } });
+    assert.strictEqual(plain.ok, true);
+    targetAvailable = true;
     const observed = await tools.jev_observe.execute({});
     // Reading info.url before observe() resolved threw, the catch swallowed it,
     // and the armed state was never applied during observation.

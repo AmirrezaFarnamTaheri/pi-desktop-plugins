@@ -284,19 +284,18 @@ test("refuses a syntactically valid but structurally invalid pool backup", () =>
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("oversized pool reads are rejected before readFileSync allocation", () => {
+test("oversized pool reads are rejected before the first descriptor data read", () => {
   const dir = tempDir();
-  const original = fs.readFileSync;
+  const original = fs.readSync;
+  let reads = 0;
   try {
     const file = storage.poolFile(dir, "openai");
     fs.writeFileSync(file, "");
     fs.truncateSync(file, storage.MAX_FILE_BYTES + 1);
-    fs.readFileSync = function (target, ...args) {
-      if (target === file) assert.fail("unbounded read attempted");
-      return original.call(this, target, ...args);
-    };
+    fs.readSync = function (...args) { reads++; return original.apply(this, args); };
     assert.throws(() => storage.readJsonReported(file), /larger than/);
-  } finally { fs.readFileSync = original; fs.rmSync(dir, { recursive: true, force: true }); }
+    assert.equal(reads, 0, "size guard must precede all data reads");
+  } finally { fs.readSync = original; fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("lists a recoverable provider whose primary is missing", () => {
@@ -362,5 +361,40 @@ test("multi-provider transaction releases every lock when one provider is busy",
       assert.equal(rival.withLock("openai", () => 42), 42);
     });
     assert.equal(rival.withLocks(["zai", "openai", "zai"], () => 17), 17);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("malformed UTF-8 is quarantined and recovered from a validated backup", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const file = store.file("openai");
+    const previous = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "fixture-key", enabled: false }] };
+    store.write("openai", previous);
+    store.write("openai", { ...previous, keys: [] });
+    fs.writeFileSync(file, Buffer.from([0x7b, 0xff, 0x7d]));
+    const recovered = store.readReported("openai");
+    assert.equal(recovered.source, "backup");
+    assert.deepEqual(recovered.value, previous);
+    assert.ok(recovered.quarantined);
+    assert.deepEqual(fs.readFileSync(recovered.quarantined), Buffer.from([0x7b, 0xff, 0x7d]));
+    assert.deepEqual(store.read("openai"), previous);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("invalid persisted enabled fields cannot become eligible credentials", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const disabled = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "fixture-key", enabled: false }] };
+    store.write("openai", disabled);
+    store.write("openai", disabled);
+    const invalid = { ...disabled, keys: [{ ...disabled.keys[0], enabled: "false" }] };
+    assert.throws(() => store.write("openai", invalid), /schema/i);
+    fs.writeFileSync(store.file("openai"), JSON.stringify(invalid));
+    assert.deepEqual(store.read("openai"), disabled);
+    const legacy = { ...disabled, keys: [{ id: "k1", secret: "fixture-key" }] };
+    store.write("openai", legacy);
+    assert.deepEqual(store.read("openai"), legacy);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

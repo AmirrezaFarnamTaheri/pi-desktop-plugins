@@ -204,7 +204,7 @@ test("keys stranded under the old derived id move to the card that is served", (
   pool.addKey(stranded, { label: "key 1", secret: "sk-live-first-key-aaaa" }, Date.now());
   pool.addKey(stranded, { label: "key 2", secret: "sk-live-second-key-bbbb" }, Date.now());
   const migrationTime = Date.now();
-  pool.noteResult(stranded, "k1", { ok: false, status: 429, retryAfterMs: 600_000, quota: { remainingRequests: 0, resetAt: migrationTime + 900_000 } }, migrationTime);
+  pool.noteResult(stranded, "k1", { ok: false, status: 429, retryAfterMs: 1_200_000, quota: { remainingRequests: 0, resetAt: migrationTime + 900_000 } }, migrationTime);
   fs.writeFileSync(strandedAt, JSON.stringify(stranded, null, 2), "utf8");
 
   presets.setSynced([
@@ -227,7 +227,7 @@ test("keys stranded under the old derived id move to the card that is served", (
   const survivor = JSON.parse(fs.readFileSync(path.join(dataDir, "openrouter.json"), "utf8"));
   assert.equal(survivor.keys.length, 2);
   assert.equal(survivor.keys[0].label, "key 1", "labels survive the move");
-  assert.ok(survivor.keys[0].cooldownUntil >= migrationTime + 600_000, "migration preserves server cooldown");
+  assert.ok(survivor.keys[0].cooldownUntil >= migrationTime + 1_200_000, "migration preserves server cooldown");
   assert.equal(survivor.keys[0].quota.remainingRequests, 0);
   assert.equal(survivor.keys[0].quota.resetAt, migrationTime + 900_000);
   assert.equal(fs.existsSync(strandedAt), false, "the unreachable file is gone");
@@ -266,4 +266,39 @@ test("a committed response must have a proven affinity and cannot borrow another
   const updated = await plugin.onPanelInvoke("keypool.updateKey", { providerId, keyId: a.key.id, patch: { secret: "fixture-replacement-credential" } });
   assert.equal(updated.ok, true);
   assert.throws(() => plugin.__internals.assignKey(providerId, { sessionId: "session-a", committed: true }), /session|affinity|response/i);
+});
+
+test("partial migration drains transferred keys and never replays their stale restrictions", () => {
+  const staleId = "p_ac4c515d320f42f0a2788568f101dd43";
+  const sourceFile = path.join(dataDir, staleId + ".json");
+  const targetFile = path.join(dataDir, "openrouter.json");
+  const target = pool.emptyPool("openrouter");
+  for (let i=0; i<49; i++) pool.addKey(target, { secret: "fixture-existing-" + i }, T0);
+  const orphan = pool.emptyPool(staleId);
+  pool.addKey(orphan, { secret: "fixture-migrate-first", enabled: false }, T0);
+  orphan.keys[0].enabled = false;
+  pool.noteResult(orphan, "k1", { ok: false, status: 429, retryAfterMs: 1200000 }, Date.now());
+  pool.addKey(orphan, { secret: "fixture-migrate-second" }, T0);
+  fs.writeFileSync(sourceFile, JSON.stringify(orphan));
+  fs.writeFileSync(targetFile, JSON.stringify(target));
+  presets.setSynced([{ id: staleId, appProviderId: "ac4c515d-320f-42f0-a278-8568f101dd43", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "chat_completions", models: [{ id: "openai/gpt-4o" }], origin: "app" }]);
+  try {
+    assert.equal(plugin.__internals.adoptReplacedPools(), 1);
+    let remaining = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
+    assert.deepEqual(remaining.keys.map(k => k.secret), ["fixture-migrate-second"]);
+    const transferred = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+    const key = transferred.keys.find(k => k.secret === "fixture-migrate-first");
+    assert.equal(key.enabled, false);
+    assert.ok(key.cooldownUntil > Date.now());
+    pool.updateKey(transferred, key.id, { enabled: true }, Date.now());
+    fs.writeFileSync(targetFile, JSON.stringify(transferred));
+    // Simulate a source-copy resurrection after a partial migration (old backup).
+    fs.writeFileSync(sourceFile, JSON.stringify(orphan));
+    assert.equal(plugin.__internals.adoptReplacedPools(), 0);
+    const after = JSON.parse(fs.readFileSync(targetFile, "utf8")).keys.find(k => k.id === key.id);
+    assert.equal(after.enabled, true);
+    assert.equal(after.cooldownUntil, 0);
+    remaining = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
+    assert.deepEqual(remaining.keys.map(k => k.secret), ["fixture-migrate-second"]);
+  } finally { presets.setSynced([]); }
 });

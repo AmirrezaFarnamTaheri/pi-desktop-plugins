@@ -309,3 +309,18 @@ test("committed routing without a proven pin refuses rather than scoring another
   assert.equal(result.account, null);
   assert.equal(result.reason, "deny_no_midstream_rotate");
 });
+
+test("prototype-like session IDs survive pinning, projection and committed routing", () => {
+  const pool = { providerId: "openai", keys: [{ id: "k1", secret: "fixture", enabled: true }] };
+  for (const sessionId of ["__proto__", "constructor", "toString"]) {
+    assert.equal(accounts.pinSession(pool, sessionId, "k1"), true);
+    assert.equal(Object.hasOwn(pool.affinity, sessionId), true);
+    assert.equal(Object.hasOwn(accounts.documentFromPool(pool).affinity, sessionId), true);
+    assert.equal(accounts.routeSession(pool, { now: T0, sessionId, committed: true }).keyId, "k1");
+  }
+  const doc = accounts.normalizeDocument({ accounts: [account("a1")], affinity: JSON.parse('{"__proto__":"a1"}') }, "openai");
+  assert.equal(Object.hasOwn(doc.affinity, "__proto__"), true);
+  assert.equal(accounts.selectAccount(doc, { now: T0, sessionId: "__proto__", committed: true }).account.id, "a1");
+  accounts.noteAssign(doc, "a1", "constructor", T0);
+  assert.equal(Object.hasOwn(doc.affinity, "constructor"), true);
+});

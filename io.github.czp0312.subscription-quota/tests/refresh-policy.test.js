@@ -359,3 +359,36 @@ test("known reset deadlines are not multiplied by idle cadence or moved by jitte
   const result = nextDelayMs(account([{ usedPercent: 100, resetsAt: iso(NOW + HOUR) }], { active: false }), NOW, options);
   assert.equal(result.delayMs, HOUR + DEFAULTS.resetGraceMs);
 });
+
+test("explicit retry hints are bounded independently of exponential backoff", () => {
+  assert.equal(backoffDelayMs(0, undefined, 10 * HOUR), 10 * HOUR);
+  assert.equal(backoffDelayMs(0, undefined, 365 * 24 * HOUR), 7 * 24 * HOUR);
+  assert.equal(backoffDelayMs(0, undefined, 1), 5000);
+});
+
+test("a cooling account does not delay an unrelated transient-error account", () => {
+  const { refreshPlanFor } = require("../main.js");
+  const accounts = [{ status: "error", windows: [], retryAt: NOW + 10 * HOUR }, { status: "error", windows: [] }];
+  assert.deepEqual(refreshPlanFor(accounts, NOW, 300), { delayMs: 300000, reason: "base" });
+  assert.deepEqual(refreshPlanFor(accounts.slice(0,1), NOW, 300), { delayMs: 10 * HOUR, reason: "server-cooldown" });
+});
+
+test("long panel delays retain the absolute deadline across timer caps", () => {
+  const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
+  const html = fs.readFileSync(path.join(__dirname, "../views/quota.html"), "utf8");
+  const script = html.slice(html.indexOf("        function schedulePoll()"), html.indexOf("        async function load(options)"));
+  const CAP = 2147483647;
+  const deadline = 30 * 24 * HOUR;
+  let now = NOW, loaded = 0;
+  let callback, delay;
+  const ctx = vm.createContext({ snapshot: { refreshPlan: { delayMs: deadline } }, pollTimer: null,
+    Date: { now: () => now }, setTimeout(fn, ms) { callback = fn; delay = ms; return 1; },
+    clearTimeout() {}, load() { loaded++; } });
+  vm.runInContext(script + "\nschedulePoll();", ctx);
+  assert.equal(delay, CAP);
+  now += delay; callback();
+  assert.equal(loaded, 0);
+  assert.equal(delay, deadline - CAP);
+  now += delay; callback();
+  assert.equal(loaded, 1);
+});
