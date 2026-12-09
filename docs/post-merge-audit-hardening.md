@@ -64,6 +64,60 @@ The resumed implementation extends A01, A03, E05 and E06. It is still on PR #7, 
 - Keypool migration intentionally chooses the stricter known restriction when a duplicate is encountered. No session pin crosses provider IDs. A committed request without a known session pin is refused; overlapping responses sharing a session cannot be fully distinguished without a native request identity.
 - No native-host run, power-loss certification or distributed exactly-once dispatch guarantee is claimed.
 
+## Continuation checkpoint — security boundaries, governed memory and skill evaluation
+
+| Track | Delivered | Verification |
+| --- | --- | --- |
+| A02 | Conservative per-command option policies, bounded assessment, expanded protected-path checks and advisory permission decisions. | [Security and scanner suite](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48362574504) |
+| A04/E01 | Verified active panel workspace, canonical reveal checks, bounded directory enumeration and source reads, strict UTF-8, protected source exclusions and partial-scan diagnostics. | [All three jobs passed](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48362574504) |
+| E02 | Revision-bound metadata, exact IDs, write provenance, stale-manual-edit detection, optimistic revision checks, and local redacted review/export/deletion. | [Governance](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48363208083), [owner controls](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48363885835) |
+| E03 | Deduplicated lexical proxy trials with label/coverage checks; offline paired task-outcome evaluation with hashed plans, distinct held-out tasks, evidence identity, safety and resource gates. | [Paired evaluation](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48363885835), [additional edge cases](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48364205498) |
+
+The shell policy is advisory, not a sandbox or native authorization boundary.
+Graph extraction remains heuristic, with best-effort filesystem containment.
+Profile Markdown is authoritative; its sidecar contains current revision-bound
+metadata, not a hidden copy of previous facts. A metadata write failure reports
+the committed Markdown operation with a warning. A skill outcome verdict is
+eligibility for human review, never automatic promotion; caller-supplied evidence
+is not independently authenticated.
+
+## CodeRabbit review remediation — 21 requested items
+
+The test-first revision [5e53857](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/commit/5e53857657438d7ea9452d0781cdc2cfb8ae3ef3)
+reproduced failures in [CI run 48365157141](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48365157141).
+The implementation is [56c2ce3](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/commit/56c2ce385ecae258c211fa2156217d37d69598c2).
+The following register tracks the requested findings individually; consult the
+current head CI before accepting the changes.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | Bare credential ampersands | Preserve complete bare and quoted values in shared redaction; synchronize privacy copies. |
+| Major | Cleanup save failure loses committed output | Keep initial save mandatory, return committed launch/handoff with cleanup warning on secondary failure. |
+| Major | Message-only missing-file errors | Recognize explicit native missing-path forms, preserve failure for permissions and unrelated errors. |
+| Major | Invalid UTF-8 blocks backup recovery | Typed decoder error; quarantine corruption, restore validated backup, propagate other I/O/size errors. |
+| Major | Later rate-limit discarded after success | Keep same-credential failures; preserve longest active penalty and exhausted quota; discard conflicting successes. |
+| Major | Quadratic webhook scanning | Direct bounded host matching, no unbounded prefix scan. |
+| Major | Partial migration replays stale key state | Destination receipts committed with keys; drain only successful transfers; retain failed transfers and prevent replay from source copies. |
+| Minor | Redacted legacy selector | Match raw or redacted representation with a single uniqueness check; exact entry ID/revision also supported. |
+| Minor | Missing cleanup child skips others | Handle missing child inside loop; list-level absence alone marks directory missing. |
+| Minor | Unbounded Retry-After | Separate seven-day ceiling, preserving ordinary ten-hour hints. |
+| Minor | Cooldown stretches unrelated polling | Give windowless accounts without active cooldown their base cadence. |
+| Minor | Capped timer loses deadline | Chain timers against absolute deadline. |
+| Minor | Unknown target disarms unrelated targets | Verified target only; explicit no-argument global disarm reserved for unload. |
+| Minor | Page-write failure hides possible progress | Report partial after evaluation starts even when no cookies were written. |
+| Minor | Unterminated private-key scanning | Consume through EOF; reject incomplete key content, synchronize shared copies. |
+| Minor | Migration test misses lost Retry-After | Set server delay longer than quota reset and retain quota assertions. |
+| Minor | Size guard test intercepts wrong read | Count descriptor readSync calls and assert zero before size rejection. |
+| Minor | Prototype-like session IDs lost | Own-property-safe map construction, projection, assignment and lookup. |
+| Minor | Non-boolean enabled accepted | Validate present enabled field as boolean; preserve absent legacy field. |
+| Outside diff | Backup timing | Document primary-first replacement, validated previous backup and possible older recovery copy. |
+| Outside diff | All keys benched | Document refusal until a credential becomes eligible. |
+
+The migration receipts are bounded and persist while the source retains keys.
+Independent file commits are not a distributed transaction. The seven-day retry
+ceiling is an explicit availability policy, not proof that arbitrary provider
+headers are accurate. Native-host browser behavior remains unverified.
+
 ## Remaining architecture and expansion work
 
 The concrete F01–F15 remediation is implemented within the existing runtime contracts. The architecture and expansion proposals are broader than these defects; do not mark them wholly complete based solely on a passing unit suite.
@@ -75,8 +129,8 @@ The concrete F01–F15 remediation is implemented within the existing runtime co
 | A03 – host lifecycle / scheduling / diagnostics | Target-scoped cleanup, cancellation, persistent exact-request quota cooldowns and structured diagnostics | Native Pi Desktop capability matrix and live multi-target testing, common lifecycle/diagnostic contracts, persistent scheduler and provider-wide distributed reservations |
 | A04 – retrieval consolidation | Common Unicode normalization, content-addressed snapshots and stronger cache identity | Benchmark corpus, parser accuracy metrics, bounded incremental indexing and cross-plugin retrieval evaluation |
 | E01 – repository intelligence | Consistent dependency/symbol source capture, lexical recall, cycle/blocked distinction, bounded source evidence | Optional parser-backed cross-language symbol resolution and incremental index with accuracy/performance benchmarks |
-| E02 – governed memory | Redaction, bounded reads, lock-protected mutations and safe response rendering | Versioned provenance/retention metadata, explicit user review/deletion/export controls, migration and conflict-resolution UX |
-| E03 – skill evaluation | Multilingual lexical ranker and stronger content fingerprint; existing paired local skill trials retained | Real task-outcome evaluation datasets, held-out usage observations, model/cost/latency measurements and controlled promotion gates |
+| E02 – governed memory | Redaction, bounded reads, revision-bound metadata, exact-ID mutations, conservative legacy provenance and local owner review/removal/export | Native review UI, atomic multi-document metadata transaction, per-entry usage/feedback telemetry, project scope and richer conflict resolution |
+| E03 – skill evaluation | Multilingual lexical ranker, stronger content fingerprint, deduplicated proxy trials and offline paired outcome evaluator with plan/evidence/resource/safety gates | Real independently collected task-outcome datasets, held-out runs, verified measurements, reviewed preregistration and host-authorized promotion workflow |
 | E04 – secure browser automation | Origin/target-scoped storage, validated cookie outcomes and cleanup | Native host verification of pinned target identity across navigation, permission UX, isolation for same-origin target switches and live browser integration coverage |
 | E05 – provider resource management | Correct Retry-After, persisted request cooldowns, conservative migration, committed-session guards and stale probe protection | OS credential-vault integration where host support exists, persistent account-wide quota/cost budgets and telemetry; no unauthorized credential sharing or rate-limit bypass |
 | E06 – recoverable orchestration | Missing vs unreadable state discrimination, schema/size checks, verified previous revision and pre-cleanup state commit | Native-host transactional state commits, durable intent/outbox and idempotent worker dispatch, restart reconciliation and recovery/failure-injection scenarios |

@@ -311,7 +311,7 @@ test("committed routing without a proven pin refuses rather than scoring another
 });
 
 test("prototype-like session IDs survive pinning, projection and committed routing", () => {
-  const pool = { providerId: "openai", keys: [{ id: "k1", secret: "fixture", enabled: true }] };
+  const pool = require("../lib/pool").normalizePool({ providerId: "openai", keys: [{ id: "k1", secret: "fixture", enabled: true }] }, "openai");
   for (const sessionId of ["__proto__", "constructor", "toString"]) {
     assert.equal(accounts.pinSession(pool, sessionId, "k1"), true);
     assert.equal(Object.hasOwn(pool.affinity, sessionId), true);

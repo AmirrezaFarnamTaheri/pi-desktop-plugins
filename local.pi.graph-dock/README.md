@@ -65,3 +65,12 @@ A reference resolves only against files the graph already holds: an exact projec
 Nothing is dropped in silence: `counters` carries `references`, `resolved`, `unresolved`, `ambiguous`, `selfCitations`, `fenced`, `longLines` (a line over 8 KiB is generated, not prose) and the per-kind counts. `main.js` aggregates them onto `graph.citations` and the panel payload.
 
 Those documentation edges are deliberately **excluded** from `cycles`, `godNodes`, `communities`, `levels`, `impact` and `confidenceSummary` (see the note in `shared/analysis.cjs`): a README that cites twenty files is not an architectural hub, two documents citing each other are not a cycle, and "what breaks if I change this" is an import question. The evidence still rides on the graph for a caller that asks about documentation explicitly.
+
+## Source-scan diagnostics
+
+Panel requests may not select another workspace root. File reveal checks its
+canonical target. Source, documentation and module scans have bounded directory
+entry, file and input-byte limits, strict UTF-8 checks and protected-source
+exclusions. The partial flag and scanDiagnostics report omissions. Static graph
+and symbol extraction remains heuristic; these checks are not a filesystem
+sandbox or an atomic snapshot against concurrent workspace changes.

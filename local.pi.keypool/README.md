@@ -120,9 +120,9 @@ Set per provider, in the panel or with `keypool_manage`.
 | `weighted` | Random, proportional to each key's weight (1–100) |
 
 A key is **eligible** when it is enabled, not cooling down, and not known to be
-out of budget. When every key is benched the pool still hands one back — the one
-that recovers soonest — and logs that it did so. Refusing would turn a
-recoverable 429 into a hard authentication failure, and a probe can be wrong.
+out of budget. When every key is benched, the selector can identify the one
+that recovers soonest for diagnostics, but the credential request fails until
+an enabled key becomes eligible. The hook does not serve a benched credential.
 
 ## Cooldowns
 
@@ -161,21 +161,27 @@ secret is byte-for-byte the one that was probed. Otherwise the result is dropped
 - a per-reason counter (`__internals.probeDiscards`) records that it happened,
 - and a log line names the key and both penalty levels — never the secret.
 
-A probe against an unchanged key behaves exactly as before: a success clears the
-bench and adopts the advertised budget, a failure applies the class cooldown.
+A probe against an unchanged key behaves as before: a success clears the bench
+and adopts the advertised budget, a failure applies the class cooldown. When
+probes overlap, an outdated success cannot clear a newer recorded penalty, and
+a subsequent failure for the same credential is applied without shortening an
+active cooldown or exhausted quota reset. Replaced or removed credentials still
+reject results that described their previous identity.
 
 ## When the store file is unreadable
 
 Pool files are plain JSON in the plugin's data directory. If one will not parse —
-a truncated write, an interrupted save, an editor accident — the pool used to be
+invalid UTF-8, a truncated write, an interrupted save, an editor accident — the pool used to be
 unusable until somebody repaired the file by hand. The reader now repairs the
 situation instead:
 
 1. the bad file is renamed to `<provider>.json.corrupt-<timestamp>` (an ISO
    timestamp with `:` and `.` flattened, because Windows file names cannot hold
    them), so nothing is deleted and the bytes stay available for inspection;
-2. `<provider>.json.bak` is tried next. One backup copy of the previous save is
-   written before every atomic replace, so it is at worst a few seconds stale;
+2. `<provider>.json.bak` is tried next. The primary is replaced first. Only if
+   the previous primary passed validation does the writer then attempt to save
+   those previous bytes as the backup. If that backup write fails, the existing
+   backup remains untouched and may be older than the immediately previous save;
 3. only if that is missing or also unreadable does the pool start from an empty
    document.
 
@@ -417,3 +423,14 @@ A budget is shown only once a probe or a provider response actually reported one
 Until then the row says `unknown` and no meter is drawn: absent is never rendered
 as zero. (The old code coerced `null` through `Number()`, which is how an unprobed
 key ended up claiming "0 left".)
+
+### Partial provider migration
+
+The destination stores bounded, opaque per-key migration receipts in the same
+atomic write as transferred credentials. Only successfully transferred source
+keys are drained. Failed transfers remain in the source pool. A restored source
+copy or interrupted drain cannot reapply stale restrictions to a receipt-matched
+destination key. Receipts for a source are released after its primary and backup
+are removed. This is cooperative crash recovery, not an atomic transaction
+across two independent filesystem documents. Backups and receipt digests are
+private operational data.

@@ -80,3 +80,24 @@ A **shape** is the set of `(field, target)` pairs the proposal touched, sorted a
 The `skill_trial` tool passes its own ledger in, so a result whose shape is already cooled carries `cooled: true` and a `cooledReason` naming the strikes and the window. **Nothing is persisted and nothing is blocked**: the ledger lives in the process, dies with it, and only annotates the answer. The verdict, the gates, and every existing field are untouched. `Inconclusive` never cools a shape, because an inconclusive trial is not evidence of harm.
 
 Tests: `tests/skill-trial.test.js` — fresh is cold, below-threshold stays cold, threshold cools, expiry un-cools (and the count restarts), `Accept` clears, `Inconclusive` is ignored, reordered shapes collide, and the annotated result differs from an un-annotated one by nothing but `cooled`/`cooledReason`.
+
+## Observed task outcomes
+
+The lexical skill_trial is a routing proxy, not a task execution measurement.
+Equivalent queries are deduplicated before splitting and conflicting labels,
+insufficient coverage or truncated input cannot support a positive claim.
+
+The offline outcome-trial.cjs evaluator accepts versioned plans and paired
+caller-supplied observations through JSON stdin:
+
+```text
+node io.github.xideadev.skill-hub/src/outcome-trial.cjs plan < plan-input.json
+node io.github.xideadev.skill-hub/src/outcome-trial.cjs evaluate < observations.json
+```
+
+Plans bind skill and task digests, distinct training/held-out tasks and evaluation
+policy. Evaluation validates complete paired observations and distinct evidence
+IDs, then checks safety, success, cost, latency, effect size and an exact paired
+sign test. Accept means eligible for human review, never activated or deployed.
+Hashes do not authenticate observations or prove preregistration. Independently
+collected real task results remain necessary.

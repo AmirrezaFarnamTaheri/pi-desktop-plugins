@@ -23,3 +23,10 @@ This is exact-request restart protection, not an account-wide or distributed
 request reservation. Hosts lacking the data-directory capability use
 process-local protection. A crash before a received server deadline is durably
 recorded cannot be ruled out.
+
+Explicit Retry-After hints have a seven-day safety ceiling, independent of the
+six-hour local exponential-backoff cap. The same bounded deadline is used in
+memory and in the ledger. Other accounts without a usable window or active
+cooldown retain the base polling cadence; requests for a cooling account remain
+blocked at its network boundary. Long panel timers are chained until the original
+planned deadline rather than polling when a platform timer limit is reached.
