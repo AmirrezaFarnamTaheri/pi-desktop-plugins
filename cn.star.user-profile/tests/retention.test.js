@@ -127,19 +127,6 @@ describe("retentionScore", () => {
   });
 });
 
-describe("salienceAfterFeedback", () => {
-  it("moves salience by 0.25 and floors what the user called wrong", () => {
-    assert.equal(retention.salienceAfterFeedback(1, "keep"), 1.25);
-    assert.equal(retention.salienceAfterFeedback(1, "used"), 1.25);
-    assert.equal(retention.salienceAfterFeedback(1, "stale"), 0.75);
-    assert.equal(retention.salienceAfterFeedback(1.5, "wrong"), 0.25);
-    assert.equal(retention.salienceAfterFeedback(0.25, "stale"), 0.25, "floored at 0.25");
-    assert.equal(retention.salienceAfterFeedback(1.9, "keep"), 2, "capped at 2");
-    assert.equal(retention.salienceAfterFeedback(1, "unrelated"), 1);
-    assert.equal(retention.salienceAfterFeedback(null, "keep"), 1.25, "missing salience uses 1");
-    assert.equal(retention.salienceAfterFeedback("1", "keep"), 1.25);
-  });
-});
 
 describe("evictionOrder and retireable", () => {
   const entries = [

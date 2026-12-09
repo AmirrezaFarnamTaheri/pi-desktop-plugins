@@ -201,7 +201,7 @@ function describeEntry(entry, nowMs, options) {
   const daysSinceAccess = daysSince(nowMs, accessAnchor);
   const accessCount = Math.floor(clamp(finiteNumber(record.accessCount, 0), 0, Number.MAX_SAFE_INTEGER));
 
-  // Salience is clamped to the same window `salienceAfterFeedback` produces, so a
+  // Salience is clamped into the window the retention model defines, so a
   // hand-written `salience: 1e9` cannot dominate the order.
   const rawSalience = finiteNumber(record.salience, opts.salience);
   const salience = clamp(rawSalience > 0 ? rawSalience : opts.salience, SALIENCE_MIN, SALIENCE_MAX);
@@ -244,24 +244,23 @@ function referenceTimeForList(entries, now) {
   return newest === null ? 0 : newest;
 }
 
-/**
- * Feedback moves salience, not the score: the change is durable and survives the
- * next scoring pass.
+/*
+ * Deliberately absent: moving salience on user feedback.
  *
- * `keep` / `used` add 0.25, `stale` subtracts 0.25, `wrong` drops straight to the
- * 0.25 floor (a fact the user called wrong is worth no more than the minimum),
- * and anything else (including no feedback) leaves the value alone. The result is
- * clamped to [0.25, 2] so repeated feedback cannot run away.
+ * `ai-memory` scores an entry by support minus contradiction, and the half worth
+ * having was the contradiction count — a fact the user called wrong twice should
+ * not outrank a corroborated one merely because it was read recently. It is not
+ * implemented because this store has no feedback signal to count: the only
+ * correction a user can make is replace or remove, and both delete the entry the
+ * penalty would attach to, so the count would always be zero.
+ *
+ * A previous revision shipped `salienceAfterFeedback(salience, feedback)` here.
+ * Nothing called it — the markdown store carries no per-entry salience field, so
+ * only a caller inventing one could have invoked it. An API with no caller is a
+ * promise, not a feature, so it was removed rather than kept warm. If a feedback
+ * field is ever added, restore the upstream shape: keep/used +0.25, stale -0.25,
+ * wrong to the floor, clamped into [SALIENCE_MIN, SALIENCE_MAX].
  */
-function salienceAfterFeedback(salience, feedback) {
-  const current = clamp(finiteNumber(salience, DEFAULTS.salience), SALIENCE_MIN, SALIENCE_MAX);
-  const signal = typeof feedback === "string" ? feedback.trim().toLowerCase() : "";
-  let next = current;
-  if (signal === "keep" || signal === "used") next = current + 0.25;
-  else if (signal === "stale") next = current - 0.25;
-  else if (signal === "wrong") next = SALIENCE_MIN;
-  return clamp(next, SALIENCE_MIN, SALIENCE_MAX);
-}
 
 function entryIdOf(entry, index) {
   if (isObject(entry) && entry.id != null) return entry.id;
@@ -410,7 +409,6 @@ module.exports = {
   KEEP_TOKEN_MIN,
   KEEP_TOKEN_MAX,
   retentionScore,
-  salienceAfterFeedback,
   evictionOrder,
   retireable,
   keepTokens,
