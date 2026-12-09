@@ -10,13 +10,24 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
     let text = null;
     try {
       text = await getPi().fs.readText(STATE_FILE);
-    } catch {
-      return emptyState();
+    } catch (error) {
+      // Only a positively identified absent file permits initialization.
+      if (error?.code === "ENOENT" || error?.code === "NOT_FOUND") return emptyState();
+      fail("Cannot read workflow state; repair access before resuming.");
     }
     try {
-      return { ...emptyState(), ...JSON.parse(text) };
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== 1 ||
+          !Number.isSafeInteger(parsed.seq) || parsed.seq < 0) throw new Error("Invalid schema");
+      for (const key of ["triggers", "dispositions", "threads", "tickets"]) {
+        if (parsed[key] !== undefined && (!parsed[key] || typeof parsed[key] !== "object" || Array.isArray(parsed[key]))) throw new Error("Invalid map");
+      }
+      for (const key of ["decisions", "outbox"]) {
+        if (parsed[key] !== undefined && !Array.isArray(parsed[key])) throw new Error("Invalid list");
+      }
+      return { ...emptyState(), ...parsed };
     } catch {
-      fail(`${STATE_FILE} is not valid JSON; fix or remove it`);
+      fail("Workflow state is not valid JSON or uses an unsupported schema; preserve the file and repair it before resuming.");
     }
   }
   async function saveState(state) {

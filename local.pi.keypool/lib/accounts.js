@@ -27,7 +27,7 @@
  * injected.
  */
 
-const { BASE_COOLDOWN_MS, classifyStatus, normalizeQuota, clamp } = require("./pool");
+const { BASE_COOLDOWN_MS, classifyStatus, normalizeQuota, clamp, MAX_KEYS_PER_PROVIDER } = require("./pool");
 
 const MAX_ACCOUNTS = 32;
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
@@ -237,8 +237,8 @@ function noteResult(document, accountId, result, now) {
   const hinted = Number(source.retryAfterMs);
   account.backoffLevel = Math.min(8, account.backoffLevel + 1);
   const backoff = base * 2 ** (account.backoffLevel - 1);
-  const penalty = Number.isFinite(hinted) && hinted > 0 ? Math.max(hinted, backoff) : backoff;
-  account.cooldownUntil = at + clamp(penalty, 1_000, MAX_COOLDOWN_MS);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  account.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   return account;
 }
 
@@ -289,7 +289,7 @@ function documentFromPool(providerPool) {
   const pool = providerPool && typeof providerPool === "object" ? providerPool : {};
   const keys = Array.isArray(pool.keys) ? pool.keys : [];
   const document = emptyDocument(pool.providerId);
-  document.accounts = keys.slice(0, MAX_ACCOUNTS).map((key, index) => ({
+  document.accounts = keys.slice(0, MAX_KEYS_PER_PROVIDER).map((key, index) => ({
     id: String(key.id || `k${index + 1}`),
     label: String(key.label || ""),
     kind: "key",

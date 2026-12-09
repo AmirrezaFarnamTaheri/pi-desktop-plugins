@@ -345,6 +345,10 @@ function createStore(dir, options) {
   return {
     dir,
     file: (providerId) => poolFile(dir, providerId),
+    // Lock the whole read-modify-write transaction, not merely its rename.
+    withLock(providerId, fn) {
+      return durable.withLock(poolFile(dir, providerId), fn);
+    },
     /** The parsed document; an unreadable file is quarantined, not thrown. */
     read(providerId) {
       const report = readJsonReported(poolFile(dir, providerId), validPool(providerId));

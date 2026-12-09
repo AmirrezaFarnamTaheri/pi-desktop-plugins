@@ -517,12 +517,12 @@ function noteResult(pool, keyId, result, now) {
   // floor still applies so a server that keeps saying "retry in 1s" cannot
   // pin the pool into a hot retry loop.
   const backoff = base * 2 ** (key.backoffLevel - 1);
-  const penalty = Number.isFinite(hinted) && hinted > 0 ? Math.max(hinted, backoff) : backoff;
-  key.cooldownUntil = at + clamp(penalty, 1_000, MAX_COOLDOWN_MS);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   if (kind === "auth") {
     // An auth failure will not heal by waiting a few seconds: hold it until an
     // operator re-probes or re-enables the key.
-    key.cooldownUntil = at + clamp(Math.max(penalty, BASE_COOLDOWN_MS.auth), 1_000, MAX_COOLDOWN_MS);
+    key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + Math.max(penalty, BASE_COOLDOWN_MS.auth));
   }
   if (source.disable === true) key.enabled = false;
   return key;

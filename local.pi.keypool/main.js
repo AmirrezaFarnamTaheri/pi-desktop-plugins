@@ -145,10 +145,12 @@ function writePool(providerPool) {
  * background write queue would only add moving parts.
  */
 function mutatePool(providerId, mutator) {
-  const providerPool = readPool(providerId);
-  const result = mutator(providerPool);
-  writePool(providerPool);
-  return result;
+  return requireStore().withLock(providerId, () => {
+    const providerPool = readPool(providerId);
+    const result = mutator(providerPool);
+    writePool(providerPool);
+    return result;
+  });
 }
 
 /* --------------------------------------------------------------- credentials */
@@ -182,6 +184,10 @@ function credentialFor(preset, key, providerPool) {
  *   4. otherwise the pool's own strategy chooses, so every fresh request rotates.
  */
 function assignKey(providerId, options = {}) {
+  return requireStore().withLock(providerId, () => assignKeyLocked(providerId, options));
+}
+
+function assignKeyLocked(providerId, options) {
   const preset = presets.getPreset(providerId);
   if (!preset) throw new Error(`Unknown key pool provider: ${providerId}`);
 
@@ -234,18 +240,14 @@ function assignKey(providerId, options = {}) {
     }
   }
 
+  // A degraded preview is not permission to issue a throttled credential.
+  if (selection.degraded || !eligible.has(selection.key.id)) {
+    throw new Error(`${preset.name}: all enabled keys are unavailable or in cooldown. Wait for recovery or inspect the Key Pool panel.`);
+  }
   pool.noteAssign(providerPool, selection.key.id, now);
   if (sessionId) accounts.pinSession(providerPool, sessionId, selection.key.id);
-  lastServed.set(providerId, selection.key.id);
   writePool(providerPool);
-
-  if (selection.degraded) {
-    const waitMs = Math.max(0, selection.key.cooldownUntil - now);
-    log(
-      "warn",
-      `${preset.id}: every key is benched; using ${selection.key.id} anyway (next recovery in ${Math.ceil(waitMs / 1000)}s).`,
-    );
-  }
+  lastServed.set(providerId, selection.key.id);
 
   return { preset, key: selection.key, selection, providerPool };
 }
@@ -264,7 +266,7 @@ function secretFingerprint(secret) {
 }
 
 /** Probe results thrown away instead of landing on a key, counted by reason. */
-const probeDiscards = { secret_changed: 0, key_removed: 0 };
+const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0 };
 
 /**
  * Probe one key, or every key of a provider.
@@ -294,7 +296,7 @@ async function probeOne(providerId, keyId) {
   for (const target of targets) {
     // Re-read between probes: an earlier probe in this run may have run for
     // seconds, and the operator may have added, replaced or removed a key.
-    const key = pool.findKey(latest, target.id);
+    const key = pool.findKey(readPool(providerId), target.id);
     if (!key) {
       probeDiscards.key_removed += 1;
       results.push({
@@ -317,6 +319,7 @@ async function probeOne(providerId, keyId) {
       secretPrint: secretFingerprint(key.secret),
       cooldownUntil: key.cooldownUntil,
       backoffLevel: key.backoffLevel,
+      outcome: JSON.stringify(key.lastOutcome ?? null),
     };
 
     const result = await probeLib.probeKey({ preset, secret: key.secret, fetch });
@@ -334,6 +337,12 @@ async function probeOne(providerId, keyId) {
         // The credential this result describes is gone. Writing it here would
         // bench (or clear) a key the probe never touched.
         discarded = "secret_changed";
+        currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
+        return current;
+      }
+      if (live.cooldownUntil !== snapshot.cooldownUntil || live.backoffLevel !== snapshot.backoffLevel ||
+          JSON.stringify(live.lastOutcome ?? null) !== snapshot.outcome) {
+        discarded = "outcome_changed";
         currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
         return current;
       }
@@ -360,7 +369,9 @@ async function probeOne(providerId, keyId) {
       const why =
         discarded === "key_removed"
           ? "the key was removed while the probe was in flight"
-          : "its secret was replaced while the probe was in flight";
+          : discarded === "secret_changed"
+            ? "its secret was replaced while the probe was in flight"
+            : "a newer outcome was recorded while the probe was in flight";
       const now = currentPenalty
         ? `cooldown ${currentPenalty.cooldownUntil}ms / backoff ${currentPenalty.backoffLevel}`
         : "key gone";

@@ -161,6 +161,8 @@ function buildGraph(root, options) {
   const absolute = walk(root, limit);
   const nodes = [];
   const byPath = new Map();
+  const symbolSources = options?.captureSymbols ? [] : null;
+  let symbolPartial = absolute.length >= limit;
   for (const file of absolute) {
     let stat;
     try {
@@ -209,7 +211,13 @@ function buildGraph(root, options) {
         fs.closeSync(handle);
       }
     } catch {
+      if (symbolSources && symbols.supported.has(node.ext)) symbolPartial = true;
       unreadable++;continue;
+    }
+    if (symbolSources && symbols.supported.has(node.ext)) {
+      if (symbolSources.length >= MAX_SYMBOL_FILES || node.size > MAX_SYMBOL_BYTES ||
+          Buffer.byteLength(source, "utf8") > MAX_SYMBOL_BYTES) symbolPartial = true;
+      else symbolSources.push({ id: node.id, ext: node.ext, source });
     }
     if (node.size > 0) node.loc = source.split("\n").length;
 
@@ -281,7 +289,9 @@ function buildGraph(root, options) {
     }
   }
 
-  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: absolute.length >= limit };
+  if (symbolSources) symbolSources.partial = symbolPartial || unreadable > 0;
+  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: absolute.length >= limit,
+    ...(symbolSources ? { symbolSources } : {}) };
 }
 
 /* -------------------------------------------------------------------- changes */
@@ -454,44 +464,19 @@ function collectSymbolSources(root) {
  * for an answer it only sometimes needs. Same 4 s window, separate cache entry.
  */
 async function symbolData(payload) {
-  let graph = await graphData(payload || {});
-  if (!graph.ok) return graph;
-  let root = graph.root;
-  // Check the cache before collecting: otherwise every poll re-reads up to 400 files
-  // (~25 MiB) and throws the result away on the next line.
-  const hitAt = Date.now();
-  if (symbolCache.data && symbolCache.root === root && hitAt - symbolCache.at < CACHE_MS) {
-    return symbolCache.data;
-  }
-  let entries = collectSymbolSources(root);
-
-  // The file graph may be up to CACHE_MS old. If any file we are about to parse
-  // changed since that scan, rebuild both halves instead of mixing snapshots:
-  // otherwise a call edge can name an import the file no longer has.
-  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const stale = entries.some((entry) => {
-    const node = byId.get(entry.id);
-    if (!node) return true;
-    try {
-      return Math.round(fs.statSync(path.join(root, entry.id)).mtimeMs) !== node.mtime;
-    } catch {
-      return true;
-    }
-  });
-  if (stale) {
-    cache = { root: null, at: 0, data: null };
-    // The symbol payload is keyed to the same snapshot, so it goes stale with it.
-    symbolCache = { root: null, at: 0, data: null };
-    graph = await graphData(payload || {});
-    if (!graph.ok) return graph;
-    root = graph.root;
-    entries = collectSymbolSources(root);
-  }
-
+  const root = await resolveRoot(payload?.root);
+  if (!root) return { ok: false, error: "No verified workspace is open." };
   const now = Date.now();
-  if (symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
+  if (payload?.force !== true && symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
     return symbolCache.data;
   }
+  try {
+    if (!fs.statSync(root).isDirectory()) return { ok: false, error: "Not a folder." };
+  } catch { return { ok: false, error: "Project folder not found." }; }
+  // Both layers consume the exact same bounded source reads, not matching mtimes.
+  const graph = buildGraph(root, { captureSymbols: true });
+  const entries = graph.symbolSources;
+  const snapshotId = crypto.createHash("sha256").update(JSON.stringify([entries, graph.edges])).digest("hex");
   const built = symbols.buildSymbolGraph(entries, graph.edges, {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,
@@ -500,6 +485,7 @@ async function symbolData(payload) {
     ok: true,
     root,
     partial: symbols.isPartial(entries.partial, built),
+    snapshotId,
     ...built,
     scannedAt: now,
   };
