@@ -22,6 +22,7 @@ const languages=require("./shared/languages.cjs");
 const analysis = require("./shared/analysis.cjs");
 const symbols = require("./shared/symbols.cjs");
 const graphRecall = require("./shared/recall.cjs");
+const chunker = require("./shared/chunk.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
@@ -436,6 +437,241 @@ async function symbolData(payload) {
   return data;
 }
 
+/* ------------------------------------------------------------- context pack */
+
+const CONTEXT_DEFAULT_BUDGET = 12_000;
+const CONTEXT_MAX_BUDGET = 40_000;
+
+/**
+ * `context_pack` — the consumer of `shared/chunk.cjs`.
+ *
+ * The scan already knows every file; until now an agent could only get whole
+ * files back and truncate them itself, which loses provenance. This tool hands
+ * back the *relevant* chunks of the files it is asked about, each with the byte
+ * and line span it came from, assembled into one text the caller can cite.
+ *
+ * It reads, it never writes, and it only reads inside the open workspace: a
+ * path that resolves outside the root is refused by name rather than quietly
+ * dropped, because a caller that gets chunks back assumes it asked for those
+ * files.
+ */
+
+/** A workspace-relative path resolved inside `root`, or null when it escapes. */
+function insideWorkspace(root, requested) {
+  const absolute = path.resolve(root, requested);
+  const relative = path.relative(root, absolute);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  return absolute;
+}
+
+/** Read one file under the same per-file cap the scan uses. */
+function readWorkspaceFile(file) {
+  const handle = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(MAX_READ_BYTES);
+    const read = fs.readSync(handle, buffer, 0, MAX_READ_BYTES, 0);
+    return buffer.subarray(0, read).toString("utf8");
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+/** How many of the query's tokens this chunk mentions (heading included). */
+function chunkScore(chunk, tokens) {
+  if (tokens.length === 0) return 0;
+  const haystack = `${chunk.heading || ""}\n${chunk.text}`.toLowerCase();
+  let score = 0;
+  for (const token of tokens) if (haystack.includes(token)) score += 1;
+  return score;
+}
+
+/** `--- <path> [bytes a-b] <heading>` — the line that makes a span citable. */
+function chunkHeader(entry) {
+  const span = `[bytes ${entry.chunk.startByte}-${entry.chunk.endByte}]`;
+  return entry.chunk.heading ? `--- ${entry.path} ${span} ${entry.chunk.heading}` : `--- ${entry.path} ${span}`;
+}
+
+async function contextPack(args) {
+  const payload = args && typeof args === "object" ? args : {};
+  // Workspace-relative input resolved against the same root the panel uses.
+  const root = await resolveRoot();
+  if (!root) return { ok: false, error: "No verified workspace is open." };
+
+  const requested = (Array.isArray(payload.paths) ? payload.paths : [])
+    .filter((entry) => typeof entry === "string" && entry.trim());
+  if (requested.length === 0) {
+    return { ok: false, error: "paths must be a non-empty array of workspace-relative file paths." };
+  }
+
+  const rawBudget = Number(payload.budgetChars);
+  const budgetChars = Number.isFinite(rawBudget) && rawBudget >= 1
+    ? Math.min(CONTEXT_MAX_BUDGET, Math.floor(rawBudget))
+    : CONTEXT_DEFAULT_BUDGET;
+  const query = typeof payload.query === "string" ? payload.query.trim() : "";
+  // Same tokeniser as graph recall: a second spelling of "token" is one too many.
+  const tokens = graphRecall.tokensOf(query);
+
+  const files = [];
+  const seen = new Set();
+  const skipped = [];
+  for (const requestedPath of requested) {
+    const absolute = insideWorkspace(root, requestedPath);
+    if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    // The same path twice is the same file; the second copy must not spend budget.
+    if (seen.has(absolute)) continue;
+    seen.add(absolute);
+    let stat;
+    try {
+      stat = fs.statSync(absolute);
+    } catch {
+      skipped.push(`${requestedPath} (not found)`);
+      continue;
+    }
+    if (!stat.isFile()) {
+      skipped.push(`${requestedPath} (not a file)`);
+      continue;
+    }
+    if (stat.size > MAX_READ_BYTES) {
+      skipped.push(`${requestedPath} (${stat.size} bytes, over the ${MAX_READ_BYTES}-byte read limit)`);
+      continue;
+    }
+    let source;
+    try {
+      source = readWorkspaceFile(absolute);
+    } catch {
+      skipped.push(`${requestedPath} (unreadable)`);
+      continue;
+    }
+    files.push({ path: path.relative(root, absolute).split(path.sep).join("/"), source });
+  }
+  if (files.length === 0) {
+    return { ok: false, error: `No requested file could be read: ${skipped.join("; ")}.` };
+  }
+
+  const entries = [];
+  const seenIds = new Set();
+  let scanTruncated = false;
+  for (const file of files) {
+    const { chunks, stats } = chunker.chunkText(file.source);
+    if (stats.truncated) scanTruncated = true;
+    for (const chunk of chunks) {
+      // Provenance is content + offset + version, so the same passage under two
+      // spellings of one path is one passage — charging the budget twice for it
+      // would be the only thing de-duplication changes.
+      if (seenIds.has(chunk.id)) continue;
+      seenIds.add(chunk.id);
+      entries.push({ path: file.path, chunk, score: chunkScore(chunk, tokens) });
+    }
+  }
+  if (entries.length === 0) return { ok: false, error: "The requested files produced no chunks." };
+
+  // Rank: query hits first. With no query every score is 0 and a stable sort
+  // leaves document order exactly as the caller asked for the files.
+  const ranked = tokens.length > 0 ? entries.slice().sort((a, b) => b.score - a.score) : entries;
+
+  const blocks = [];
+  const kept = [];
+  let usedChars = 0;
+  let omitted = 0;
+  let smallest = Infinity;
+  for (const entry of ranked) {
+    const block = `${chunkHeader(entry)}\n${entry.chunk.text}`;
+    const cost = usedChars > 0 ? block.length + 1 : block.length;
+    if (cost < smallest) smallest = cost;
+    if (usedChars + cost > budgetChars) {
+      // Omitted, not silently shortened: a chunk with its tail cut off is a span
+      // that lies about what it contains.
+      omitted += 1;
+      continue;
+    }
+    blocks.push(block);
+    kept.push(entry);
+    usedChars += cost;
+  }
+  if (kept.length === 0) {
+    return {
+      ok: false,
+      error: `Budget of ${budgetChars} characters cannot fit even the smallest chunk (${smallest} characters including its header). Raise budgetChars.`,
+    };
+  }
+
+  const text = blocks.join("\n");
+  if (!text) return { ok: false, error: "The budget produced an empty pack; raise budgetChars." };
+
+  const byPath = new Map(files.map((file) => [file.path, []]));
+  for (const entry of kept) {
+    byPath.get(entry.path).push({
+      id: entry.chunk.id,
+      index: entry.chunk.index,
+      startByte: entry.chunk.startByte,
+      endByte: entry.chunk.endByte,
+      startLine: entry.chunk.startLine,
+      endLine: entry.chunk.endLine,
+      heading: entry.chunk.heading,
+      chars: entry.chunk.text.length,
+    });
+  }
+
+  return {
+    ok: true,
+    root,
+    query,
+    budgetChars,
+    usedChars,
+    included: kept.length,
+    omitted,
+    // Honest about both kinds of loss: chunks this budget dropped, and files the
+    // chunker itself capped.
+    truncated: omitted > 0 || scanTruncated,
+    files: [...byPath.entries()]
+      .filter(([, chunks]) => chunks.length > 0)
+      .map(([filePath, chunks]) => ({ path: filePath, chunks })),
+    text,
+  };
+}
+
+const CONTEXT_TOOL = {
+  name: "context_pack",
+  description:
+    "The relevant chunks of workspace files, with byte and line spans, packed into one text. Reads only files under the open workspace root and returns their text to the agent; never writes. Each chunk is prefixed with `--- <path> [bytes a-b] <heading>` so a claim can cite the span instead of paraphrasing a whole file. Paths must be workspace-relative; anything outside the root is refused by name. With a query, chunks that mention its words come first; without one, chunks arrive in document order. Chunks that do not fit `budgetChars` are omitted and counted, never truncated mid-chunk.",
+  risk: "low",
+  schema: {
+    type: "object",
+    properties: {
+      paths: {
+        type: "array",
+        items: { type: "string" },
+        description: "Workspace-relative file paths (for example `src/app.ts`). A path outside the open workspace is rejected by name.",
+      },
+      query: {
+        type: "string",
+        description: "Optional text to rank chunks by; lexical token hits only, no model call. Omit for document order.",
+      },
+      budgetChars: {
+        type: "integer",
+        description: "Characters of chunk text plus header lines to return. Default 12000, capped at 40000.",
+      },
+    },
+    required: ["paths"],
+  },
+};
+
+let contextToolRegistered = false;
+
+/** Register the tool with whichever host is present; failure is not fatal. */
+async function registerContextTool(host) {
+  const api = host || hostPi();
+  if (!api || !api.agent || typeof api.agent.registerTool !== "function") return false;
+  try {
+    await api.agent.registerTool({ ...CONTEXT_TOOL, execute: (args) => contextPack(args) });
+    contextToolRegistered = true;
+    return true;
+  } catch {
+    // The panel still works without the tool; say so through the return value.
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------------ lifecycle */
 
 async function onLoad(ctx) {
@@ -457,6 +693,9 @@ async function onLoad(ctx) {
       /* the view is still reachable from the work panel */
     }
   }
+  // The tool surface is registered from the same load path: without the tool the
+  // panel still works, so a refusal here is not an activation failure.
+  await registerContextTool(hostPi() || (ctx && ctx.agent ? ctx : null));
   return { ok: true };
 }
 
@@ -470,6 +709,14 @@ async function onUnload() {
     } catch {
       /* unloading anyway */
     }
+  }
+  if (contextToolRegistered && api && api.agent && typeof api.agent.unregisterTool === "function") {
+    try {
+      await api.agent.unregisterTool(CONTEXT_TOOL.name);
+    } catch {
+      /* unloading anyway */
+    }
+    contextToolRegistered = false;
   }
 }
 
@@ -583,5 +830,9 @@ module.exports = {
     collectSymbolSources,
     analysis,
     symbols,
+    chunker,
+    contextPack,
+    registerContextTool,
+    CONTEXT_TOOL,
   },
 };
