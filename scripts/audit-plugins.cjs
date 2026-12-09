@@ -5,6 +5,16 @@ const path = require('node:path');
 
 const SHARED_TARGETS = [
   {
+    name: 'durable-file.cjs',
+    canonical: 'shared/durable-file.cjs',
+    copies: ['cn.star.user-profile/src/durable-file.cjs', 'local.pi.keypool/lib/durable-file.cjs'],
+  },
+  {
+    name: 'privacy.cjs',
+    canonical: 'shared/privacy.cjs',
+    copies: ['cn.star.user-profile/src/privacy.cjs', 'local.pi.graph-dock/shared/privacy.cjs'],
+  },
+  {
     name: 'git-runner.js',
     canonical: 'shared/git-runner.js',
     copies: ['pi.gitlens/git-runner.cjs', 'local.pi.graph-dock/shared/git.cjs'],

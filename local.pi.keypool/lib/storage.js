@@ -40,6 +40,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const durable = require("./durable-file.cjs");
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
@@ -54,8 +55,6 @@ const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Suffix constants, exported so a test can name a file without re-deriving it. */
 const BACKUP_SUFFIX = ".bak";
 const CORRUPT_SUFFIX = ".corrupt-";
-
-let tempCounter = 0;
 
 /** Observable counters: "the write succeeded" is not enough to diagnose Windows. */
 const stats = {
@@ -173,26 +172,7 @@ function fsyncDirectory(dir) {
 /* ----------------------------------------------------------- read and repair */
 
 function readTextFile(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, "r");
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) throw new Error("Not a regular pool file.");
-    const tooLarge = () => new Error(path.basename(file) + " is larger than " + MAX_FILE_BYTES + " bytes; refusing to load it.");
-    if (stat.size > MAX_FILE_BYTES) throw tooLarge();
-    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
-      if (!count) break;
-      offset += count;
-    }
-    if (offset > MAX_FILE_BYTES) throw tooLarge();
-    return buffer.subarray(0, offset).toString("utf8");
-  } catch (error) {
-    if (error && error.code === "ENOENT") return null;
-    throw error;
-  } finally { if (fd !== undefined) fs.closeSync(fd); }
+  return durable.readText(file, MAX_FILE_BYTES);
 }
 
 function backupPathFor(file) {
@@ -256,17 +236,18 @@ function readJsonReported(file, validate = () => true) {
       if (!validate(value)) throw new Error("Invalid pool document schema");
       return { value, source: "file", file, quarantined: null, backup: null, reason: null };
     } catch (cause) {
-      reason = cause instanceof Error ? cause.message : String(cause);
+      reason = cause instanceof SyntaxError ? "Invalid JSON document" : "Invalid pool document schema";
     }
     quarantine = quarantineFile(file);
   }
 
   const backup = backupPathFor(file);
   let backupRaw = null;
+  let backupUnreadable = false;
   try {
     backupRaw = readTextFile(backup);
   } catch {
-    /* an unreadable backup cannot be used */
+    backupUnreadable = true;
   }
 
   if (backupRaw !== null && Buffer.byteLength(backupRaw, "utf8") <= MAX_FILE_BYTES) {
@@ -285,7 +266,7 @@ function readJsonReported(file, validate = () => true) {
       // restored atomically without touching .bak.
       if (!fs.existsSync(file)) {
         try {
-          writeJsonAtomic(file, value);
+          writeJsonAtomic(file, value, { skipBackup: true });
         } catch (error) {
           restoreError = error instanceof Error ? error.message : String(error);
         }
@@ -298,9 +279,10 @@ function readJsonReported(file, validate = () => true) {
     }
   }
 
-  if (raw === null) {
+  if (raw === null && backupRaw === null && !backupUnreadable) {
     return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
   }
+  if (raw === null) reason = "Backup exists but is unreadable or invalid";
   return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
 }
 
@@ -311,52 +293,29 @@ function readJson(file) {
 
 /* ---------------------------------------------------------------- writing */
 
-function writeJsonAtomic(file, value) {
-  const payload = `${JSON.stringify(value, null, 2)}\n`;
+function writeJsonAtomic(file, value, { validate = () => true, skipBackup = false } = {}) {
+  if (!validate(value)) throw new Error("Invalid pool document schema; refusing to write");
+  const payload = JSON.stringify(value, null, 2) + "\n";
   const bytes = Buffer.byteLength(payload, "utf8");
-  if (bytes > MAX_FILE_BYTES) {
-    throw new Error(`${path.basename(file)} would exceed ${MAX_FILE_BYTES} bytes; refusing to save it.`);
+  if (bytes > MAX_FILE_BYTES) throw new Error(path.basename(file) + " would exceed " + MAX_FILE_BYTES + " bytes; refusing to save it.");
+  let previous = null;
+  if (!skipBackup) {
+    const raw = readTextFile(file);
+    if (raw !== null) {
+      try { if (validate(JSON.parse(raw))) previous = raw; } catch { /* preserve the last valid backup */ }
+    }
   }
-
-  // One `.bak` of the file being replaced, taken before anything else moves. Best
-  // effort: a failed backup must not fail a save whose data is fine.
+  const retries = durable.atomicWrite(file, payload, { mode: FILE_MODE, replace: renameWithRetry });
+  // Only publish a backup of previously validated bytes. If updating the backup
+  // fails, the new primary is durable and the older backup remains untouched.
   let backedUp = false;
-  if (fs.existsSync(file)) {
+  if (previous !== null) {
     try {
-      fs.copyFileSync(file, backupPathFor(file));
+      durable.atomicWrite(backupPathFor(file), previous, { mode: FILE_MODE });
       backedUp = true;
       stats.backups += 1;
-    } catch {
-      backedUp = false;
-    }
+    } catch { /* prior backup remains usable */ }
   }
-
-  tempCounter += 1;
-  const temp = `${file}.${process.pid}.${tempCounter}.tmp`;
-  let retries = 0;
-  try {
-    fs.writeFileSync(temp, payload, { encoding: "utf8", mode: FILE_MODE });
-    // Flush the bytes the rename is about to publish, then publish them.
-    fsyncPath(temp, "r+");
-    retries = renameWithRetry(temp, file);
-  } catch (error) {
-    // Never leave a half-written temp file behind on failure.
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      /* the temp file may never have been created */
-    }
-    throw error;
-  }
-  try {
-    // rename() keeps the temp file's mode, but make the intent explicit on
-    // filesystems that widen it.
-    fs.chmodSync(file, FILE_MODE);
-  } catch {
-    /* chmod is best effort outside POSIX; Windows has no POSIX mode bits */
-  }
-  fsyncPath(file, "r+");
-  fsyncDirectory(path.dirname(file));
   stats.writes += 1;
   return { file, bytes, retries, backedUp };
 }
@@ -370,7 +329,9 @@ function createStore(dir, options) {
   const validPool = (providerId) => (value) => Boolean(value && typeof value === "object" &&
     value.version === 1 && Array.isArray(value.keys) &&
     (value.providerId === undefined || value.providerId === providerId) &&
-    value.keys.every(key => key && typeof key === "object" && !Array.isArray(key)));
+    value.keys.length <= 50 && value.keys.every(key => key && typeof key === "object" && !Array.isArray(key) &&
+      typeof key.id === "string" && key.id.length > 0 && typeof key.secret === "string") &&
+    new Set(value.keys.map(key => key.id)).size === value.keys.length);
   const notify = (report) => {
     if (!onReport) return;
     if (report.source === "file" || report.source === "absent") return;
@@ -397,7 +358,7 @@ function createStore(dir, options) {
       return report;
     },
     write(providerId, value) {
-      return writeJsonAtomic(poolFile(dir, providerId), value);
+      return writeJsonAtomic(poolFile(dir, providerId), value, { validate: validPool(providerId) });
     },
     remove(providerId) {
       const file = poolFile(dir, providerId);
@@ -411,10 +372,10 @@ function createStore(dir, options) {
     },
     listFiles() {
       try {
-        return fs
-          .readdirSync(dir)
-          .filter((name) => name.endsWith(".json"))
-          .map((name) => name.slice(0, -".json".length));
+        return [...new Set(fs.readdirSync(dir)
+          .filter(name => /\.json(?:\.bak)?$/.test(name))
+          .map(name => name.replace(/\.json(?:\.bak)?$/, ""))
+          .filter(id => safeId(id)))].sort();
       } catch {
         return [];
       }

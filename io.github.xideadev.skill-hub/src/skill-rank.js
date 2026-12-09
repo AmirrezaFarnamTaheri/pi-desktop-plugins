@@ -70,9 +70,11 @@ function tokenize(text) {
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .replace(/_/g, " ")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
-  for (const token of latin.split(/[^a-z0-9]+/)) {
+  for (const token of latin.split(/[^\p{L}\p{N}\p{M}]+/u)) {
     if (token.length < 2) continue;
     if (STOPWORDS.has(token)) continue;
     tokens.push(token);

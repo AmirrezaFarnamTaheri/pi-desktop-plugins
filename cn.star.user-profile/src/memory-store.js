@@ -9,7 +9,8 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const crypto = require("node:crypto");
+const { readText, atomicWrite, withLock } = require("./durable-file.cjs");
+const MAX_PROFILE_BYTES = 1024 * 1024;
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
 const admission = require("./admission.cjs");
@@ -76,35 +77,9 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function atomicWrite(file, data) {
-  ensureDir(path.dirname(file));
-  const tmp = file + "." + process.pid + "." + crypto.randomUUID() + ".tmp";
-  let handle;
-  try {
-    handle = fs.openSync(tmp, "wx", 0o600);
-    fs.writeFileSync(handle, data, "utf8");
-    fs.fsyncSync(handle);
-    fs.closeSync(handle);
-    handle = undefined;
-    // Never unlink the previous revision before publishing its replacement.
-    fs.renameSync(tmp, file);
-    let directory;
-    try {
-      directory = fs.openSync(path.dirname(file), "r");
-      fs.fsyncSync(directory);
-    } catch { /* directory fsync is unavailable on some platforms */ }
-    finally { if (directory !== undefined) fs.closeSync(directory); }
-  } finally {
-    if (handle !== undefined) fs.closeSync(handle);
-    try { fs.unlinkSync(tmp); } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
-}
-
 function readJson(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    return JSON.parse(readText(file, MAX_PROFILE_BYTES));
   } catch {
     return fallback;
   }
@@ -125,8 +100,8 @@ function saveConfig(root, config) {
 
 function clampConfig(raw) {
   const merged = { ...DEFAULT_CONFIG, ...(raw && typeof raw === "object" ? raw : {}) };
-  merged.userCharLimit = positiveInt(merged.userCharLimit, DEFAULT_USER_LIMIT);
-  merged.memoryCharLimit = positiveInt(merged.memoryCharLimit, DEFAULT_MEMORY_LIMIT);
+  merged.userCharLimit = Math.min(250000, positiveInt(merged.userCharLimit, DEFAULT_USER_LIMIT));
+  merged.memoryCharLimit = Math.min(250000, positiveInt(merged.memoryCharLimit, DEFAULT_MEMORY_LIMIT));
   merged.nudgeInterval = Number(merged.nudgeInterval) === 0 ? 0 : positiveInt(merged.nudgeInterval, 10);
   merged.memoryScope = merged.memoryScope === "project" ? "project" : "global";
   merged.writeApproval = merged.writeApproval === "off" ? "off" : "notify";
@@ -180,7 +155,7 @@ function readEntries(root, target) {
   try {
     const file = fileFor(root, target);
     if (!fs.existsSync(file)) return [];
-    return parseEntries(fs.readFileSync(file, "utf8"));
+    return parseEntries(readText(file, MAX_PROFILE_BYTES));
   } catch {
     return [];
   }
@@ -274,26 +249,12 @@ function storeReadable(root, target) {
 }
 
 function applyAction(root, rawConfig, params) {
-  // Sidecar and plugin processes share these files. Lock the complete
-  // read/modify/write operation, not just the final rename.
   const target = String(params?.target || "").trim();
   if (target !== "user" && target !== "memory") return applyActionUnlocked(root, rawConfig, params);
-  ensureDir(root);
-  const lock = fileFor(root, target) + ".lock";
-  let fd;
   try {
-    fd = fs.openSync(lock, "wx", 0o600);
+    return withLock(fileFor(root, target), () => applyActionUnlocked(root, rawConfig, params));
   } catch (error) {
-    return { success: false, target, error: error.code === "EEXIST"
-      ? "Memory store is locked by another writer; retry later. If a process crashed, verify it is stopped before removing the lock."
-      : "Unable to acquire memory store lock." };
-  }
-  try {
-    fs.writeFileSync(fd, String(process.pid), "utf8");
-    return applyActionUnlocked(root, rawConfig, params);
-  } finally {
-    fs.closeSync(fd);
-    fs.unlinkSync(lock);
+    return { success: false, target, error: error.code === "STORE_LOCKED" ? error.message : "Memory write failed; prior revision preserved." };
   }
 }
 
@@ -333,7 +294,7 @@ function applyActionUnlocked(root, rawConfig, params) {
   ensureDir(root);
   let entries;
   try {
-    entries = parseEntries(fs.readFileSync(fileFor(root, target), "utf8"));
+    entries = parseEntries(readText(fileFor(root, target), MAX_PROFILE_BYTES));
   } catch (error) {
     if (error.code !== "ENOENT") return { success: false, target, error: "Cannot read existing store; refusing to overwrite it." };
     entries = [];
@@ -427,7 +388,7 @@ function renderStoreBlock(title, marker, snap, enabled) {
   // Numbered so the model can say "entry 3" when consolidating, and so a recall
   // nudge can point at one fact instead of repeating the whole block.
   const body = snap.entries.length
-    ? snap.entries.map((entry, i) => `${i + 1}. ${entry}`).join("\n§\n")
+    ? snap.entries.map((entry, i) => `${i + 1}. ${guard.redactSecrets(entry).text}`).join("\n§\n")
     : "(empty)";
   const warn = snap.limit > 0 && snap.used / snap.limit >= 0.8
     ? "\n(over 80% — consolidate with replace/remove before add)"

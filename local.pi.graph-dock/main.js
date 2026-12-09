@@ -26,6 +26,8 @@ const chunker = require("./shared/chunk.cjs");
 const pathcite = require("./shared/pathcite.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
+const { sensitivePath: sensitiveContextPath, hasStrongSecret } = require("./shared/privacy.cjs");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
 
 const CODE_EXTENSIONS = new Set([
@@ -351,6 +353,7 @@ async function graphData(payload) {
       byId: Object.fromEntries(analysisLevels.levels),
       maxLevel: analysisLevels.maxLevel,
       cycleMembers: analysisLevels.cycleMembers,
+      blockedByCycles: analysisLevels.blockedByCycles,
     },
     edgeConfidence: analysis.confidenceSummary(graph.edges),
     // Documentation evidence, counted rather than folded into the import
@@ -510,27 +513,27 @@ const CONTEXT_DEFAULT_BUDGET = 12_000;
 const CONTEXT_MAX_BUDGET = 40_000;
 const CONTEXT_MAX_PATHS = 128;
 const CONTEXT_MAX_INPUT_BYTES = 8 * 1024 * 1024;
-function sensitiveContextPath(relative) {
-  return relative.split(/[\\/]/).some(part => /^(?:\.git|\.ssh|\.aws|\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(part));
-}
-function readContextFile(file) {
-  const fd = fs.openSync(file, "r");
+const CONTEXT_MAX_CANDIDATES = 4000;
+const CONTEXT_MAX_MS = 5000;
+let activeContextPacks = 0;
+async function readContextFile(file) {
+  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = await fd.stat();
     if (!stat.isFile() || stat.size > MAX_READ_BYTES) throw new Error("Not a bounded regular file");
     const buffer = Buffer.alloc(MAX_READ_BYTES + 1);
     let size = 0;
     while (size < buffer.length) {
-      const read = fs.readSync(fd, buffer, size, buffer.length - size, size);
-      if (!read) break;
-      size += read;
+      const { bytesRead } = await fd.read(buffer, size, buffer.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
     }
     if (size > MAX_READ_BYTES) throw new Error("File grew beyond limit");
     const bytes = buffer.subarray(0, size);
     const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     if (source.includes("\0")) throw new Error("Binary input");
-    return { source, bytes: size };
-  } finally { fs.closeSync(fd); }
+    return { source, bytes: size, sourceHash: crypto.createHash("sha256").update(bytes).digest("hex") };
+  } finally { await fd.close(); }
 }
 
 /**
@@ -582,14 +585,25 @@ function chunkHeader(entry) {
   return entry.chunk.heading ? `--- ${entry.path} ${span} ${entry.chunk.heading}` : `--- ${entry.path} ${span}`;
 }
 
-async function contextPack(args) {
+async function contextPack(args, context = {}) {
+  if (context?.signal?.aborted) return { ok: false, error: "Context pack cancelled." };
+  if (activeContextPacks >= 2) return { ok: false, error: "Context pack concurrency limit reached; retry later." };
+  activeContextPacks += 1;
+  try { return await contextPackOnce(args, context); }
+  finally { activeContextPacks -= 1; }
+}
+
+async function contextPackOnce(args, context) {
+  const started = performance.now();
+  const expired = () => performance.now() - started > CONTEXT_MAX_MS;
+  const cancelled = () => context?.signal?.aborted === true;
   const payload = args && typeof args === "object" ? args : {};
   // Workspace-relative input resolved against the same root the panel uses.
   const root = await resolveRoot();
   if (!root) return { ok: false, error: "No verified workspace is open." };
   let realRoot;
   try {
-    realRoot = fs.realpathSync(root);
+    realRoot = await fs.promises.realpath(root);
   } catch {
     return { ok: false, error: "No verified workspace is open." };
   }
@@ -612,11 +626,16 @@ async function contextPack(args) {
   const tokens = graphRecall.tokensOf(query);
 
   const files = [];
+  const entries = [];
   const seen = new Set();
   const skipped = [];
   let inputBytes = 0;
-  const skip = (path, reason) => skipped.push({ path, reason });
+  let scanTruncated = false;
+  const skip = (path, reason) => skipped.push({ path, reason, status: "skipped" });
   for (const requestedPath of requested) {
+    if (cancelled()) return { ok: false, error: "Context pack cancelled." };
+    if (expired()) { skip(requestedPath, "processing deadline"); continue; }
+    if (requestedPath.length > 4096 || path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative and at most 4096 characters: " + requestedPath.slice(0, 200) };
     const absolute = insideWorkspace(root, requestedPath);
     if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
     if (sensitiveContextPath(path.relative(root, absolute))) {
@@ -629,7 +648,7 @@ async function contextPack(args) {
     let realFile;
     let stat;
     try {
-      realFile = fs.realpathSync(absolute);
+      realFile = await fs.promises.realpath(absolute);
       if (!insideWorkspace(realRoot, realFile)) {
         return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
       }
@@ -637,7 +656,7 @@ async function contextPack(args) {
         skip(requestedPath, "sensitive canonical path");
         continue;
       }
-      stat = fs.statSync(realFile);
+      stat = await fs.promises.stat(realFile);
     } catch {
       skip(requestedPath, "not found or unreadable");
       continue;
@@ -650,41 +669,38 @@ async function contextPack(args) {
       skip(requestedPath, "per-file read limit");
       continue;
     }
-    let source;
+    let read;
     try {
       // Read the verified canonical target, not the original symlink or junction.
       if (inputBytes + stat.size > CONTEXT_MAX_INPUT_BYTES) {
         skip(requestedPath, "aggregate input byte limit");
         continue;
       }
-      const read = readContextFile(realFile);
+      read = await readContextFile(realFile);
       if (inputBytes + read.bytes > CONTEXT_MAX_INPUT_BYTES) {
         skip(requestedPath, "aggregate input byte limit");
         continue;
       }
       inputBytes += read.bytes;
-      source = read.source;
+      if (hasStrongSecret(read.source)) { skip(requestedPath, "credential-shaped content"); continue; }
     } catch {
       skip(requestedPath, "unreadable or invalid UTF-8");
       continue;
     }
-    files.push({ path: path.relative(root, absolute).split(path.sep).join("/"), source });
+    const filePath = path.relative(root, absolute).split(path.sep).join("/");
+    if (entries.length >= CONTEXT_MAX_CANDIDATES || expired()) { skip(filePath, "candidate or processing limit"); continue; }
+    if (cancelled()) return { ok: false, error: "Context pack cancelled." };
+    const { chunks, stats } = chunker.chunkText(read.source, { maxChunks: Math.min(400, CONTEXT_MAX_CANDIDATES - entries.length) });
+    if (stats.truncated) scanTruncated = true;
+    if (!chunks.length) { skip(filePath, "no text chunks"); continue; }
+    files.push({ path: filePath, sourceHash: read.sourceHash, bytes: read.bytes, candidates: chunks.length, chunkerTruncated: stats.truncated });
+    for (const chunk of chunks) entries.push({ path: filePath, chunk, score: chunkScore(chunk, tokens) });
+    await new Promise(resolve => setImmediate(resolve));
   }
   if (files.length === 0) {
-    return { ok: false, error: `No requested file could be read: ${skipped.map(entry => entry.path + " (" + entry.reason + ")").join("; ")}.` };
+    return { ok: false, skippedFiles: skipped, error: "No requested file could be read: " + skipped.map(entry => entry.path + " (" + entry.reason + ")").join("; ") + "." };
   }
-
-  const entries = [];
-  let scanTruncated = false;
-  for (const file of files) {
-    const { chunks, stats } = chunker.chunkText(file.source);
-    if (stats.truncated) scanTruncated = true;
-    for (const chunk of chunks) {
-      // The requested path is part of the citation. Different files can share a
-      // content-derived chunk id; only repeated paths were de-duplicated above.
-      entries.push({ path: file.path, chunk, score: chunkScore(chunk, tokens) });
-    }
-  }
+  if (cancelled()) return { ok: false, error: "Context pack cancelled." };
   if (entries.length === 0) return { ok: false, error: "The requested files produced no chunks." };
 
   // Rank: query hits first. With no query every score is 0 and a stable sort
@@ -748,6 +764,10 @@ async function contextPack(args) {
     partial: omitted > 0 || scanTruncated || skipped.length > 0,
     skippedFiles: skipped,
     inputBytes,
+    fileResults: [...files.map(file => {
+      const included = byPath.get(file.path).length;
+      return { ...file, included, omitted: file.candidates - included, status: included === file.candidates && !file.chunkerTruncated ? "complete" : included ? "partial" : "omitted" };
+    }), ...skipped],
     files: [...byPath.entries()]
       .filter(([, chunks]) => chunks.length > 0)
       .map(([filePath, chunks]) => ({ path: filePath, chunks })),
@@ -789,7 +809,7 @@ async function registerContextTool(host) {
   const api = host || hostPi();
   if (!api || !api.agent || typeof api.agent.registerTool !== "function") return false;
   try {
-    await api.agent.registerTool({ ...CONTEXT_TOOL, execute: (args) => contextPack(args) });
+    await api.agent.registerTool({ ...CONTEXT_TOOL, execute: (args, context) => contextPack(args, context) });
     contextToolRegistered = true;
     return true;
   } catch {
