@@ -178,6 +178,12 @@ function impactOf(graph, id, options) {
   };
   for (const edge of edges) {
     if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    // A document that names this file is not a dependant of it. Citation edges are
+    // deliberately left out here, as in every other analysis: "what breaks if I
+    // change this" is an import question, and a README mentioning the file does
+    // not break. The graph still carries those edges; `graph.citations` totals
+    // them so the omission is visible rather than silent.
+    if (edge.kind === "citation") continue;
     link(forward, edge.from, edge.to);
     link(reverse, edge.to, edge.from);
   }

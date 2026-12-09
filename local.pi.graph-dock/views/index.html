@@ -295,7 +295,11 @@
       state.plan=null;state.svg=null;state.scene=null;syncControls();
       if(!data?.ok){empty(data?.error?t('Graph unavailable'):t('Waiting for workspace'),data?.error||t('Scanning source files and working-tree changes.'));el('counts').textContent=t('No graph loaded');el('sceneInfo').textContent=t('Refresh when a workspace is available.');el('sceneTitle').textContent=t('Project overview');renderFiles([]);['zoomOut','zoomIn','fitBtn'].forEach(id=>el(id).disabled=true);return;}
       const changed=data.nodes.filter(n=>n.change).length+(data.deleted||[]).length;
-      el('counts').textContent=phrase(`${data.stats?.files??data.nodes.length} files · ${data.stats?.edges??data.edges.length} imports · ${changed} changes`,`${data.stats?.files??data.nodes.length} 个文件 · ${data.stats?.edges??data.edges.length} 项导入 · ${changed} 项变更`);
+      // Documentation edges are drawn (a doc naming code is evidence a reader will
+      // follow) but they are not imports, so the counter that says "imports" counts
+      // only the edges that are.
+      const imports=(data.edges||[]).filter(e=>e.kind!=='citation').length;
+      el('counts').textContent=phrase(`${data.stats?.files??data.nodes.length} files · ${imports} imports · ${changed} changes`,`${data.stats?.files??data.nodes.length} 个文件 · ${imports} 项导入 · ${changed} 项变更`);
       renderFiles(data.nodes.filter(n=>n.change).concat(data.deleted||[]));
       const notes=[t('Static dependency hints, not compiler-verified.')];if(data.truncated)notes.push(t('File cap reached.'));if(data.truncatedFiles)notes.push(phrase(`${data.truncatedFiles} files read partially.`,`${data.truncatedFiles} 个文件仅读取部分内容。`));if(data.unreadableFiles)notes.push(phrase(`${data.unreadableFiles} unreadable files.`,`${data.unreadableFiles} 个文件无法读取。`));if(data.unsupportedLanguages?.length)notes.push(phrase(`Unsupported adapters: ${data.unsupportedLanguages.join(', ')}.`,`不支持的语言：${data.unsupportedLanguages.join(', ')}。`));if(data.unresolvedImports)notes.push(phrase(`${data.unresolvedImports} unresolved imports.`,`${data.unresolvedImports} 项导入未解析。`));if(!data.isRepo)notes.push(data.gitStatusError?t('Git status could not be read.'):t('Not a Git repository.'));status(notes.join(' '));
       const scene=projection(data);state.scene=scene;

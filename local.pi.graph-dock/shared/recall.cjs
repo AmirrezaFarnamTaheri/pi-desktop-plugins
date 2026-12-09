@@ -60,6 +60,11 @@ function vote(graph, seeds) {
     // A self-import is kept in the graph for cycle detection, but it must not vote:
     // otherwise one file doubles its own score with no evidence from anywhere else.
     if (edge.from === edge.to) continue;
+    // Documentation evidence does not vote: a README that cites a file is not a
+    // dependency of it, so it must not move weight between neighbours. Docs can
+    // still be a *seed* — they are a sensible place to look for a topic — they
+    // just do not connect two files the way an import does.
+    if (edge.kind === "citation") continue;
     if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
     if (!adjacency.has(edge.to)) adjacency.set(edge.to, []);
     adjacency.get(edge.from).push({ id: edge.to, weight: weightOf(edge) });

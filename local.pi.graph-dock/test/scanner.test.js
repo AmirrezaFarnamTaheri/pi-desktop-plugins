@@ -4,6 +4,10 @@
  * Graph scanner checks, offline: specifier extraction, resolution to project
  * files, and the working-tree state mapping. A tiny fixture project is written
  * to a temp folder so the walk and the resolver are exercised for real.
+ *
+ * Markdown files are part of this graph — a document that names code is evidence
+ * a reader will follow — so a `.md` file is a node with `docs: true` and its
+ * references are `kind: "citation"` edges. The walk test below pins that.
  */
 
 const test = require("node:test");
@@ -44,14 +48,27 @@ test("python relative imports are extracted", () => {
   assert.deepEqual(specs, [".utils", "..pkg.mod"]);
 });
 
-test("the walk skips vendored and hidden directories, and non-source files", () => {
+test("the walk skips vendored and hidden directories, but keeps documentation", () => {
   const root = fixture();
   try {
     const graph = buildGraph(root);
     const ids = graph.nodes.map((node) => node.id).sort();
-    assert.deepEqual(ids, ["lib/util.ts", "src/app.ts", "src/deep/index.ts", "src/run.ts"]);
+    assert.deepEqual(ids, ["README.md", "lib/util.ts", "src/app.ts", "src/deep/index.ts", "src/run.ts"]);
     assert.equal(graph.nodes.some((node) => node.id.startsWith("node_modules")), false);
-    assert.equal(graph.nodes.some((node) => node.id.endsWith(".md")), false);
+    // Reversal of the old contract. This test used to assert there were no `.md`
+    // nodes at all; the graph now carries documentation, because a README that
+    // names code ("the retry logic lives in `src/net/retry.rs:42`") is evidence of
+    // a dependency a reader will follow. The two marks that keep that honest: a
+    // markdown file is a node with `docs: true`, and every edge it creates carries
+    // `kind: "citation"`, so the analyses that reason about imports can — and do —
+    // leave it out (see shared/analysis.cjs).
+    const readme = graph.nodes.find((node) => node.id === "README.md");
+    assert.ok(readme, "documentation is a node");
+    assert.equal(readme.docs, true, "marked so code and docs are distinguishable");
+    assert.equal(readme.ext, "md");
+    assert.equal(graph.edges.some((edge) => edge.from === "README.md"), false, "a README naming nothing has no edges");
+    assert.equal(graph.nodes.filter((node) => node.docs).length, 1);
+    assert.deepEqual(graph.unsupportedLanguages, [], "markdown is handled, not an unsupported language");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
