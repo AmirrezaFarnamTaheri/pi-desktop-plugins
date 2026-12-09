@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.pi.graph-dock",
   "name": "Graph Dock",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "description": "Explore project dependencies in a directional graph with folder overview, file focus, search, and Git change context.",
   "author": "local",
@@ -60,5 +60,5 @@
     "onStartup",
     "onCommand:graphdock.open"
   ],
-  "changelog": "0.1.4: Dependency-ranked graph, folder aggregation, direct-neighbor focus, search, zoom/pan, responsive themes, and safe refresh. 0.1.3: Accessible keyboard inspection."
+  "changelog": "0.1.5: Depth-bucketed impact walks with per-direction frontier flags, and Lakos dependency levels in the panel payload. 0.1.4: Dependency-ranked graph, folder aggregation, direct-neighbor focus, search, zoom/pan, responsive themes, and safe refresh. 0.1.3: Accessible keyboard inspection."
 }

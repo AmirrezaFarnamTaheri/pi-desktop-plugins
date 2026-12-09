@@ -301,6 +301,85 @@ function cycles(nodes, edges, options) {
   return { count: components.length, components: components.slice(0, limit) };
 }
 
+/**
+ * Lakos levels: for each file, the length of the longest path that starts at a
+ * leaf (a file with no outgoing dependencies) and ends at it.
+ *
+ * Computed by peeling, never by recursion: every file whose remaining out-degree
+ * is zero takes level 0, and each of its dependents is raised to
+ * max(current, level + 1) as one of its outgoing edges is consumed. A dependent
+ * only joins the queue when its last dependency has been peeled, so the level it
+ * carries at that moment is final — a deep chain costs iterations, not stack.
+ *
+ * Cycle members are never peeled, because a cycle has no leaf. They are parked
+ * one level above the highest acyclic level so they stay visible at the top of a
+ * layered drawing, and named in `cycleMembers` so a caller can label them as
+ * residual instead of as a depth. `maxLevel` is the acyclic maximum, so a cycle
+ * member's level is always greater than it; an empty graph gives `maxLevel: 0`
+ * rather than throwing.
+ */
+function levels(graph) {
+  const ids = nodeIds(graph && graph.nodes);
+  const present = new Set(ids);
+  const dependents = new Map(ids.map((id) => [id, []]));
+  const outCount = new Map(ids.map((id) => [id, 0]));
+
+  // One edge per pair, so an out-degree and its later decrements always agree.
+  const pairs = new Set();
+  for (const edge of (graph && graph.edges) || []) {
+    if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (!present.has(edge.from) || !present.has(edge.to)) continue;
+    const key = `${edge.from}\u0000${edge.to}`;
+    if (pairs.has(key)) continue;
+    pairs.add(key);
+    outCount.set(edge.from, (outCount.get(edge.from) || 0) + 1);
+    // A self-loop counts as an outstanding dependency but never as an incoming
+    // one: such a file then never peels and lands in `cycleMembers`, which is
+    // what cycle analysis says about it too.
+    if (edge.from !== edge.to) dependents.get(edge.to).push(edge.from);
+  }
+
+  const assigned = new Map();
+  const queue = [];
+  for (const id of ids) {
+    if ((outCount.get(id) || 0) === 0) {
+      assigned.set(id, 0);
+      queue.push(id);
+    }
+  }
+
+  for (let head = 0; head < queue.length; head += 1) {
+    const id = queue[head];
+    const level = assigned.get(id) || 0;
+    for (const parent of dependents.get(id)) {
+      if (!assigned.has(parent) || assigned.get(parent) < level + 1) assigned.set(parent, level + 1);
+      const remaining = (outCount.get(parent) || 0) - 1;
+      outCount.set(parent, remaining);
+      if (remaining === 0) queue.push(parent);
+    }
+  }
+
+  // A remaining out-degree is the only honest cycle test: a residual member can
+  // already hold a partial level from a dependency it did manage to peel, so its
+  // value cannot be trusted as a real depth.
+  const values = new Map();
+  const residual = [];
+  let acyclicMax = 0;
+  for (const id of ids) {
+    if ((outCount.get(id) || 0) !== 0) {
+      residual.push(id);
+      continue;
+    }
+    const level = assigned.get(id) || 0;
+    values.set(id, level);
+    if (level > acyclicMax) acyclicMax = level;
+  }
+  const parked = acyclicMax + 1;
+  for (const id of residual) values.set(id, parked);
+
+  return { levels: values, maxLevel: acyclicMax, cycleMembers: residual.sort() };
+}
+
 /** Count edges per confidence label, for the panel's "how sure is this" line. */
 function confidenceSummary(edges) {
   const summary = { EXTRACTED: 0, INFERRED: 0, AMBIGUOUS: 0 };
@@ -331,5 +410,6 @@ module.exports = {
   godNodes,
   communities,
   cycles,
+  levels,
   confidenceSummary,
 };

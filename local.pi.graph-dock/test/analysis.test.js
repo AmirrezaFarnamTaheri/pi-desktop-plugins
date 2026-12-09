@@ -95,6 +95,89 @@ test("cycles reports a self-loop and respects the limit", () => {
   assert.equal(capped.components.length, 1, "components are capped");
 });
 
+test("levels counts a linear chain from its leaf", () => {
+  const result = analysis.levels({
+    nodes: nodesOf(["a.js", "b.js", "c.js"]),
+    edges: [link("a.js", "b.js"), link("b.js", "c.js")],
+  });
+  assert.equal(result.levels.get("c.js"), 0, "no dependencies means leaf");
+  assert.equal(result.levels.get("b.js"), 1);
+  assert.equal(result.levels.get("a.js"), 2);
+  assert.equal(result.maxLevel, 2);
+  assert.deepEqual(result.cycleMembers, []);
+});
+
+test("levels gives a file the depth of its longest path", () => {
+  // Diamond: the top imports left and right, and both import the bottom.
+  const diamond = analysis.levels({
+    nodes: nodesOf(["top.js", "left.js", "right.js", "bottom.js"]),
+    edges: [
+      link("top.js", "left.js"), link("top.js", "right.js"),
+      link("left.js", "bottom.js"), link("right.js", "bottom.js"),
+    ],
+  });
+  assert.equal(diamond.levels.get("bottom.js"), 0);
+  assert.equal(diamond.levels.get("left.js"), 1);
+  assert.equal(diamond.levels.get("right.js"), 1);
+  assert.equal(diamond.levels.get("top.js"), 2);
+
+  // The same shape with one arm a hop longer: the importer takes the longer path.
+  const skew = analysis.levels({
+    nodes: nodesOf(["top.js", "left.js", "right.js", "mid.js", "bottom.js"]),
+    edges: [
+      link("top.js", "left.js"), link("top.js", "right.js"),
+      link("left.js", "bottom.js"), link("right.js", "mid.js"), link("mid.js", "bottom.js"),
+    ],
+  });
+  assert.equal(skew.levels.get("mid.js"), 1);
+  assert.equal(skew.levels.get("right.js"), 2);
+  assert.equal(skew.levels.get("top.js"), 3, "top reaches bottom the long way round");
+});
+
+test("levels parks a cycle above the acyclic maximum and names its members", () => {
+  const result = analysis.levels({
+    nodes: nodesOf(["a.js", "b.js", "c.js", "d.js"]),
+    edges: [link("a.js", "b.js"), link("b.js", "a.js"), link("d.js", "c.js")],
+  });
+  assert.deepEqual(result.cycleMembers, ["a.js", "b.js"]);
+  assert.equal(result.maxLevel, 1, "d.js depends on the leaf c.js; the cycle is not a depth");
+  assert.equal(result.levels.get("c.js"), 0);
+  assert.equal(result.levels.get("d.js"), 1);
+  assert.ok(result.levels.get("a.js") > result.maxLevel);
+  assert.equal(result.levels.get("a.js"), result.levels.get("b.js"), "residual members share one level");
+
+  // A cycle member that also imports a leaf gets a partial level while peeling.
+  // That partial value is not a depth and must not be reported as one.
+  const mixed = analysis.levels({
+    nodes: nodesOf(["a.js", "b.js", "c.js"]),
+    edges: [link("a.js", "b.js"), link("b.js", "a.js"), link("b.js", "c.js")],
+  });
+  assert.deepEqual(mixed.cycleMembers, ["a.js", "b.js"]);
+  assert.equal(mixed.maxLevel, 0, "c.js is the only acyclic file");
+  assert.ok(mixed.levels.get("b.js") > mixed.maxLevel);
+
+  const selfLoop = analysis.levels({ nodes: nodesOf(["s.js"]), edges: [link("s.js", "s.js")] });
+  assert.deepEqual(selfLoop.cycleMembers, ["s.js"]);
+  assert.equal(selfLoop.levels.get("s.js"), 1);
+  assert.equal(selfLoop.maxLevel, 0);
+});
+
+test("levels on an empty graph returns an empty map and maxLevel 0", () => {
+  const empty = analysis.levels({ nodes: [], edges: [] });
+  assert.equal(empty.levels instanceof Map, true);
+  assert.equal(empty.levels.size, 0);
+  assert.equal(empty.maxLevel, 0);
+  assert.deepEqual(empty.cycleMembers, []);
+
+  const noGraph = analysis.levels();
+  assert.equal(noGraph.levels.size, 0);
+  assert.equal(noGraph.maxLevel, 0);
+
+  const edgeless = analysis.levels({ nodes: nodesOf(["x.js", "y.js"]), edges: [] });
+  assert.equal(edgeless.levels.get("x.js"), 0, "no dependencies means leaf");
+  assert.equal(edgeless.maxLevel, 0);
+});
+
 test("edgeConfidence maps resolution kinds and rejects unknown ones", () => {
   assert.equal(analysis.edgeConfidence("extracted"), "EXTRACTED");
   assert.equal(analysis.edgeConfidence("inferred"), "INFERRED");
@@ -165,6 +248,12 @@ test("graphData carries analysis alongside the file graph", async () => {
     assert.deepEqual(Object.keys(data.analysis.edgeConfidence).sort(), ["AMBIGUOUS", "EXTRACTED", "INFERRED"]);
     assert.equal(data.stats.communities, data.analysis.communities.count);
     assert.equal(data.stats.cycles, data.analysis.cycles.count);
+    // Levels ride along as plain data: the panel bridge does not carry a Map.
+    assert.equal(typeof data.analysis.levels.byId, "object");
+    assert.deepEqual(data.analysis.levels.cycleMembers, []);
+    assert.equal(data.analysis.levels.maxLevel, 1, "app.ts is the only file with dependencies");
+    assert.equal(data.analysis.levels.byId["src/app.ts"], 1);
+    assert.equal(data.analysis.levels.byId["lib/util.ts"], 0, "a leaf is level 0");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

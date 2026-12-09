@@ -282,12 +282,20 @@ async function graphData(payload) {
     .filter((file) => git.changes[file] === "deleted" && !graph.nodes.some((node) => node.id === file))
     .map((file) => ({ id: file, change: "deleted" }));
 
-  // The structure questions a reviewer asks before touching a file. Three linear
+  // The structure questions a reviewer asks before touching a file. Four linear
   // passes over an edge list that is already in memory — no extra IO.
+  const analysisLevels = analysis.levels(graph);
   const analysisData = {
     godNodes: analysis.godNodes(graph.nodes, graph.edges),
     communities: analysis.communities(graph.nodes, graph.edges),
     cycles: analysis.cycles(graph.nodes, graph.edges),
+    // A Map does not survive the panel bridge, so the payload carries plain data:
+    // the level per file id, the acyclic maximum, and the residual cycle members.
+    levels: {
+      byId: Object.fromEntries(analysisLevels.levels),
+      maxLevel: analysisLevels.maxLevel,
+      cycleMembers: analysisLevels.cycleMembers,
+    },
     edgeConfidence: analysis.confidenceSummary(graph.edges),
   };
 
@@ -473,7 +481,10 @@ async function onPanelInvoke(channel, payload = {}) {
       case "graph.impact": {
         const graph=await graphData({});if(!graph.ok)return graph;
         if(payload.root&&graph.root!==payload.root)return {ok:false,error:"Workspace changed; refresh the graph."};
-        return {ok:true,data:require("./shared/impact.cjs").impactOf(graph,payload.id)};
+        // The caller's own caps, forwarded so a bounded walk is reachable from the
+        // panel. A `filter` cannot cross the bridge, so only numbers are passed.
+        const caps={maxDepth:payload.maxDepth,maxNodes:payload.maxNodes};
+        return {ok:true,data:require("./shared/impact.cjs").impactOf(graph,payload.id,caps)};
       }
       case "graph.reveal": {
         const target = typeof payload.path === "string" ? payload.path : "";
@@ -503,6 +514,7 @@ async function onPanelInvoke(channel, payload = {}) {
             godNodes: graph.analysis.godNodes,
             communities: graph.analysis.communities,
             cycles: graph.analysis.cycles,
+            levels: graph.analysis.levels,
             edgeConfidence: graph.analysis.edgeConfidence,
           },
         };
