@@ -424,7 +424,9 @@ async function importState(rawState, deps, options) {
     if (!isVerifiedOrigin(state.origin) || !isVerifiedOrigin(pageOrigin)) {
       return {
         ok: false,
-        error: "Cannot verify the captured state and attached page origins. Open the matching origin first, or pass allowCrossOrigin to override.",
+        error: !isVerifiedOrigin(state.origin)
+          ? "Cannot verify the captured state origin. Capture a new state on its original page before importing."
+          : "Cannot verify the attached page origin. Open the matching origin and retry.",
         notes: [...notes, "origin guard refused the import"],
       };
     }
@@ -432,7 +434,7 @@ async function importState(rawState, deps, options) {
   if (settings.allowCrossOrigin !== true && state.origin !== pageOrigin) {
     return {
       ok: false,
-      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first, or pass allowCrossOrigin to override.`,
+      error: `state was captured on ${state.origin} but the attached page is ${pageOrigin}. Open that origin first and retry.`,
       notes: [...notes, "origin guard refused the import"],
     };
   }
