@@ -307,3 +307,20 @@ test("only an explicit boolean override allows unverified origins", async () => 
   assert.equal(allowed.calls.cdp.length, 1);
   assert.equal(allowed.calls.evaluate.length, 1);
 });
+
+test("origin refusal gives actionable guidance without advertising an unsupported tool option", async () => {
+  const cases = [
+    { state: { ...PAGE_STATE, origin: undefined }, pageOrigin: "https://example.com", guidance: /capture a new state/i },
+    { state: PAGE_STATE, pageOrigin: undefined, guidance: /open the matching origin/i },
+    { state: PAGE_STATE, pageOrigin: "https://elsewhere.test", guidance: /open that origin/i },
+  ];
+  for (const { state, pageOrigin, guidance } of cases) {
+    const deps = stubDeps({ evaluated: [pageOrigin, { notes: [] }] });
+    const result = await storage.importState(state, deps);
+    assert.equal(result.ok, false);
+    assert.doesNotMatch(result.error, /allowCrossOrigin/i);
+    assert.match(result.error, guidance);
+    assert.equal(deps.calls.cdp.length, 0);
+    assert.deepEqual(deps.calls.evaluate, ["location.origin"]);
+  }
+});
