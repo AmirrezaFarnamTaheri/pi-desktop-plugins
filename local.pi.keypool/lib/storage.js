@@ -34,6 +34,11 @@
  *     rename is retried a bounded number of times with a short delay before the
  *     original error is reported. One `.bak` of the file being replaced is kept
  *     beforehand, which is what makes the recovery path above reachable.
+ *   - **Break an abandoned lock.** `<name>.json.lock` is created exclusively, so a
+ *     writer that dies inside the critical section leaves the provider locked
+ *     forever. The lock names its owner's pid; a lock whose owner is gone — or
+ *     that is older than `STALE_LOCK_MS` — is removed before the next attempt, and
+ *     the removal is reported. A lock held by a live process is still an error.
  *
  * No dependency, no child process, and no file handle is held open across calls.
  */
@@ -55,6 +60,14 @@ const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Suffix constants, exported so a test can name a file without re-deriving it. */
 const BACKUP_SUFFIX = ".bak";
 const CORRUPT_SUFFIX = ".corrupt-";
+const LOCK_SUFFIX = ".lock";
+/**
+ * How long a `<file>.lock` may sit before it is treated as abandoned, even when
+ * the pid it names still exists somewhere on the machine. A pid is only an
+ * identity until the process exits and the number is handed to something else,
+ * so an age bound is the only check that cannot be fooled by pid reuse.
+ */
+const STALE_LOCK_MS = 10 * 60_000;
 
 /** Observable counters: "the write succeeded" is not enough to diagnose Windows. */
 const stats = {
@@ -64,6 +77,7 @@ const stats = {
   backups: 0,
   quarantined: 0,
   recoveries: 0,
+  staleLocksCleared: 0,
 };
 
 function getStats() {
@@ -139,6 +153,81 @@ function renameWithRetry(from, to) {
   throw lastError;
 }
 
+/* --------------------------------------------------------------- stale locks */
+
+/** Is a process with this pid running? EPERM means it exists but is not ours. */
+function processIsRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+/**
+ * Why a `<file>.lock` should be considered abandoned, or null when it is live.
+ *
+ * A writer records its pid in the lock, so a lock whose owner is gone is a lock
+ * nobody will ever release: before this check, one crashed write disabled that
+ * provider for good — `onProviderOAuth` refused every request with "Store locked by
+ * another writer" and no code path could clear it. A pid is not proof of anything
+ * on its own (numbers are reused), so an age bound applies as well: past
+ * `STALE_LOCK_MS` the lock is abandoned whatever the pid says.
+ */
+function staleLockReason(file, now) {
+  const lock = `${file}${LOCK_SUFFIX}`;
+  let stat;
+  try {
+    stat = fs.statSync(lock);
+  } catch {
+    return null;
+  }
+  let owner = null;
+  try {
+    owner = fs.readFileSync(lock, "utf8").trim();
+  } catch (error) {
+    if (error && error.code === "ENOENT") return null;
+    // An unreadable lock is not something to guess about: leave it, and let the
+    // explicit "verify the writer is stopped" message stand.
+    return null;
+  }
+  const age = Math.max(0, wallClock(now) - Number(stat.mtimeMs || 0));
+  const pid = Number.parseInt(owner, 10);
+  if (Number.isInteger(pid) && pid > 0 && !processIsRunning(pid)) {
+    return `its owner (pid ${pid}) is not running; the lock is ${Math.round(age / 1000)}s old`;
+  }
+  if (age > STALE_LOCK_MS) {
+    return `it is ${Math.round(age / 1000)}s old, past the ${STALE_LOCK_MS / 1000}s abandonment bound`;
+  }
+  return null;
+}
+
+/**
+ * Remove an abandoned lock. Returns the reason when it removed one, else null.
+ *
+ * The lock is deleted before the caller tries to take it, so a stale lock from a
+ * crashed writer costs one `stat` and one `unlink` instead of failing forever.
+ */
+function breakStaleLock(file, now) {
+  const reason = staleLockReason(file, now);
+  if (!reason) return null;
+  try {
+    fs.unlinkSync(`${file}${LOCK_SUFFIX}`);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return null;
+    throw error;
+  }
+  stats.staleLocksCleared += 1;
+  return reason;
+}
+
+/** The wall clock, with an injectable override so a test can age a lock. */
+function wallClock(now) {
+  const value = Number(now);
+  return Number.isFinite(value) && value > 0 ? value : Date.now();
+}
 /**
  * Flush one path to disk. Open, flush, close — a handle is never held across
  * calls, and a platform that refuses the flush (a directory on Windows, an
@@ -211,7 +300,7 @@ function quarantineFile(file, date) {
 /**
  * Read one JSON document, repairing what can be repaired.
  *
- * Returns `{ value, source, file, quarantined, backup, reason }`:
+ * Returns `{ value, source, file, quarantined, backup, reason, droppedSave }`:
  *
  *   `source: "absent"`   — no file or usable backup yet.
  *   `source: "file"`     — the pool file parsed.
@@ -219,6 +308,12 @@ function quarantineFile(file, date) {
  *                          primary; restoration is attempted without replacing the backup.
  *   `source: "empty"`    — the pool file was corrupt and there is no usable
  *                          `.bak`: an empty document, reported as such.
+ *
+ * `droppedSave` is the quarantined file whose save the recovery could not carry
+ * over. A `.bak` is always one save behind, so recovering from it loses the most
+ * recent one — the bytes are kept in that file, but a result that only says
+ * "recovered" reads as "nothing was lost", and that is the difference between an
+ * operator checking the file and never knowing.
  *
  * A structural problem (an absurdly large file) still throws: that is not a
  * corruption to route around, it is a file this plugin must not load.
@@ -280,6 +375,10 @@ function readJsonReported(file, validate = () => true) {
       return {
         value, source: "backup", file, quarantined: quarantine.path, backup,
         reason: reason || "primary file is missing", quarantineError: quarantine.error, restoreError,
+        // The backup is one save behind: whatever the corrupt primary held is not
+        // in the document returned here. It survives in the quarantined file, and
+        // the caller is told which one.
+        droppedSave: quarantine.path || null,
       };
     }
   }
@@ -288,7 +387,13 @@ function readJsonReported(file, validate = () => true) {
     return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
   }
   if (!reason && raw === null) reason = "Backup exists but is unreadable or invalid";
-  return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
+  return {
+    value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason,
+    quarantineError: quarantine.error,
+    // Nothing was recovered at all, so the quarantined file is the only copy of
+    // what was there. Say so in the same field the recovery path uses.
+    droppedSave: quarantine.path || null,
+  };
 }
 
 /** The parsed document only (see `readJsonReported` for the path taken). */
@@ -359,6 +464,12 @@ function createStore(dir, options) {
   function withLock(providerId, fn) {
     const file = poolFile(dir, providerId);
     if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
+    // A lock left behind by a process that died inside the critical section used
+    // to disable this provider for good: every later read and every credential
+    // request failed with "Store locked by another writer" and nothing could clear
+    // it. Clear a lock whose owner is gone, or that is past the age bound.
+    const cleared = breakStaleLock(file);
+    if (cleared) notify({ source: "lock", file, reason: cleared });
     return durable.withLock(file, () => {
       held.add(file);
       try { return fn(); }
@@ -435,4 +546,8 @@ module.exports = {
   RETRYABLE_RENAME_CODES,
   BACKUP_SUFFIX,
   CORRUPT_SUFFIX,
+  LOCK_SUFFIX,
+  STALE_LOCK_MS,
+  staleLockReason,
+  breakStaleLock,
 };

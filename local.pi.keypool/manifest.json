@@ -4,8 +4,6 @@
   "name": "Key Pool",
   "version": "0.3.6",
   "changelog": "0.3.6: The pool now follows the app's provider table while the plugin is running, not only at load. A provider configured in Settings after the plugin had started never reached the catalogue: its models were missing from the pool card for that endpoint and its own card never appeared, because `syncProviders` ran from `onLoad` alone and a packaged host re-reads a plugin manifest only on (re)load. A sync now compares a cheap fingerprint of the provider table (provider ids, `updated_at` and each row's model count, hashed) and returns the previous result with `changed: false` without touching any file when nothing moved. It runs from `onLoad`, from the panel's overview poll and from a timer (about 15 s while a panel is open, 60 s otherwise; the timer is cleared on unload). The merged catalogue is also declared to the running host through `pi.provider.register(name, declaration)` — positional, guarded with a `typeof` check on `pi.provider.register` and wrapped per call in try/catch — once per provider at load, where the host drains its pending declarations; the manifest write stays as the fallback and as what a restart reads. The sync result carries `fingerprint`, `modelsMerged`, `registered`, `registerErrors` and `needsReload`, and the panel adds one line, provider list updated — reload PI-Desktop to select the new models, only while the running host is still on the list it read at startup — which is every mid-session change, since a new list cannot be handed to a host already running.",
-  "license": "MIT",
-  "description": "Rotate several API keys behind one provider. The pool follows the providers you configured in PI-Desktop, custom endpoints included: per-request round-robin, least-recently-used, fewest-requests or weighted selection, cooldowns with exponential backoff, and the remaining rate-limit budget read from each provider's own headers.",
   "author": "local",
   "main": "main.js",
   "i18n": {
@@ -51,6 +49,171 @@
       }
     ],
     "providers": [
+      {
+        "id": "p_d86ea8b84ddb4a24917603e04106d7c5",
+        "name": "verboo key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for verboo. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "custom",
+        "baseUrl": "https://code.verboo.ai/router/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "deepseek-v4.1-flash-1017",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          },
+          {
+            "id": "mimo-v2.6-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 131072
+          },
+          {
+            "id": "glm-5.3-flash",
+            "contextWindow": 1000000,
+            "maxTokens": 131072
+          },
+          {
+            "id": "deepseek-v4-pro-0813",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          },
+          {
+            "id": "deepseek-v4-pro",
+            "contextWindow": 1048576,
+            "maxTokens": 393216
+          }
+        ]
+      },
+      {
+        "id": "p_4f15c67decf64d24bad00feb6ba27ebf",
+        "name": "tokenrouter key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for tokenrouter. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "custom",
+        "baseUrl": "https://api.tokenrouter.com/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "deepseek/deepseek-v4.1-flash-1017-free",
+            "contextWindow": 1048576,
+            "maxTokens": 64000
+          },
+          {
+            "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          }
+        ]
+      },
+      {
+        "id": "openrouter",
+        "name": "OpenRouter key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for OpenRouter. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "openrouter",
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "openai/gpt-4o",
+            "contextWindow": 128000,
+            "maxTokens": 16384
+          },
+          {
+            "id": "anthropic/claude-3.7-sonnet",
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "google/gemini-2.5-flash",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          },
+          {
+            "id": "meta-llama/llama-3.3-70b-instruct",
+            "contextWindow": 131072,
+            "maxTokens": 16384
+          },
+          {
+            "id": "stealth/tinsel-alpha",
+            "contextWindow": 1048576,
+            "maxTokens": 943718
+          }
+        ]
+      },
+      {
+        "id": "nvidia",
+        "name": "NVIDIA key pool",
+        "category": "Key Pool",
+        "description": "Rotating key pool for NVIDIA. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
+        "vendorKey": "nvidia",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "apiStyle": "chat_completions",
+        "authKind": "oauth",
+        "oauth": {
+          "loginLabel": "Connect key pool"
+        },
+        "models": [
+          {
+            "id": "poolside/laguna-xs-2.1",
+            "contextWindow": 262144,
+            "maxTokens": 16384
+          },
+          {
+            "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "contextWindow": 256000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "contextWindow": 1048576,
+            "maxTokens": 8192
+          },
+          {
+            "id": "nvidia/nemotron-3-ultra-550b-a55b",
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "contextWindow": 262144,
+            "maxTokens": 262144
+          },
+          {
+            "id": "nvidia/cosmos-reason2-8b",
+            "contextWindow": 131072,
+            "maxTokens": 16384
+          },
+          {
+            "id": "moonshotai/kimi-k3.1-pro",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          },
+          {
+            "id": "z-ai/glm-5.3-flash",
+            "contextWindow": 1000000,
+            "maxTokens": 131072
+          },
+          {
+            "id": "thinkingmachines/inkling-2-mini",
+            "contextWindow": 1048576,
+            "maxTokens": 65536
+          }
+        ]
+      },
       {
         "id": "openai",
         "name": "OpenAI key pool",
@@ -158,41 +321,6 @@
             "id": "gemini-1.5-pro",
             "contextWindow": 2097152,
             "maxTokens": 8192
-          }
-        ]
-      },
-      {
-        "id": "openrouter",
-        "name": "OpenRouter key pool",
-        "category": "Key Pool",
-        "description": "Rotating key pool for OpenRouter. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
-        "vendorKey": "openrouter",
-        "baseUrl": "https://openrouter.ai/api/v1",
-        "apiStyle": "chat_completions",
-        "authKind": "oauth",
-        "oauth": {
-          "loginLabel": "Connect key pool"
-        },
-        "models": [
-          {
-            "id": "openai/gpt-4o",
-            "contextWindow": 128000,
-            "maxTokens": 16384
-          },
-          {
-            "id": "anthropic/claude-3.7-sonnet",
-            "contextWindow": 200000,
-            "maxTokens": 64000
-          },
-          {
-            "id": "google/gemini-2.5-flash",
-            "contextWindow": 1048576,
-            "maxTokens": 65536
-          },
-          {
-            "id": "meta-llama/llama-3.3-70b-instruct",
-            "contextWindow": 131072,
-            "maxTokens": 16384
           }
         ]
       },
@@ -310,57 +438,12 @@
             "maxTokens": 8192
           }
         ]
-      },
-      {
-        "id": "nvidia",
-        "name": "NVIDIA NIM key pool",
-        "category": "Key Pool",
-        "description": "Rotating key pool for NVIDIA NIM. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.",
-        "vendorKey": "nvidia",
-        "baseUrl": "https://integrate.api.nvidia.com/v1",
-        "apiStyle": "chat_completions",
-        "authKind": "oauth",
-        "oauth": {
-          "loginLabel": "Connect key pool"
-        },
-        "models": [
-          {
-            "id": "poolside/laguna-xs-2.1",
-            "contextWindow": 262144,
-            "maxTokens": 16384
-          },
-          {
-            "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-            "contextWindow": 256000,
-            "maxTokens": 65536
-          },
-          {
-            "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-            "contextWindow": 1048576,
-            "maxTokens": 8192
-          },
-          {
-            "id": "nvidia/nemotron-3-ultra-550b-a55b",
-            "contextWindow": 1000000,
-            "maxTokens": 65536
-          },
-          {
-            "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
-            "contextWindow": 262144,
-            "maxTokens": 262144
-          },
-          {
-            "id": "nvidia/cosmos-reason2-8b",
-            "contextWindow": 131072,
-            "maxTokens": 16384
-          }
-        ]
       }
     ],
     "agentTools": [
       {
         "name": "keypool_status",
-        "description": "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; never returns key material.",
+        "description": "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; each key appears as a short sha256 digest, so no prefix, suffix or length of any key is ever returned.",
         "risk": "low",
         "schema": {
           "type": "object",
@@ -375,7 +458,7 @@
       },
       {
         "name": "keypool_manage",
-        "description": "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy. Adding or revealing a key is deliberately impossible from a tool.",
+        "description": "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy (round_robin, least_recently_used, least_used, weighted). Adding or revealing a key is deliberately not possible from a tool — the user enters keys in the Key Pool panel.",
         "risk": "medium",
         "schema": {
           "type": "object",

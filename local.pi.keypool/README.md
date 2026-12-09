@@ -186,7 +186,17 @@ situation instead:
    document.
 
 Which of the three paths was taken is reported in the plugin log, with both file
-names, so the bad copy can be found without grepping the directory.
+names, and kept for the panel: a card whose pool was recovered carries a
+`recovery` note (`source`, `reason`, the quarantined file) for ten minutes.
+A `.bak` is always one save behind, so recovering from it loses the most recent
+one — that save is not gone (it is the quarantined file), and the recovery result
+names it in `droppedSave` so nobody has to guess which file holds the newest keys.
+
+A pool file is written under `<provider>.json.lock`. If a writer crashes inside
+that critical section the lock stays behind; the next reader removes it when the
+pid it names is no longer running, or when the lock is older than ten minutes,
+and reports that it did. A lock held by a live process is still an error: two
+writers must never interleave.
 
 The atomic replace itself retries. A rename onto a pool file can fail with
 `EPERM`, `EACCES` or `EBUSY` — access denied, **sharing violation, lock
@@ -320,9 +330,13 @@ node tools/build-manifest.js          # re-sync + rewrite the manifest now
 - A key is only ever sent to the endpoint printed on its card. Probes put the
   credential in a request header, never in the URL, because the host records
   outbound URLs in its audit log.
-- The panel shows `sk-…` masked to a fixed width, so the mask does not even leak
-  a key's length. No key is ever written to a log line, a transcript or a tool
-  result.
+- A key is shown as `sha256:1a2b3c` — the first six hex characters of the SHA-256
+  of the secret, and nothing else. No prefix, no suffix, no length: the digest is
+  what tells two keys of a pool apart in the panel, in `keypool_status` rows and in
+  every `overview` payload, and it cannot be turned back into the key (a truncated
+  cryptographic hash is not reversible, and six hex characters are 24 bits of
+  identity, not information about the secret). No key is ever written to a log
+  line, a transcript or a tool result.
 - The agent tools can read pool state and change enablement/strategy. They
   **cannot add or reveal a key**: that only happens through the panel, where you
   are the one typing.
@@ -354,6 +368,7 @@ node --test test/sync.test.js          # provider-table sync and the manifest bu
 node --test test/accounts.test.js      # session affinity and the commit rule
 node --test test/storage.test.js       # quarantine/recover, retrying atomic replace
 node --test test/probe-race.test.js    # a probe that lands after its key changed
+node --test test/defects.test.js      # the regressions a real-host pass found
 ```
 
 All of them are offline: no network, no clock dependence, no real key files.

@@ -42,6 +42,29 @@ test("round robin visits every key in turn and wraps", () => {
   assert.deepEqual(seen, ["k1", "k2", "k3", "k1", "k2", "k3", "k1"]);
 });
 
+test("a twelve-key pool rotates in numeric order, not string order", () => {
+  // `k1, k10, k11, k12, k2, …` is what a `localeCompare` sort produced: every key
+  // still got its turn, but the log and the assignment column looked scrambled.
+  // Every key created at the same instant, so the id comparison is the only thing
+  // that decides the order.
+  const value = pool.emptyPool("openai");
+  value.strategy = "round_robin";
+  for (let index = 0; index < 12; index += 1) {
+    pool.addKey(value, { label: `key ${index + 1}`, secret: `sk-test-${String(index + 1).padStart(8, "0")}` }, T0);
+  }
+  const seen = [];
+  for (let step = 0; step < 13; step += 1) {
+    const selection = pool.selectKey(value, T0 + 10_000 + step);
+    seen.push(selection.key.id.replace(/^k/, ""));
+    pool.noteAssign(value, selection.key.id, T0 + 10_000 + step);
+  }
+  assert.deepEqual(seen, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "1"]);
+  // And the comparison itself treats the suffix as a number.
+  assert.ok(pool.compareKeyIds("k2", "k10") < 0);
+  assert.ok(pool.compareKeyIds("k10", "k2") > 0);
+  assert.equal(pool.compareKeyIds("k7", "k7"), 0);
+});
+
 test("least_used prefers the key with fewer assignments", () => {
   const value = poolWithKeys(3, "least_used");
   pool.noteAssign(value, "k1", T0);
@@ -241,11 +264,27 @@ test("an empty paste yields no keys", () => {
   }
 });
 
-test("maskSecret never exposes the middle of a key", () => {
-  const masked = pool.maskSecret("sk-live-abcdefghijklmnop");
-  assert.ok(!masked.includes("abcdefghij"));
-  assert.ok(masked.startsWith("sk-"));
-  assert.ok(masked.length < "sk-live-abcdefghijklmnop".length);
+test("maskSecret returns a digest of the key, not a slice of it", () => {
+  const secret = "sk-live-abcdefghijklmnop";
+  const masked = pool.maskSecret(secret);
+  // A fixed, self-describing shape: nothing in it comes from the key.
+  assert.match(masked, /^sha256:[0-9a-f]{6}$/);
+  assert.ok(!masked.includes("sk-"), "not even the prefix the old mask kept");
+  assert.ok(!masked.includes("mnop"), "and not the suffix either");
+  // Every four-character run of the secret is absent, which is the property that
+  // makes this a mask rather than a hint.
+  for (let index = 0; index + 4 <= secret.length; index += 1) {
+    assert.ok(!masked.includes(secret.slice(index, index + 4)), `mask leaked ${secret.slice(index, index + 4)}`);
+  }
+
+  // Stable identity: same secret, same digest, across calls and instances.
+  assert.equal(pool.maskSecret(secret), masked);
+  // Two different keys of one pool must not look alike.
+  assert.notEqual(pool.maskSecret("sk-live-abcdefghijklmnoq"), masked);
+  // A short key is masked exactly like a long one: the length is not disclosed,
+  // and neither is the fact that it is short.
+  assert.match(pool.maskSecret("abcdefgh"), /^sha256:[0-9a-f]{6}$/);
+  assert.equal(pool.maskSecret(""), "");
 });
 
 test("normalizePool survives junk on disk", () => {

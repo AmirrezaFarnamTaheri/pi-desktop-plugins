@@ -31,7 +31,7 @@ const AGENT_TOOLS = [
   {
     name: "keypool_status",
     description:
-      "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; never returns key material.",
+      "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; each key appears as a short sha256 digest, so no prefix, suffix or length of any key is ever returned.",
     risk: "low",
     schema: {
       type: "object",
@@ -44,7 +44,7 @@ const AGENT_TOOLS = [
   {
     name: "keypool_manage",
     description:
-      "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy. Adding or revealing a key is deliberately impossible from a tool.",
+      "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy (round_robin, least_recently_used, least_used, weighted). Adding or revealing a key is deliberately not possible from a tool — the user enters keys in the Key Pool panel.",
     risk: "medium",
     schema: {
       type: "object",

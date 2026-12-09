@@ -106,6 +106,60 @@ test("a quarantine never overwrites an earlier one", () => {
   assert.ok(second.startsWith(first));
   assert.match(second, /-2$/);
 });
+test("recovering from a backup reports the save it could not carry over", () => {
+  const dir = tempDir();
+  const file = storage.poolFile(dir, "deepseek");
+  const older = { version: 1, providerId: "deepseek", keys: [{ id: "k1", secret: "sk-old-1" }] };
+  const newer = { version: 1, providerId: "deepseek", keys: [{ id: "k1", secret: "sk-old-1" }, { id: "k2", secret: "sk-new-2" }] };
+  // Two saves; the second leaves the first in `.bak`. The next save happens, then the
+  // primary is corrupted — so `.bak` is one save behind the file it replaced.
+  storage.writeJsonAtomic(file, older);
+  storage.writeJsonAtomic(file, newer);
+  const latest = { version: 1, providerId: "deepseek", keys: [...newer.keys, { id: "k3", secret: "sk-new-3" }] };
+  fs.writeFileSync(file, JSON.stringify(latest), "utf8");
+  fs.writeFileSync(`${file}.bak`, JSON.stringify(newer), "utf8");
+  corruptFile(file, CORRUPT);
+
+  const report = storage.readJsonReported(file);
+  assert.equal(report.source, "backup");
+  assert.equal(report.value.keys.length, 2, "the backup holds the save before the newest one");
+  // The newest save is not in the recovered document. It is not silent either: the
+  // result names the quarantined file that still holds it.
+  assert.equal(report.droppedSave, report.quarantined);
+  assert.match(path.basename(report.droppedSave), /^deepseek\.json\.corrupt-/);
+  assert.equal(fs.readFileSync(report.droppedSave, "utf8"), CORRUPT, "and that file really holds the bytes");
+});
+
+test("a lock left by a writer that died is cleared instead of disabling the pool", () => {
+  const dir = tempDir();
+  const reports = [];
+  const store = storage.createStore(dir, { onReport: (report) => reports.push(report) });
+  const file = store.file("anthropic");
+  fs.writeFileSync(file, JSON.stringify({ version: 1, providerId: "anthropic", keys: [{ id: "k1", secret: "sk-live-1" }] }));
+
+  // pid 999999 is not a running process: before this, the pool was locked forever
+  // and `onProviderOAuth` rejected every request for that provider.
+  fs.writeFileSync(`${file}.lock`, "999999", "utf8");
+  const read = store.read("anthropic");
+  assert.equal(read.keys.length, 1, "the pool is readable again");
+  assert.equal(fs.existsSync(`${file}.lock`), false, "and the abandoned lock is gone");
+  assert.ok(
+    reports.some((report) => report.source === "lock" && /pid 999999/.test(report.reason)),
+    "the removal is reported, not silent",
+  );
+
+  // A lock held by a live process is still an error: the age check must not turn a
+  // real concurrent writer into a lost update.
+  fs.writeFileSync(`${file}.lock`, String(process.pid), "utf8");
+  assert.throws(() => store.read("anthropic"), /Store locked by another writer/);
+  assert.ok(fs.existsSync(`${file}.lock`), "a live lock is left alone");
+
+  // A pid number can be reused, so age alone is enough to call a lock abandoned.
+  const longAgo = new Date(Date.now() - storage.STALE_LOCK_MS - 60_000);
+  fs.utimesSync(`${file}.lock`, longAgo, longAgo);
+  assert.equal(store.read("anthropic").keys.length, 1, "a lock past the age bound is cleared too");
+  assert.equal(fs.existsSync(`${file}.lock`), false);
+});
 
 /* ------------------------------------------------------------ retrying replace */
 
