@@ -1,20 +1,41 @@
 const API_ORIGIN = "https://memory.memcode.in";
 const RESPONSE_LIMIT = 256 * 1024;
+const SETTINGS_KEY = "memcodeApiKey";
+const ENV_KEY = "MEMCODE_API_KEY";
+const CREDENTIAL_SOURCES = `the ${SETTINGS_KEY} plugin setting or the ${ENV_KEY} environment variable`;
+const CREDENTIAL_NOTE = `Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from ${ENV_KEY}.`;
 const registeredTools = [];
 
-function requireApiKey() {
-  const value = String(process.env.MEMCODE_API_KEY || "").trim();
+/**
+ * PI-Desktop runs plugin code in a utility process whose environment is an
+ * allow-list that does not include MEMCODE_API_KEY, so the plugin setting is
+ * the source that works in the installed app. The environment variable is kept
+ * as a fallback for local development and for in-process hosts.
+ */
+async function resolveApiKey() {
+  let configured;
+  try {
+    const settings = await pi.plugin.getSettings();
+    configured = settings ? settings[SETTINGS_KEY] : undefined;
+  } catch {
+    // No settings surface: fall through to the environment variable.
+    configured = undefined;
+  }
+  const fromSettings = typeof configured === "string" ? configured.trim() : "";
+  const fromEnv = String(process.env[ENV_KEY] || "").trim();
+  const value = fromSettings || fromEnv;
   if (!value) {
-    throw new Error("MEMCODE_API_KEY is not configured for PI-Desktop.");
+    throw new Error(`Memcode API key is not configured. Set ${CREDENTIAL_SOURCES}.`);
   }
   if (value.length > 16384 || /[\r\n]/.test(value)) {
-    throw new Error("MEMCODE_API_KEY is invalid.");
+    throw new Error("Memcode API key is invalid: at most 16384 characters, no line breaks.");
   }
   return value;
 }
 
 function requiredString(value, name, maxLength) {
-  const normalized = String(value ?? "").trim();
+  if (typeof value !== "string") throw new Error(`${name} must be a string.`);
+  const normalized = value.trim();
   if (!normalized) throw new Error(`${name} is required.`);
   if (normalized.length > maxLength) throw new Error(`${name} exceeds ${maxLength} characters.`);
   return normalized;
@@ -52,7 +73,7 @@ function compact(object) {
 }
 
 async function memcodeRequest(path, { method = "GET", body, headers = {} } = {}) {
-  const apiKey = requireApiKey();
+  const apiKey = await resolveApiKey();
   const response = await pi.net.fetch({
     url: `${API_ORIGIN}${path}`,
     method,
@@ -82,20 +103,21 @@ async function memcodeRequest(path, { method = "GET", body, headers = {} } = {})
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("Memcode returned an invalid response shape.");
   }
-  return payload.data && typeof payload.data === "object" ? payload.data : payload;
+  const data = payload.data;
+  return data && typeof data === "object" && !Array.isArray(data) ? data : payload;
 }
 
 const tools = [
   {
     name: "memcode_test_connection",
-    description: "Verify that the configured Memcode credential is valid without reading or writing memories.",
+    description: `Verify that the configured Memcode credential is valid without reading or writing memories. ${CREDENTIAL_NOTE}`,
     risk: "medium",
     schema: { type: "object", properties: {}, additionalProperties: false },
     execute: async () => memcodeRequest("/v2/test"),
   },
   {
     name: "memcode_save_memory",
-    description: "Persist user-approved text to the authenticated user's Memcode long-term memory.",
+    description: `Persist user-approved text to the authenticated user's Memcode long-term memory. ${CREDENTIAL_NOTE}`,
     risk: "high",
     schema: {
       type: "object",
@@ -111,6 +133,9 @@ const tools = [
     },
     execute: async (args = {}) => {
       const idempotencyKey = optionalString(args.idempotency_key, "idempotency_key", 256);
+      if (idempotencyKey !== undefined && /[\r\n]/.test(idempotencyKey)) {
+        throw new Error("idempotency_key must not contain line breaks.");
+      }
       return memcodeRequest("/v2/memory/ingest", {
         method: "POST",
         headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
@@ -118,14 +143,14 @@ const tools = [
           user_query: requiredString(args.text, "text", 20000),
           agent_response: optionalString(args.agent_response, "agent_response", 20000),
           effort_level: optionalEnum(args.effort_level, "effort_level", ["low", "high"]) || "low",
-          forget: args.forget === undefined ? false : Boolean(args.forget),
+          forget: args.forget === true,
         }),
       });
     },
   },
   {
     name: "memcode_search_memories",
-    description: "Search the authenticated user's Memcode memories and original stored chunks.",
+    description: `Search the authenticated user's Memcode memories and original stored chunks. ${CREDENTIAL_NOTE}`,
     risk: "medium",
     schema: {
       type: "object",
@@ -156,7 +181,7 @@ const tools = [
   },
   {
     name: "memcode_retrieve_answer",
-    description: "Answer a question from the authenticated user's Memcode memories with source records.",
+    description: `Answer a question from the authenticated user's Memcode memories with source records. ${CREDENTIAL_NOTE}`,
     risk: "medium",
     schema: {
       type: "object",
@@ -178,6 +203,8 @@ const tools = [
 ];
 
 async function onLoad() {
+  // A second onLoad must not grow the unregister list.
+  registeredTools.length = 0;
   try {
     for (const tool of tools) {
       await pi.agent.registerTool(tool);
@@ -193,4 +220,4 @@ async function onUnload() {
   await Promise.allSettled(registeredTools.splice(0).map((name) => pi.agent.unregisterTool(name)));
 }
 
-module.exports = { onLoad, onUnload, __test: { memcodeRequest, tools } };
+module.exports = { onLoad, onUnload, __test: { memcodeRequest, resolveApiKey, tools } };

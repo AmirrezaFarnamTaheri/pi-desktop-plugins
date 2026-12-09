@@ -660,13 +660,51 @@ async function createRuntime(region) {
   return runtime;
 }
 
-function stopRuntime(runtime) {
+/**
+ * Take one gateway down and release everything it held.
+ *
+ * The runtime is removed from the map, not just closed: a stopped gateway must
+ * leave nothing behind for `onServiceStart` to mistake for a live one. Keeping
+ * the entry is what made a service stop→start leave both endpoints dead - the
+ * start saw `runtimes.has(region)` and never built a new listener, so the
+ * published address answered nothing.
+ *
+ * The close is awaited so the loopback port really is free by the time this
+ * resolves: an unawaited close left the preferred port held, and the next
+ * start fell back to an ephemeral one and republished a wrong address.
+ */
+async function stopRuntime(runtime) {
   if (runtime.timer) {
     clearInterval(runtime.timer);
     runtime.timer = null;
   }
-  if (runtime.shim) runtime.shim.close().catch(() => {});
+  const shim = runtime.shim;
+  runtime.shim = null;
+  if (shim) {
+    try {
+      await shim.close();
+    } catch {
+      /* the socket is already gone; nothing left to release */
+    }
+  }
   runtime.signedIn = false;
+  if (runtimes.get(runtime.region) === runtime) runtimes.delete(runtime.region);
+}
+
+/**
+ * The live runtime for one gateway, built when this process has none.
+ *
+ * "None" includes a runtime a stop already took down, so a stop→start cycle
+ * always ends with a listening socket rather than a closed shim behind a
+ * published port.
+ */
+async function ensureRuntime(region) {
+  const existing = runtimes.get(region);
+  if (existing && existing.shim) return existing;
+  if (existing) runtimes.delete(region);
+  const runtime = await createRuntime(region);
+  runtimes.set(region, runtime);
+  return runtime;
 }
 
 /**
@@ -1486,9 +1524,9 @@ async function onServiceStart() {
     return;
   }
   applySettingsToCore();
-  for (const region of REGIONS) {
-    if (!runtimes.has(region)) runtimes.set(region, await createRuntime(region));
-  }
+  // Rebuilds anything a previous stop took down, so start always ends with a
+  // listening socket behind the address the declaration publishes.
+  for (const region of REGIONS) await ensureRuntime(region);
   for (const runtime of runtimes.values()) {
     try {
       // Skipped when onLoad already seeded a fresh roster moments ago; the
@@ -1506,7 +1544,7 @@ async function onServiceStart() {
 }
 
 async function onServiceStop() {
-  for (const runtime of runtimes.values()) stopRuntime(runtime);
+  for (const runtime of [...runtimes.values()]) await stopRuntime(runtime);
 }
 
 async function onLoad() {
@@ -1558,7 +1596,7 @@ async function onUnload() {
   } catch (error) {
     log("warn", "could not publish the declaration during unload: " + messageOf(error));
   }
-  for (const runtime of runtimes.values()) stopRuntime(runtime);
+  for (const runtime of [...runtimes.values()]) await stopRuntime(runtime);
   runtimes.clear();
   probeCache.clear();
   try {

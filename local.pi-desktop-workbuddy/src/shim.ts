@@ -32,6 +32,7 @@ export interface WorkBuddyShim {
   baseUrl(): string
   /** The bound loopback port; 0 until `ready` resolves. */
   port(): number
+  /** The only bearer this endpoint accepts; every other value gets a bare 401. */
   token(): string
   close(): Promise<void>
 }
@@ -115,6 +116,17 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 function writeOpenAIError(res: ServerResponse, status: number, kind: string, message: string): void {
   writeJson(res, status, { error: { message, type: kind, code: kind } })
 }
+/**
+ * 401 with no body.
+ *
+ * An unauthenticated caller gets no oracle at all: not an error shape it can
+ * distinguish from any other refusal, and nothing about this endpoint's state.
+ */
+function writeUnauthorized(res: ServerResponse): void {
+  res.writeHead(401, { 'Content-Length': '0' })
+  res.end()
+}
+
 
 /** True when an upstream failure body means the request overran the model's
  *  context window (OpenAI `context_length_exceeded`, WorkBuddy code 11115 /
@@ -157,44 +169,30 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
   const SHARED_SECRET = randomBytes(32).toString('base64url')
 
   /**
-   * Accept any bearer this machine presents.
+   * True only for this run's secret, and for nothing else.
    *
-   * This endpoint is registered with `authKind: 'none'`, so the host sends no
-   * `Authorization` header at all or echoes the sentinel
-   * `Bearer pi-desktop-no-auth`. A provider row the user added by hand — which
-   * is how a reasoning menu can be attached to these models at all, because the
-   * host discards `thinkingLevels` from a plugin declaration — is created as
-   * `api_key_and_base_url` and therefore always sends `Bearer <its own key>`.
-   * Refusing that shape would leave the workaround with a 401.
+   * Accepting any bearer made the per-run secret dead: every local process that
+   * can reach 127.0.0.1 could POST /v1/chat/completions and have it proxied with
+   * the user's own WorkBuddy token, i.e. spend their quota. The loopback bind
+   * and the Host/Origin guards above are not identity — they only stop a browser
+   * page on this machine from reaching the endpoint — so the credential has to
+   * do the work.
    *
-   * The header is not a credential for this endpoint: the real WorkBuddy token
-   * comes from the credential pool, and nothing presented here is forwarded
-   * upstream. What actually bounds the endpoint is the loopback bind plus the
-   * `hostIsLoopback` / `originIsLoopback` guards above, which is the same trust
-   * model the host's key-less registration already relies on. The per-run
-   * `SHARED_SECRET` still verifies when it is offered, so a caller that does
-   * have it is still checked in constant time.
+   * The value is compared in constant time, and a run that produced no secret
+   * refuses everything rather than degrading into "accept anything".
    */
   function bearerOk(req: IncomingMessage): boolean {
     const header = req.headers.authorization
-    // No header at all: the host's key-less provider registration.
-    if (typeof header !== 'string') return true
-    const trimmed = header.trim()
-    const match = /^Bearer\s+(.+)$/i.exec(trimmed)
+    if (typeof header !== 'string') return false
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim())
+    // No header, a non-bearer scheme, or `Bearer` with an empty value.
     if (match === null) return false
-    const value = match[1] as string
-    // A key-less host registration, or a hand-added provider row's own key:
-    // neither is a credential for this endpoint, so both are accepted.
-    if (value === 'pi-desktop-no-auth') return true
-    // A per-run secret still verifies in constant time when it is offered.
-    const a = Buffer.from(value)
-    const b = Buffer.from(SHARED_SECRET)
-    if (a.length === b.length && timingSafeEqual(a, b)) return true
-    // Any other bearer is accepted too: this endpoint's real credential is the
-    // pool's WorkBuddy token, and a hand-added provider row always presents its
-    // own key. The loopback bind and the Host/Origin guards above are what
-    // bound the endpoint.
-    return true
+    const expected = Buffer.from(SHARED_SECRET)
+    if (expected.length === 0) return false
+    const presented = Buffer.from(match[1] as string)
+    // Length is not secret; comparing it first keeps timingSafeEqual usable.
+    if (presented.length !== expected.length) return false
+    return timingSafeEqual(presented, expected)
   }
 
   const server: Server = createServer((req, res) => {
@@ -230,13 +228,19 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         writeOpenAIError(res, 403, 'origin_not_allowed', 'Origin must be a loopback origin')
         return
       }
-      if (!bearerOk(req)) {
-        writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
+      const url = req.url ?? '/'
+      // Liveness for the operator, deliberately unauthenticated: it answers
+      // "the process is up and this endpoint is bound" and carries nothing
+      // else - no pool state, no account labels, no model list.
+      if (req.method === 'GET' && (url === '/healthz' || url === '/healthz/')) {
+        writeJson(res, 200, { ok: true })
         return
       }
-      const url = req.url ?? '/'
-      if (req.method === 'GET' && (url === '/healthz' || url === '/healthz/')) {
-        writeJson(res, 200, { ok: true, pool: pool.status() })
+      // Everything else needs this run's secret. A request that cannot present
+      // it is refused before any route runs, and gets a 401 with no body so the
+      // caller learns nothing about what is behind this port.
+      if (!bearerOk(req)) {
+        writeUnauthorized(res)
         return
       }
       if (req.method === 'GET' && (url === '/v1/models' || url === '/v1/models/')) {

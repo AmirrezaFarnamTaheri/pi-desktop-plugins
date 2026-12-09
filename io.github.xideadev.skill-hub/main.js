@@ -14,6 +14,8 @@ const DB_FILE = path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
 
 let pollTimer;
 let running = false;
+/** The service record handed to the host, so unload can stop it without help. */
+let serviceRecord;
 
 function getHostPi() {
   if (typeof pi !== "undefined" && pi) return pi;
@@ -21,51 +23,75 @@ function getHostPi() {
   return null;
 }
 
-function resolveDataDir() {
+/**
+ * The host owns plugin state, so config lives in the host-provided data
+ * directory. `getDataPath()` is a promise on the real facade (only the workbench
+ * shim returns a bare string), so it must be awaited: an un-awaited promise is
+ * not a path, and the old code silently fell back to the install directory.
+ */
+async function resolveDataDir() {
   const p = getHostPi();
   if (p && p.plugin && typeof p.plugin.getDataPath === "function") {
     try {
-      const hostDir = p.plugin.getDataPath();
-      if (hostDir && typeof hostDir === "string") return hostDir;
+      const hostDir = await p.plugin.getDataPath();
+      if (typeof hostDir === "string" && hostDir) return hostDir;
     } catch {}
   }
   return FALLBACK_DATA_DIR;
 }
 
-function loadConfig() {
-  const dataDir = resolveDataDir();
+function defaultConfig() {
+  return {
+    schemaVersion: 1,
+    enabledSkills: {},
+    directInjections: {},
+    projectBindings: {},
+    sessionBindings: {}
+  };
+}
+
+/** A config read from disk may be partial or legacy; every reader assumes all four maps. */
+function normalizeConfig(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const map = (value) => (value && typeof value === "object" ? value : {});
+  return {
+    ...defaultConfig(),
+    ...src,
+    enabledSkills: map(src.enabledSkills),
+    directInjections: map(src.directInjections),
+    projectBindings: map(src.projectBindings),
+    sessionBindings: map(src.sessionBindings)
+  };
+}
+
+async function loadConfig() {
+  const dataDir = await resolveDataDir();
   const configFile = path.join(dataDir, "config.json");
   store.ensureDir(dataDir);
   if (!fs.existsSync(configFile)) {
     const legacyFile = path.join(FALLBACK_DATA_DIR, "config.json");
     if (configFile !== legacyFile && fs.existsSync(legacyFile)) {
       try {
-        const legacy = JSON.parse(fs.readFileSync(legacyFile, "utf8"));
+        const legacy = normalizeConfig(JSON.parse(fs.readFileSync(legacyFile, "utf8")));
         store.atomicWrite(configFile, JSON.stringify(legacy, null, 2));
         return legacy;
       } catch {}
     }
-    const initial = {
-      schemaVersion: 1,
-      enabledSkills: {},
-      directInjections: {},
-      projectBindings: {},
-      sessionBindings: {}
-    };
+    const initial = defaultConfig();
     store.atomicWrite(configFile, JSON.stringify(initial, null, 2));
     return initial;
   }
   try {
-    return JSON.parse(fs.readFileSync(configFile, "utf8"));
+    return normalizeConfig(JSON.parse(fs.readFileSync(configFile, "utf8")));
   } catch {
-    return { enabledSkills: {}, directInjections: {}, projectBindings: {}, sessionBindings: {} };
+    return defaultConfig();
   }
 }
 
-function saveConfig(cfg) {
-  const dataDir = resolveDataDir();
+async function saveConfig(cfg) {
+  const dataDir = await resolveDataDir();
   store.ensureDir(dataDir);
-  store.atomicWrite(path.join(dataDir, "config.json"), JSON.stringify(cfg, null, 2));
+  store.atomicWrite(path.join(dataDir, "config.json"), JSON.stringify(normalizeConfig(cfg), null, 2));
 }
 
 function globalLearningRoot() {
@@ -194,7 +220,8 @@ async function pollQueue() {
     if (cfg.scope === "project" && p && p.workspace && typeof p.workspace.get === "function") {
       try {
         const ws = await p.workspace.get();
-        if (ws && ws.path) roots.add(learningStore.learnedRoot(cfg, ws.path));
+        const wsRoot = workspacePathOf(ws);
+        if (wsRoot) roots.add(learningStore.learnedRoot(cfg, wsRoot));
       } catch {}
     }
     for (const root of roots) {
@@ -228,6 +255,18 @@ async function pollQueue() {
 }
 
 /**
+ * A workspace record as the two facades hand it back: the app's shape is
+ * `{ path, name }` and the workbench shim's is `{ root, name }`. Read `path`
+ * first, fall back to `root` — reading only one of them silently resolves to
+ * process.cwd() on the other host.
+ */
+function workspacePathOf(ws) {
+  if (!ws || typeof ws !== "object") return "";
+  const dir = ws.path || ws.root || "";
+  return typeof dir === "string" ? dir.trim() : "";
+}
+
+/**
  * Resolve the currently active workspace path.
  */
 async function resolveWorkspacePath(payloadWorkspace) {
@@ -239,8 +278,9 @@ async function resolveWorkspacePath(payloadWorkspace) {
   if (p && p.workspace && typeof p.workspace.get === "function") {
     try {
       const ws = await p.workspace.get();
-      if (ws && ws.path && fs.existsSync(ws.path)) {
-        return String(ws.path).trim();
+      const wsRoot = workspacePathOf(ws);
+      if (wsRoot && fs.existsSync(wsRoot)) {
+        return String(wsRoot).trim();
       }
     } catch {}
   }
@@ -266,9 +306,12 @@ async function resolveWorkspacePath(payloadWorkspace) {
 /**
  * Host panel RPC forwarding entry point.
  */
-async function onPanelInvoke(channel, payload = {}) {
-  const cfg = loadConfig();
-  const currentWorkspace = await resolveWorkspacePath(payload && payload.workspace);
+async function handlePanelInvoke(channel, payload) {
+  // The renderer may send nothing (or an array); a default parameter only covers
+  // `undefined`, so normalise once here instead of failing inside a case.
+  const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const cfg = await loadConfig();
+  const currentWorkspace = await resolveWorkspacePath(body.workspace);
 
   switch (channel) {
     case "skills.list": {
@@ -318,38 +361,43 @@ async function onPanelInvoke(channel, payload = {}) {
     }
 
     case "skills.save": {
-      const saved = store.saveSkill(payload.skill, currentWorkspace);
-      if (payload.enabled !== undefined) {
-        cfg.enabledSkills[saved.id] = Boolean(payload.enabled);
+      const saved = store.saveSkill(body.skill, currentWorkspace);
+      if (body.enabled !== undefined) {
+        cfg.enabledSkills[saved.id] = Boolean(body.enabled);
       }
-      if (payload.injectionType !== undefined) {
-        cfg.directInjections[saved.id] = payload.injectionType === "direct";
+      if (body.injectionType !== undefined) {
+        cfg.directInjections[saved.id] = body.injectionType === "direct";
       }
-      saveConfig(cfg);
+      await saveConfig(cfg);
       return { ok: true, skill: saved };
     }
 
     case "skills.toggle": {
-      cfg.enabledSkills[payload.id] = Boolean(payload.enabled);
-      saveConfig(cfg);
+      cfg.enabledSkills[body.id] = Boolean(body.enabled);
+      await saveConfig(cfg);
       return { ok: true };
     }
 
     case "skills.delete": {
-      const ok = store.deleteSkill(payload.id, payload.scope, currentWorkspace);
-      delete cfg.enabledSkills[payload.id];
-      delete cfg.directInjections[payload.id];
-      saveConfig(cfg);
+      const ok = store.deleteSkill(body.id, body.scope, currentWorkspace);
+      delete cfg.enabledSkills[body.id];
+      delete cfg.directInjections[body.id];
+      await saveConfig(cfg);
       return { ok };
     }
 
     case "skills.organize": {
+      // Intent: organize reports, it never edits on its own. The proposed text is a
+      // heuristic over someone else's frontmatter, so a rewrite happens only when
+      // the caller asks for it with { apply: true }; every proposal (written or
+      // not) comes back in `changes` with its path and the before/after text.
+      const applyChanges = body.apply === true;
       const globalSkills = store.scanAllGlobalSkills();
       const projectSkills = currentWorkspace
         ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project")
         : [];
       const all = [...globalSkills, ...projectSkills];
-      let updatedCount = 0;
+      const changes = [];
 
       const dictionary = {
         "pi-plugin-theme-adaptation": "Purpose-built for native PI-Desktop panels: automatic host light/dark theme adaptation, zero external CDN dependencies and reliable IPC.",
@@ -381,12 +429,25 @@ async function onPanelInvoke(channel, payload = {}) {
         clean = clean.replace(/\\+"/g, "").replace(/^["']|["']$/g, "").trim();
 
         if (clean && clean !== s.desc && s.path) {
-          const ok = store.updateSkillDescription(s.path, clean);
-          if (ok) updatedCount += 1;
+          changes.push({
+            id: s.id,
+            scope: s.scope || "global",
+            path: s.path,
+            before: String(s.desc || ""),
+            after: clean,
+            applied: applyChanges ? store.updateSkillDescription(s.path, clean) === true : false
+          });
         }
       }
 
-      return { ok: true, updatedCount, total: all.length };
+      return {
+        ok: true,
+        apply: applyChanges,
+        updatedCount: changes.filter((entry) => entry.applied).length,
+        proposedCount: changes.length,
+        total: all.length,
+        changes
+      };
     }
 
     case "learning.list": {
@@ -406,7 +467,7 @@ async function onPanelInvoke(channel, payload = {}) {
 
     case "learning.restore": {
       const gRoot = globalLearningRoot();
-      const restored = learningStore.restoreSkill(gRoot, payload.name);
+      const restored = learningStore.restoreSkill(gRoot, body.name);
       return { ok: true, ...restored };
     }
 
@@ -415,8 +476,21 @@ async function onPanelInvoke(channel, payload = {}) {
   }
 }
 
+/**
+ * Panel entry point. The renderer must only ever handle `{ ok: false, error }`,
+ * so any exception a case throws is turned into that shape instead of rejecting
+ * the RPC.
+ */
+async function onPanelInvoke(channel, payload) {
+  try {
+    return await handlePanelInvoke(channel, payload);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
 async function onLoad(ctx) {
-  loadConfig();
+  await loadConfig();
   await syncLearningConfigFromSettings();
   try {
     learningStore.migrateNestedLearned(globalLearningRoot());
@@ -467,7 +541,7 @@ async function onLoad(ctx) {
   }
 
   if (p && p.services && typeof p.services.register === "function") {
-    await p.services.register({
+    await p.services.register(serviceRecord = {
       id: "skill-reviewer",
       start: () => {
         void pollQueue();
@@ -486,6 +560,15 @@ async function onLoad(ctx) {
 async function onUnload() {
   clearInterval(pollTimer);
   pollTimer = undefined;
+  // The real facade has no services.unregister, so the record itself survives an
+  // unload and a host that re-starts services would resurrect the poller. Stopping
+  // it here (and dropping our own handle) is what actually ends the work.
+  if (serviceRecord && typeof serviceRecord.stop === "function") {
+    try {
+      serviceRecord.stop();
+    } catch {}
+  }
+  serviceRecord = undefined;
   const p = getHostPi();
   if (p && p.services && typeof p.services.unregister === "function") {
     try {

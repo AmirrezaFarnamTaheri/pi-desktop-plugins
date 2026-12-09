@@ -1020,13 +1020,16 @@
         button.disabled = true;
         button.textContent = 'Normalizing…';
         try {
-          const res = await invoke('skills.organize');
+          // The main process never rewrites frontmatter on its own: this button is
+          // the user saying yes, and every rewritten skill comes back by name.
+          const res = await invoke('skills.organize', { apply: true });
           if (res && res.ok) {
             await loadSkills({ quiet: true });
+            const rewritten = Array.isArray(res.changes) ? res.changes.filter((entry) => entry.applied) : [];
             const updated = res.updatedCount || 0;
             toast(
               updated > 0
-                ? `Rewrote ${updated} description${updated === 1 ? '' : 's'}`
+                ? `Rewrote ${updated} description${updated === 1 ? '' : 's'}: ${rewritten.map((entry) => entry.id).join(', ')}`
                 : `All ${res.total || state.skills.length} descriptions already read the same way`,
             );
           } else {

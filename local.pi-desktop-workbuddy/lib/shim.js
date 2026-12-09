@@ -69,6 +69,11 @@ function writeJson(res, status, body) {
 function writeOpenAIError(res, status, kind, message) {
   writeJson(res, status, { error: { message, type: kind, code: kind } });
 }
+function writeUnauthorized(res) {
+  res.writeHead(401, { "Content-Length": "0" });
+  res.end();
+}
+
 function isContextTooLong(body) {
   if (body.includes("context_length_exceeded")) return true;
   if (body.includes("input length too long")) return true;
@@ -101,16 +106,14 @@ function createWorkBuddyShim(options) {
   const SHARED_SECRET = (0, import_node_crypto.randomBytes)(32).toString("base64url");
   function bearerOk(req) {
     const header = req.headers.authorization;
-    if (typeof header !== "string") return true;
-    const trimmed = header.trim();
-    const match = /^Bearer\s+(.+)$/i.exec(trimmed);
+    if (typeof header !== "string") return false;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
     if (match === null) return false;
-    const value = match[1];
-    if (value === "pi-desktop-no-auth") return true;
-    const a = Buffer.from(value);
-    const b = Buffer.from(SHARED_SECRET);
-    if (a.length === b.length && (0, import_node_crypto.timingSafeEqual)(a, b)) return true;
-    return true;
+    const expected = Buffer.from(SHARED_SECRET);
+    if (expected.length === 0) return false;
+    const presented = Buffer.from(match[1]);
+    if (presented.length !== expected.length) return false;
+    return (0, import_node_crypto.timingSafeEqual)(presented, expected);
   }
   const server = (0, import_node_http.createServer)((req, res) => {
     void handle(req, res);
@@ -141,13 +144,13 @@ function createWorkBuddyShim(options) {
         writeOpenAIError(res, 403, "origin_not_allowed", "Origin must be a loopback origin");
         return;
       }
-      if (!bearerOk(req)) {
-        writeOpenAIError(res, 401, "unauthorized", "missing or invalid Authorization bearer");
-        return;
-      }
       const url = req.url ?? "/";
       if (req.method === "GET" && (url === "/healthz" || url === "/healthz/")) {
-        writeJson(res, 200, { ok: true, pool: pool.status() });
+        writeJson(res, 200, { ok: true });
+        return;
+      }
+      if (!bearerOk(req)) {
+        writeUnauthorized(res);
         return;
       }
       if (req.method === "GET" && (url === "/v1/models" || url === "/v1/models/")) {

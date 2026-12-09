@@ -48,6 +48,86 @@ function primeRankerMode(pi) {
   }
 }
 
+/**
+ * Re-read `skillRanker` from the host: main.js calls it from the settingsChanged
+ * listener and the turn handler calls it again, because the agent sidecar keeps
+ * the mode it saw at load.
+ *
+ * Declared as a hoisted function rather than only as a `module.exports`
+ * property. When it lived only on `module.exports`, the turn handler's bare call
+ * threw `ReferenceError: refreshRankerMode is not defined` on every turn and the
+ * skill index was never injected.
+ */
+async function refreshRankerMode(pi) {
+  try {
+    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
+      ? await pi.plugin.getSettings()
+      : null;
+    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+  } catch {
+    rankerModeFromHost = "off";
+  }
+  return rankerModeFromHost;
+}
+
+/* --------------------------------------------------------------- debug log */
+
+/**
+ * `prompt.d/_debug.log` is appended by every prompt-compose write and nothing
+ * ever trimmed it, so it grew for the lifetime of the install. Cap it: past the
+ * limit the live log becomes `_debug.log.1` (replacing the previous rotation) and
+ * the next write opens a fresh file.
+ */
+const DEBUG_LOG_LIMIT_BYTES = 256 * 1024;
+
+function rotateDebugLog() {
+  try {
+    const file = path.join(compose.promptDir(), "_debug.log");
+    if (!fs.existsSync(file) || fs.statSync(file).size <= DEBUG_LOG_LIMIT_BYTES) return false;
+    const rotated = `${file}.1`;
+    try {
+      fs.unlinkSync(rotated);
+    } catch {
+      /* nothing to replace */
+    }
+    fs.renameSync(file, rotated);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ tools */
+
+/**
+ * Tools are registered on the agent facade (`pi.agent.registerTool`); older hosts
+ * put `registerTool` on the extension context itself. Resolve whichever exists —
+ * guarding only the old location registered nothing on this host, silently.
+ */
+function toolRegistrar(pi) {
+  if (!pi) return null;
+  if (pi.agent && typeof pi.agent.registerTool === "function") {
+    return (tool) => pi.agent.registerTool(tool);
+  }
+  if (typeof pi.registerTool === "function") return (tool) => pi.registerTool(tool);
+  return null;
+}
+
+/** A failed registration is logged, not thrown: the rest of the extension still matters. */
+function registerToolSafely(register, tool) {
+  const name = tool && tool.name;
+  try {
+    const pending = register(tool);
+    if (pending && typeof pending.catch === "function") {
+      pending.catch((err) => compose.log(`tool-register-fail ${name} ${err && err.message ? err.message : err}`));
+    }
+    return true;
+  } catch (err) {
+    compose.log(`tool-register-fail ${name} ${err && err.message ? err.message : err}`);
+    return false;
+  }
+}
+
 /** The user's turn text, wherever this host build puts it. */
 function queryText(payload) {
   if (!payload || typeof payload !== "object") return "";
@@ -328,6 +408,8 @@ function isBlockedSkillsWrite(toolName, input) {
  * 3. Queues non-trivial finished turns for background skill-learning review
  */
 function skillHubExtension(pi) {
+  // Keep the shared debug log bounded before this load appends to it again.
+  rotateDebugLog();
   // The host setting decides whether ranking runs at all; off unless "on".
   primeRankerMode(pi);
   try {
@@ -342,8 +424,9 @@ function skillHubExtension(pi) {
     compose.log(`init-fail ${err && err.message ? err.message : err}`);
   }
 
-  if (typeof pi.registerTool === "function") {
-    pi.registerTool({
+  const registerTool = toolRegistrar(pi);
+  if (registerTool) {
+    registerToolSafely(registerTool, {
       name: "skill_manage",
       label: "Skill manage",
       description:
@@ -396,8 +479,8 @@ function skillHubExtension(pi) {
     });
   }
 
-  if (typeof pi.registerTool === "function") {
-    pi.registerTool({
+  if (registerTool) {
+    registerToolSafely(registerTool, {
       name: "skill_trial",
       label: "Skill trial",
       description:
@@ -466,8 +549,13 @@ function skillHubExtension(pi) {
   pi.on("before_agent_start", async (payload, ctx) => {
     resetTurn(ctx);
     // The agent sidecar holds its own copy of the mode, set once at load. Without
-    // this the setting only takes effect after the extension reloads.
-    await refreshRankerMode(pi);
+    // this the setting only takes effect after the extension reloads. Guarded on
+    // its own: reading a setting must not cost the turn its skill index.
+    try {
+      await refreshRankerMode(pi);
+    } catch (err) {
+      compose.log(`ranker-mode-fail ${err && err.message ? err.message : err}`);
+    }
     try {
       const cfg = readConfigSafe();
       const workspace = (ctx && ctx.cwd) || process.cwd();
@@ -544,7 +632,11 @@ function skillHubExtension(pi) {
       return {
         systemPrompt: currentPrompt ? `${currentPrompt}\n${extraPrompt}` : extraPrompt
       };
-    } catch {
+    } catch (err) {
+      // Never fail the turn — but never fail silently either: this handler is the
+      // only path that injects the skill index, so an error swallowed here is the
+      // plugin looking healthy while injecting nothing.
+      compose.log(`inject-fail ${err && err.message ? err.message : err}`);
       return undefined;
     }
   });
@@ -657,15 +749,5 @@ function skillHubExtension(pi) {
 
 module.exports = skillHubExtension;
 module.exports.default = skillHubExtension;
-
-/** Re-read `skillRanker` from the host; used by the settingsChanged handler. */
-module.exports.refreshRankerMode = async (pi) => {
-  try {
-    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
-      ? await pi.plugin.getSettings()
-      : null;
-    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
-  } catch {
-    rankerModeFromHost = "off";
-  }
-};
+/** Also exposed for main.js's settingsChanged listener. */
+module.exports.refreshRankerMode = refreshRankerMode;

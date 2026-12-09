@@ -263,10 +263,8 @@
     "models.list",
     "agent.extension",
     "agent.complete",
-    "agent.prompt.inject",
     "background.service",
-    "notify",
-    "desktop.control"
+    "notify"
   ],
   "ui": {
     "panel": "renderer/index.html",

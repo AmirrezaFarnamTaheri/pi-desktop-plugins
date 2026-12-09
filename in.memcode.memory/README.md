@@ -6,15 +6,27 @@ user ID or integration attribution is accepted from agent arguments.
 
 ## Setup
 
-Set the credential in the environment that starts PI-Desktop, then restart the
-app:
+Set the key in this plugin's settings: open the plugin's settings sheet in
+PI-Desktop and fill in **Memcode API key** (`memcodeApiKey`).
+
+PI-Desktop has no secret setting type, so the key is stored in clear text in the
+plugin's settings file on disk, where anything that can read the PI-Desktop
+profile can read it. Treat that file as sensitive.
+
+For local development the plugin also accepts the key from the environment that
+starts PI-Desktop. The variable is only read when the setting is empty:
 
 ```bash
 export MEMCODE_API_KEY=your_memcode_api_key
 ```
 
-The plugin never persists this value in PI-Desktop settings. Start with
-`memcode_test_connection`, then explicitly approve memory writes when PI asks.
+That fallback exists for developer runs: the installed app starts plugin code in
+a utility process whose environment is an allow-list that does not include
+`MEMCODE_API_KEY`. With neither source configured, every tool fails before any
+network call and says which two sources it looked at.
+
+Start with `memcode_test_connection`, then explicitly approve memory writes when
+PI asks.
 
 ## Tools
 
@@ -31,7 +43,7 @@ PI-Desktop exposes these under its normal plugin-prefixed tool names.
 
 | Entry point | Data read | Destination | Permission | Confirmation/bounds | Cleanup |
 | --- | --- | --- | --- | --- | --- |
-| All tools | `MEMCODE_API_KEY` and tool arguments | `https://memory.memcode.in` only | `net.fetch` | PI install grant; 20s timeout; 256 KiB response cap; no redirects outside allowlist | No background task or retained token |
+| All tools | `memcodeApiKey` plugin setting (clear text) or `MEMCODE_API_KEY`, and tool arguments | `https://memory.memcode.in` only | `net.fetch` | PI install grant; 20s timeout; post-hoc 256 KiB response cap; no redirects outside allowlist | No background task and no in-memory token cache; the key persists only in the plugin settings file when configured there |
 | Save tool | User-approved text and optional assistant response | `/v2/memory/ingest` | `agent.tool.register`, `net.fetch` | High-risk agent-tool approval; 20,000-character fields | Durable data follows the user's Memcode retention settings |
 | Search/retrieve | Query and bounded numeric options | `/v2/memory/search`, `/v2/memory/retrieve` | `agent.tool.register`, `net.fetch` | Medium-risk tool policy; query and result bounds | No plugin-local cache |
 
@@ -42,7 +54,8 @@ integration attribution server-side.
 
 ## Failure behavior
 
-- Missing or malformed credentials fail before the network call.
+- Missing or malformed credentials (from the plugin setting or `MEMCODE_API_KEY`)
+  fail before the network call and never echo the value.
 - HTTP errors expose only the status (and bounded `Retry-After` for 429), not
   response bodies that could contain sensitive details.
 - Malformed or oversized JSON responses are rejected.
