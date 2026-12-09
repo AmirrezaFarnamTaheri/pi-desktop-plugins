@@ -592,7 +592,8 @@ function keyRow(provider, row, handlers = {}) {
 
 /**
  * One line that says what sync did: this is the answer to "is syncing working?"
- * — when it last ran, how many providers it found, and what it had to skip.
+ * — when it last ran, how many providers it found, what it merged in, and what it
+ * had to skip.
  */
 function describeSync(status) {
   if (!status) return "Not synced from PI-Desktop yet — press Sync.";
@@ -600,12 +601,23 @@ function describeSync(status) {
     `Synced ${formatWhen(status.at)}`,
     `${status.synced} provider${status.synced === 1 ? "" : "s"} from PI-Desktop`,
   ];
+  if (status.modelsMerged > 0) {
+    parts.push(`merged ${status.modelsMerged} model${status.modelsMerged === 1 ? "" : "s"} into existing pools`);
+  }
   if (status.error) parts.push(`error: ${status.error}`);
   if (Array.isArray(status.skipped) && status.skipped.length > 0) {
     parts.push(`skipped ${status.skipped.map((row) => `${row.name} (${row.reason})`).join(", ")}`);
   }
   return parts.join(" · ");
 }
+
+/**
+ * The one thing a sync cannot do: hand the running app a new provider list. A
+ * packaged host reads the manifest at load and drains its runtime provider queue
+ * once at startup, so a provider added mid-session is only selectable after a
+ * reload. Nothing is shown when the change did apply.
+ */
+const RELOAD_NOTICE = "provider list updated — reload PI-Desktop to select the new models";
 
 function render() {
   const host = el("providers");
@@ -632,7 +644,11 @@ function render() {
   el("dataDirLine").textContent = overview.dataDir
     ? `Key files: ${overview.dataDir}`
     : "Key files: (data directory unavailable)";
-  el("syncLine").textContent = describeSync(overview.sync);
+  // One extra line only while the running app is behind the merged list.
+  el("syncLine").textContent =
+    overview.sync && overview.sync.needsReload
+      ? `${RELOAD_NOTICE} · ${describeSync(overview.sync)}`
+      : describeSync(overview.sync);
   if (!overview.probeSupported) {
     setStatus("error", "This PI-Desktop build does not expose net.fetch, so keys cannot be probed.");
   }

@@ -344,9 +344,10 @@ test("a real provider table is read read-only, with presence only", () => {
   const db = new DatabaseSync(dbPath);
   db.exec(
     `CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, vendor_key TEXT, api_style TEXT,
-       enabled INTEGER, owner_plugin_id TEXT, config_json TEXT, base_url TEXT, secret_ref TEXT)`,
+       enabled INTEGER, owner_plugin_id TEXT, config_json TEXT, base_url TEXT, secret_ref TEXT,
+       updated_at TEXT)`,
   );
-  db.prepare(`INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  db.prepare(`INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     VERBOO.id,
     "tokenrouter",
     "custom",
@@ -356,6 +357,7 @@ test("a real provider table is read read-only, with presence only", () => {
     VERBOO.config_json,
     "https://api.tokenrouter.com/v1",
     "secrets://app/tokenrouter",
+    "2026-02-11 09:00:00",
   );
   db.close();
 
@@ -383,4 +385,117 @@ test("only a plugin row that holds a credential counts as connected", () => {
   ];
   const ids = sync.connectedPoolIds(rows);
   assert.deepEqual([...ids], ["openrouter"], "a native provider with a key is not one of our pools");
+});
+
+/* --------------------------------------------- the live NVIDIA case, end to end */
+
+/**
+ * Exactly what was configured on the machine that reported the bug: the app holds
+ * an NVIDIA provider on the endpoint the plugin already declares, with three models
+ * the curated six do not include.
+ */
+const NVIDIA = {
+  id: "a2cf5ddb-1f4e-4b7a-9c31-0d5e6f7a8b90",
+  name: "NVIDIA",
+  vendor_key: "nvidia",
+  api_style: "chat_completions",
+  base_url: "https://integrate.api.nvidia.com/v1",
+  enabled: 1,
+  owner_plugin_id: null,
+  updated_at: "2026-02-11 09:00:00",
+  config_json: JSON.stringify({
+    models: [
+      { id: "moonshotai/kimi-k3.1-pro", contextWindow: 262_144, maxTokens: 16_384 },
+      { id: "z-ai/glm-5.3-flash", contextWindow: 131_072, maxTokens: 8_192 },
+      { id: "thinkingmachines/inkling-2-mini", contextWindow: 131_072, maxTokens: 8_192 },
+    ],
+  }),
+};
+
+test("six curated NVIDIA models plus three from Settings make one nine-model card", () => {
+  const curated = presets.getPreset("nvidia");
+  assert.ok(curated, "the catalogue declares this endpoint");
+  assert.equal(curated.models.length, 6, "the curated set the user could select");
+
+  const entry = sync.entryFromRow(NVIDIA);
+  assert.equal(entry.models.length, 3);
+  const merged = sync.mergeCatalogue([curated], [entry]);
+
+  assert.equal(merged.length, 1, "one card for one endpoint");
+  assert.equal(merged[0].id, "nvidia", "the curated id, so existing keys stay reachable");
+  assert.equal(merged[0].models.length, 9);
+  assert.ok(
+    merged[0].models.some((model) => model.id === "moonshotai/kimi-k3.1-pro"),
+    "the model the user could not select",
+  );
+  assert.deepEqual(
+    merged[0].models.slice(0, 6).map((model) => model.id),
+    curated.models.map((model) => model.id),
+    "curated models first, the app's bindings after them",
+  );
+  assert.equal(sync.countAppOnlyModels([curated], [entry]), 3, "three models came from the merge");
+});
+
+/* --------------------------------------------------- change detection, cheaply */
+
+test("the table fingerprint covers ids, updated_at and model count", () => {
+  const row = { id: "a", updated_at: "t1", config_json: JSON.stringify({ models: [{ id: "m1" }] }) };
+  const fingerprint = sync.providerFingerprint([row], null);
+  assert.match(fingerprint, /^[0-9a-f]{32}$/);
+  assert.equal(sync.providerFingerprint([row], null), fingerprint, "stable for the same table");
+
+  assert.notEqual(
+    sync.providerFingerprint([{ ...row, updated_at: "t2" }], null),
+    fingerprint,
+    "an edited row re-syncs",
+  );
+  assert.notEqual(
+    sync.providerFingerprint([{ ...row, config_json: JSON.stringify({ models: [{ id: "m1" }, { id: "m2" }] }) }], null),
+    fingerprint,
+    "a model added in Settings re-syncs",
+  );
+  assert.notEqual(
+    sync.providerFingerprint([{ ...row, id: "b" }], null),
+    fingerprint,
+    "a new provider re-syncs",
+  );
+
+  const two = [
+    { id: "a", updated_at: "t1", config_json: "{}" },
+    { id: "b", updated_at: "t2", config_json: "{}" },
+  ];
+  assert.equal(
+    sync.providerFingerprint(two, null),
+    sync.providerFingerprint([...two].reverse(), null),
+    "row order is not a change: a SELECT has no order unless asked for one",
+  );
+});
+
+test("syncing an unchanged provider table does no work at all", () => {
+  const plugin = require("../main");
+  const realRead = sync.readAppProviders;
+  const realWrite = builder.writeManifestIfChanged;
+  const rows = [{ ...VERBOO }];
+  let writes = 0;
+  try {
+    sync.readAppProviders = () => ({ rows, error: null });
+    builder.writeManifestIfChanged = () => {
+      writes += 1;
+      return { changed: false, providers: [] };
+    };
+    presets.setSynced([]);
+
+    const first = plugin.__internals.syncProviders({ force: true });
+    assert.equal(writes, 1, "a forced sync rebuilds the catalogue");
+    assert.match(first.fingerprint, /^[0-9a-f]{32}$/);
+
+    const second = plugin.__internals.syncProviders();
+    assert.equal(second.changed, false);
+    assert.equal(second.fingerprint, first.fingerprint);
+    assert.equal(writes, 1, "the unchanged table never reached writeManifestIfChanged");
+  } finally {
+    sync.readAppProviders = realRead;
+    builder.writeManifestIfChanged = realWrite;
+    presets.setSynced([]);
+  }
 });

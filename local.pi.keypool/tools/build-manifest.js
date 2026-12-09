@@ -18,14 +18,14 @@ const path = require("node:path");
 const sync = require("../lib/sync");
 const presets = require("../lib/presets");
 
-const VERSION = "0.3.5";
+const VERSION = "0.3.6";
 
 /**
  * One release note, kept next to the version so a regenerated manifest cannot
  * drop it. Plain text: the manifest is English-only, and this field is prose.
  */
 const CHANGELOG =
-  "0.3.5: A probe result is committed only to the credential it was measured against. Replacing a key's secret clears its cooldown, backoff and quota because those described the old key, but a probe already in flight against the old secret used to land afterwards and write that failure, cooldown and quota onto the new credential, benching a key nobody had probed. `probeOne` now snapshots the key id, a SHA-256 digest of the secret and the cooldown/backoff level before the request, and discards the result when the key is gone or its secret changed; the discard is reported on the result (`applied: false`, a `discarded` reason), counted, and logged. What a committed result writes onto a key is unchanged. Also: an unreadable pool file no longer disables the pool. lib/storage.js quarantines it to `<name>.corrupt-<timestamp>`, recovers from `<name>.bak` when there is one, and otherwise starts from an empty document, reporting which path it took; every save keeps one `.bak` of the file it replaces. The atomic replace is retried up to 5 times at about 50 ms when Windows reports EPERM, EACCES or EBUSY — an indexer or antivirus holding the file open is the usual cause — then fails with the original error, and a successful write fsyncs the file and, where the platform allows it, the containing directory.";
+  "0.3.6: The pool now follows the app's provider table while the plugin is running, not only at load. A provider configured in Settings after the plugin had started never reached the catalogue: its models were missing from the pool card for that endpoint and its own card never appeared, because `syncProviders` ran from `onLoad` alone and a packaged host re-reads a plugin manifest only on (re)load. A sync now compares a cheap fingerprint of the provider table (provider ids, `updated_at` and each row's model count, hashed) and returns the previous result with `changed: false` without touching any file when nothing moved. It runs from `onLoad`, from the panel's overview poll and from a timer (about 15 s while a panel is open, 60 s otherwise; the timer is cleared on unload). The merged catalogue is also declared to the running host through `pi.provider.register(name, declaration)` — positional, guarded with a `typeof` check on `pi.provider.register` and wrapped per call in try/catch — once per provider at load, where the host drains its pending declarations; the manifest write stays as the fallback and as what a restart reads. The sync result carries `fingerprint`, `modelsMerged`, `registered`, `registerErrors` and `needsReload`, and the panel adds one line, provider list updated — reload PI-Desktop to select the new models, only while the running host is still on the list it read at startup — which is every mid-session change, since a new list cannot be handed to a host already running.";
 
 const AGENT_TOOLS = [
   {

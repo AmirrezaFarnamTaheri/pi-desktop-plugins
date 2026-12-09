@@ -453,11 +453,30 @@ function appProviderDbPath() {
  * Mirror the providers configured in PI-Desktop into the pool catalogue.
  *
  * This is what makes a hand-added custom provider poolable with no code change:
- * sync rebuilds the manifest's provider block, the host's dev watcher reloads
- * the plugin from it, and the new provider appears in Settings and in the dock.
- * The write is skipped when the block is unchanged, so this cannot loop.
+ * sync rebuilds the manifest's provider block from the app's own provider table
+ * (custom endpoints and their model bindings included) and merges the app's
+ * models into the curated card for the same endpoint.
+ *
+ * It runs more than once per session on purpose — a provider added in Settings
+ * while the plugin is already running is otherwise invisible until a restart. It
+ * is cheap because the table's fingerprint is compared first: when nothing moved,
+ * no catalogue is rebuilt and nothing is written.
  */
 let lastSync = null;
+/** Fingerprint of the provider table the current catalogue was built from. */
+let lastSyncFingerprint = null;
+
+/**
+ * The provider list the currently running host knows about, as JSON.
+ *
+ * A packaged host reads a plugin manifest once, at load, and drains the runtime
+ * provider queue once, during startup. Whatever it learned then is what its
+ * Settings list shows; a later sync can only prepare the *next* load, so the
+ * panel has to be able to say that (`needsReload`).
+ */
+let hostDeclarations = null;
+/** The last declaration attempt: what the host was told, or why it was not. */
+let lastRegistration = { available: false, registered: 0, errors: [] };
 
 /**
  * Pool ids the host currently holds a credential for, or null when that cannot be
@@ -482,7 +501,100 @@ function connectionState() {
   return connectedPools;
 }
 
-function syncProviders() {
+/** Where the manifest lives: overridable so a test never writes the shipped file. */
+function manifestDir() {
+  const override = process.env.PI_KEYPOOL_MANIFEST_DIR;
+  return override && override.trim() ? override.trim() : __dirname;
+}
+
+/** A declaration list as text, for "is this the list the host holds?" comparisons. */
+function declarationText(declarations) {
+  try {
+    return JSON.stringify(Array.isArray(declarations) ? declarations : []);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Tell the running host which pools this plugin provides.
+ *
+ * The host API is positional — `pi.provider.register(name, config, extensionPath?)`
+ * — and it queues the declaration for the startup path, which drains the queue
+ * once and clears it. That is why this belongs in `onLoad`: called later it is
+ * accepted and ignored, so anything that changes mid-session still needs a reload.
+ * A build without the API gets no call at all, and `available: false` says so.
+ *
+ * @returns {{available: boolean, registered: number, errors: Array<{id: string, error: string}>}}
+ */
+function declareToHost(declarations) {
+  const api = hostPi();
+  const provider = api && api.provider;
+  if (!provider || typeof provider.register !== "function") {
+    return { available: false, registered: 0, errors: [] };
+  }
+  let registered = 0;
+  const errors = [];
+  for (const declaration of Array.isArray(declarations) ? declarations : []) {
+    try {
+      // Positional: the provider name first, then the object the manifest declares.
+      const pending = provider.register(declaration.id, declaration);
+      if (pending && typeof pending.then === "function") {
+        // A host that answers with a promise counted the call; a rejection cannot be
+        // awaited from here, so it is logged rather than claimed as a success.
+        pending.catch((cause) =>
+          log("warn", `could not declare ${declaration.id}: ${cause && cause.message}`),
+        );
+      }
+      registered += 1;
+    } catch (error) {
+      errors.push({
+        id: declaration.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { available: true, registered, errors };
+}
+
+/**
+ * Declare the merged catalogue once per load, then record what the host holds.
+ *
+ * `needsReload` answers exactly one question: is the list the running host has the
+ * list this catalogue describes? Declaring it here makes that true; every later
+ * change makes it false again until the host reloads and reads the manifest.
+ */
+function declareAtLoad() {
+  const declarations = presets.manifestProviders();
+  const text = declarationText(declarations);
+  const result = declareToHost(declarations);
+  lastRegistration = result;
+  if (result.available && result.errors.length === 0) hostDeclarations = text;
+  if (lastSync) {
+    lastSync.registered = result.registered;
+    lastSync.registerErrors = result.errors;
+    lastSync.needsReload = text !== hostDeclarations;
+  }
+  if (!result.available) {
+    log("info", "no provider registration API in this build: the pool list is what manifest.json declares at load");
+  } else if (result.errors.length > 0) {
+    log(
+      "warn",
+      `declared ${result.registered}/${declarations.length} pools, ${result.errors[0].id} was refused: ${result.errors[0].error}`,
+    );
+  }
+  return result;
+}
+/**
+ * Rebuild the catalogue from the app's provider table.
+ *
+ * `options.force` skips the fingerprint check (the manual Sync action). Without it,
+ * an unchanged table returns the previous result with `changed: false` and does no
+ * work at all — no catalogue rebuild, no manifest read, no write — which is what
+ * makes it safe to call from every panel poll and from a timer.
+ */
+function syncProviders(options = {}) {
+  const force = Boolean(options && options.force);
   // Tests and offline runs opt out: sync reads the real provider table.
   if (process.env.PI_KEYPOOL_DISABLE_SYNC === "1") {
     lastSync = {
@@ -493,10 +605,33 @@ function syncProviders() {
       adopted: 0,
       skipped: [],
       error: "sync disabled",
+      fingerprint: lastSyncFingerprint,
+      modelsMerged: 0,
+      registered: lastRegistration.registered,
+      registerErrors: lastRegistration.errors.slice(),
+      needsReload: Boolean(lastSync && lastSync.needsReload),
     };
     return lastSync;
   }
+
   const { rows, error } = syncLib.readAppProviders(appProviderDbPath());
+  const fingerprint = syncLib.providerFingerprint(rows, error);
+  if (!force && lastSync && fingerprint === lastSyncFingerprint) {
+    // The table has not moved since this catalogue was built from it.
+    return { ...lastSync, changed: false };
+  }
+  if (error && lastSync && !lastSync.error) {
+    // A failed read is not a provider-list change: rebuilding from an empty table
+    // would rewrite the manifest with the curated-only set and flip every card each
+    // time the database is locked. Keep the catalogue and report the error.
+    return { ...lastSync, changed: false, error };
+  }
+  // What the running host holds is the manifest it read *before* this sync, so
+  // that is captured before the write; only the load-time pass ever sees it.
+  if (hostDeclarations === null) {
+    hostDeclarations = declarationText(manifestBuilder.readManifestProviders(manifestDir()) || []);
+  }
+
   // Reuse the rows already in hand rather than reading the table twice.
   connectedPools = error ? null : syncLib.connectedPoolIds(rows);
   connectedPoolsAt = Date.now();
@@ -510,12 +645,14 @@ function syncProviders() {
   // already under that id would be stranded. Rescue them before anything reads the
   // catalogue (the panel, the dock and the credential hook all come after this).
   const adopted = adoptReplacedPools();
-  let written = { changed: false };
+  let written = { changed: false, providers: null };
   try {
-    written = manifestBuilder.writeManifestIfChanged(__dirname);
+    written = manifestBuilder.writeManifestIfChanged(manifestDir());
   } catch (cause) {
     log("warn", `could not rewrite the manifest: ${cause && cause.message}`);
   }
+  lastSyncFingerprint = fingerprint;
+  const declarations = written.providers || presets.manifestProviders();
   lastSync = {
     at: Date.now(),
     synced: entries.length,
@@ -526,8 +663,66 @@ function syncProviders() {
     // This plugin's own provider rows are not interesting to skip-report.
     skipped: syncLib.skippedRows(rows.filter((row) => !row || !row.owner_plugin_id)),
     error: error || null,
+    // What this catalogue was built from, so the next pass can skip the work.
+    fingerprint,
+    // Model ids the app's rows added to a card that already existed: the live case
+    // is six curated NVIDIA models plus three bound in Settings, on one card.
+    modelsMerged: syncLib.countAppOnlyModels(presets.CURATED, entries),
+    registered: lastRegistration.registered,
+    registerErrors: lastRegistration.errors.slice(),
+    // The running host cannot be handed a new list, so a change here is only
+    // visible to its Settings list after a reload.
+    needsReload: declarationText(declarations) !== hostDeclarations,
   };
   return lastSync;
+}
+
+/* --------------------------------------------------------------- sync cadence */
+
+/**
+ * Re-sync on a timer, in the same shape as the probe timer.
+ *
+ * The panel's own poll also syncs, and that is the cheap path: the fingerprint
+ * short-circuits it. This tick covers the time when no panel is open, so a
+ * provider added in Settings still reaches the manifest before the next restart.
+ */
+const SYNC_TICK_MS = 5_000;
+const SYNC_INTERVAL_PANEL_MS = 15_000;
+const SYNC_INTERVAL_IDLE_MS = 60_000;
+/** How recently a panel call must have arrived for the fast cadence to apply. */
+const PANEL_OPEN_WINDOW_MS = 30_000;
+
+let syncTimer = null;
+let syncCheckedAt = 0;
+let panelSeenAt = 0;
+
+/** The panel (or the dock) has called in recently, so it is on screen. */
+function panelIsOpen() {
+  return panelSeenAt > 0 && Date.now() - panelSeenAt <= PANEL_OPEN_WINDOW_MS;
+}
+
+function syncTick() {
+  const interval = panelIsOpen() ? SYNC_INTERVAL_PANEL_MS : SYNC_INTERVAL_IDLE_MS;
+  const now = Date.now();
+  if (now - syncCheckedAt < interval) return;
+  syncCheckedAt = now;
+  try {
+    syncProviders();
+  } catch (error) {
+    log("warn", `provider sync failed: ${error && error.message}`);
+  }
+}
+
+function startSyncTimer() {
+  if (syncTimer || typeof setInterval !== "function") return;
+  syncTimer = setInterval(syncTick, SYNC_TICK_MS);
+  if (syncTimer && typeof syncTimer.unref === "function") syncTimer.unref();
+}
+
+function stopSyncTimer() {
+  if (!syncTimer) return;
+  clearInterval(syncTimer);
+  syncTimer = null;
 }
 
 /**
@@ -640,6 +835,14 @@ function adoptReplacedPools() {
 }
 
 function overview() {
+  // A panel poll re-syncs first: the fingerprint makes that one read-only SELECT
+  // when nothing changed, and it is the only way a provider added in Settings
+  // reaches the catalogue of a plugin that is already running.
+  try {
+    syncProviders();
+  } catch (error) {
+    log("warn", `provider sync failed: ${error && error.message}`);
+  }
   const now = Date.now();
   // `null` when the provider table cannot be read: unknown, not "not connected".
   const connections = connectionState();
@@ -737,15 +940,17 @@ function addKeyBatch(providerId, text, options = {}) {
 }
 
 async function onPanelInvoke(channel, payload = {}) {
+  // Any panel or dock call counts as "on screen": it also sets the sync cadence.
+  panelSeenAt = Date.now();
   try {
     switch (channel) {
       case "keypool.overview":
         return { ok: true, data: overview() };
 
       case "keypool.sync": {
-        // Also the escape hatch when a provider was added while the plugin was
-        // already running: sync, then the dev watcher reloads the manifest.
-        const result = syncProviders();
+        // The manual escape hatch. It forces the work even when the fingerprint
+        // says nothing moved, so pressing Sync is never a no-op.
+        const result = syncProviders({ force: true });
         return {
           ok: true,
           data: {
@@ -1032,12 +1237,29 @@ function toolManage(args) {
 
 async function onLoad(ctx) {
   await initStore();
+  // Each startup, the running host's provider list is the manifest it read before
+  // this plugin loaded, and its pending provider queue is drained during startup.
+  // So this pass is the only one that can both see the old list and declare the new
+  // one: reset what we think the host knows, then declare it below.
+  hostDeclarations = null;
+  lastRegistration = { available: false, registered: 0, errors: [] };
   // Learn which endpoints this install uses before anything else can ask for one.
+  let synced = null;
   try {
-    const synced = syncProviders();
-    log("info", `catalogue: ${presets.PRESETS.length} pool(s), ${synced.synced} synced from the app${synced.changed ? ", manifest rewritten" : ""}`);
+    synced = syncProviders({ force: true });
   } catch (error) {
     log("warn", `provider sync failed: ${error && error.message}`);
+  }
+  // Applying the merged catalogue without a restart, where the host allows it. A
+  // failed or missing API is not fatal: the manifest write above is the fallback,
+  // and `needsReload` says whether the running host is still on the old list.
+  try {
+    declareAtLoad();
+  } catch (error) {
+    log("warn", `could not declare the pool providers: ${error && error.message}`);
+  }
+  if (synced) {
+    log("info", `catalogue: ${presets.PRESETS.length} pool(s), ${synced.synced} synced from the app${synced.changed ? ", manifest rewritten" : ""}`);
   }
   const api = hostPi() || (ctx && ctx.commands ? ctx : null);
 
@@ -1111,6 +1333,7 @@ async function onLoad(ctx) {
     }
   }
 
+  startSyncTimer();
   if (!autoProbeTimer && typeof setInterval === "function") {
     autoProbeTimer = setInterval(() => {
       void autoProbeTick();
@@ -1123,6 +1346,7 @@ async function onLoad(ctx) {
 }
 
 async function onUnload() {
+  stopSyncTimer();
   if (autoProbeTimer) {
     clearInterval(autoProbeTimer);
     autoProbeTimer = null;
@@ -1193,6 +1417,8 @@ module.exports = {
     probeOne,
     autoProbeTick,
     addKeyBatch,
+    syncProviders,
+    declareAtLoad,
     adoptReplacedPools,
     // Read-only handle on the discard counters: "the probe ran" and "the probe
     // changed the pool" are different facts, and only the second is worth alerting on.

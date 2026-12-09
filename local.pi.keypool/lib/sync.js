@@ -19,6 +19,7 @@
  * feeding them back in would make the catalogue grow on every sync.
  */
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 
 const OWNER_PLUGIN_ID = "local.pi.keypool";
@@ -156,6 +157,7 @@ function readAppProviders(dbPath) {
       const rows = db
         .prepare(
           `SELECT id, name, vendor_key, api_style, enabled, owner_plugin_id, config_json, base_url,
+                  updated_at,
                   (CASE WHEN secret_ref IS NULL OR secret_ref = '' THEN 0 ELSE 1 END) AS has_secret
              FROM providers`,
         )
@@ -305,6 +307,91 @@ function skippedRows(rows) {
   return out;
 }
 
+/* ------------------------------------------------------------- change check */
+
+/**
+ * How many models one app row binds, unparsed and uncapped.
+ *
+ * The fingerprint needs the *table's* shape, not the pool's transformed view, so
+ * this reads `config_json` directly instead of going through `modelsForRow`
+ * (which drops unusable ids and caps the list at MAX_SYNCED_MODELS).
+ */
+function rowModelCount(row) {
+  try {
+    const parsed = JSON.parse(String((row && row.config_json) || "{}"));
+    return Array.isArray(parsed && parsed.models) ? parsed.models.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * A cheap fingerprint of the app's provider table: provider ids, their
+ * `updated_at` and how many models each row binds, hashed.
+ *
+ * This is what lets a sync run often — from every panel poll and on a timer —
+ * without rewriting the manifest: when the fingerprint is unchanged the whole
+ * sync is skipped, so nothing touches the disk. A read error is part of the
+ * fingerprint, so a table that becomes readable again re-syncs on the next pass.
+ *
+ * @param {Array<object>} rows rows from `readAppProviders`
+ * @param {string|null} [error] the error that read reported, if any
+ * @returns {string} hex digest
+ */
+function providerFingerprint(rows, error) {
+  const parts = (Array.isArray(rows) ? rows : [])
+    .map((row) => [
+      String((row && row.id) || ""),
+      String((row && row.updated_at) ?? ""),
+      rowModelCount(row),
+    ])
+    // Row order is not part of the table's meaning: an unordered SELECT must not
+    // look like a change.
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ error: error ? String(error) : "", rows: parts }))
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * How many model ids the app's rows contribute beyond the curated list for the
+ * same endpoint — "what the merge added", for the panel's sync report.
+ *
+ * Curated model ids first is the merge's own rule (`mergeCatalogue`), so this is
+ * the count of ids that would disappear again if the app row went away.
+ */
+function countAppOnlyModels(curated, entries) {
+  const curatedByUrl = new Map();
+  for (const entry of Array.isArray(curated) ? curated : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (!key) continue;
+    if (!curatedByUrl.has(key)) curatedByUrl.set(key, new Set());
+    for (const model of Array.isArray(entry.models) ? entry.models : []) {
+      const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+      if (id) curatedByUrl.get(key).add(id);
+    }
+  }
+
+  let count = 0;
+  const seen = new Set();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    // The merge keeps one card per endpoint, so only the first row counts.
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const known = curatedByUrl.get(key);
+    for (const model of Array.isArray(entry.models) ? entry.models : []) {
+      const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+      if (id && !(known && known.has(id))) count += 1;
+    }
+  }
+  return count;
+}
+
 module.exports = {
   OWNER_PLUGIN_ID,
   MAX_SYNCED_MODELS,
@@ -315,6 +402,9 @@ module.exports = {
   skipReason,
   skippedRows,
   readAppProviders,
+  providerFingerprint,
+  rowModelCount,
+  countAppOnlyModels,
   connectedPoolIds,
   mergeCatalogue,
   mergeModels,

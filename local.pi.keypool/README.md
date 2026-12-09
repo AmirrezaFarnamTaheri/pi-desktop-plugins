@@ -213,19 +213,48 @@ Requests, tokens and reset windows, in whichever spelling the vendor uses:
 A zero remainder with a known reset time benches the key until then. A zero
 remainder with no reset time is shown but not acted on — it is not actionable.
 
+## When your provider list changes
+
+Sync follows the app's own provider table, so the pool always describes the
+providers you actually configured. The table is re-checked cheaply: a fingerprint
+of provider ids, `updated_at` and each row's model count is hashed, and while it
+matches, a sync returns immediately without reading or writing the manifest. That
+is why it can run at load, from the panel's overview poll and on a timer (about
+15 s while a panel is open, otherwise 60 s) without costing anything.
+
+Adding a provider on an endpoint the pool already declares does not create a
+second card: its models are merged into the existing one, curated ids first. The
+live NVIDIA case is six curated models plus three bound in Settings on one card of
+nine — which is what makes a model you configured selectable at all.
+
+Applying the merged list needs the host's help, and the help is limited. Where the
+build exposes `pi.provider.register`, the plugin declares the merged catalogue at
+load — one positional call per provider, behind a guard, so a build without the
+API simply skips it — which applies the list even when the manifest write failed
+or `manifest.json` is read-only. It is a *load-time* declaration, though: a host
+that is already running cannot be handed a new list. So a provider added
+mid-session is written to `manifest.json` immediately and becomes selectable after
+a reload, and the panel says exactly that — "provider list updated — reload
+PI-Desktop to select the new models" — only while the running app is still on the
+list it read. Nothing is shown when the change applied at load.
+
 ## Which providers get a pool
 
 **Every provider you configured in PI-Desktop — including custom ones.** The pool
 no longer relies on a fixed list:
 
-1. At load, and whenever you press **Sync** (or call `keypool.sync`), the plugin
-   reads the app's provider table — `~/.pi-desktop/pi.sqlite`, `providers`,
-   **read-only, one SELECT**, and never the `secret_ref` column.
+1. The plugin reads the app's provider table — `~/.pi-desktop/pi.sqlite`,
+   `providers`, **read-only, one SELECT**, and never the `secret_ref` column. It
+   does that at load, from the panel's overview poll, on a timer, and whenever you
+   press **Sync** (or call `keypool.sync`).
 2. Each usable row becomes a pool: `name + " key pool"`, its `base_url`, its
    `api_style`, and the model ids you already have persisted for it.
-3. The manifest's provider block is rebuilt from that list, and the host's dev
-   watcher reloads the plugin from the new file. Add a provider in Settings with
-   any base URL and it gets a pool card without touching this source tree.
+3. The manifest's provider block is rebuilt from that list whenever it changed,
+   and the merged catalogue is declared to the host at load where the build
+   exposes `pi.provider.register`. Add a provider in Settings with any base URL
+   and it gets a pool card without touching this source tree — see [When your
+   provider list changes](#when-your-provider-list-changes) for what takes effect
+   without a reload.
 
 **The card id never moves.** For an endpoint the catalogue knows, the card keeps
 the endpoint-derived id (`openrouter`, `openai`, …) whichever side of the app the
