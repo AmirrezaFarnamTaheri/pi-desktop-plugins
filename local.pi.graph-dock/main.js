@@ -635,9 +635,10 @@ async function contextPackOnce(args, context) {
   for (const requestedPath of requested) {
     if (cancelled()) return { ok: false, error: "Context pack cancelled." };
     if (expired()) { skip(requestedPath, "processing deadline"); continue; }
-    if (requestedPath.length > 4096 || path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative and at most 4096 characters: " + requestedPath.slice(0, 200) };
+    if (requestedPath.length > 4096) return { ok: false, error: "Path must be at most 4096 characters." };
     const absolute = insideWorkspace(root, requestedPath);
     if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    if (path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative." };
     if (sensitiveContextPath(path.relative(root, absolute))) {
       skip(requestedPath, "sensitive path");
       continue;

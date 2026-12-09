@@ -79,7 +79,10 @@ function ensureDir(dir) {
 
 function readJson(file, fallback) {
   try {
-    return JSON.parse(readText(file, MAX_PROFILE_BYTES));
+    const text = readText(file, MAX_PROFILE_BYTES);
+    if (text === null) return fallback;
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
   } catch {
     return fallback;
   }
