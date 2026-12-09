@@ -81,9 +81,12 @@ function walk(root, limit, diagnostics) {
     for (const entry of entries) {
       if (files.length >= limit) break;
       const full = path.join(dir, entry.name);
+      // Known implementation directories are outside the ordinary graph scope.
+      // Do not confuse their expected exclusion with missing in-scope evidence.
+      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
       if (sensitiveContextPath(path.relative(root, full))) { diagnostics.pathSkipped++; continue; }
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+        if (entry.name.startsWith(".")) continue;
         if (depth >= MAX_DEPTH) { diagnostics.depthSkipped++; continue; }
         dirs.push({ dir: full, depth: depth + 1 });
         continue;

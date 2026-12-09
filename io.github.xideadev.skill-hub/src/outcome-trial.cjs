@@ -94,7 +94,7 @@ function evaluate(input) {
   const plan = rebuilt.plan;
   if (!Array.isArray(input.observations) || input.observations.length !== plan.cases.length * 2) return invalid("Exactly two observations for every planned task are required.");
   const byId = new Map(plan.cases.map(item => [item.id, item]));
-  const observed = new Map();
+  const observed = new Map(), evidenceDigests = new Set();
   for (const row of input.observations) {
     const item = row && byId.get(row.caseId);
     if (!item || !["incumbent", "candidate"].includes(row.arm) || row.taskDigest !== item.taskDigest ||
@@ -103,6 +103,8 @@ function evaluate(input) {
         !finiteRange(row.costUsd, 0, 1000000) || !finiteRange(row.latencyMs, 0, 604800000)) return invalid("Invalid observation or observation does not match the planned task and skill version.");
     const key = row.caseId + ":" + row.arm;
     if (observed.has(key)) return invalid("Duplicate observation for a task arm.");
+    if (evidenceDigests.has(row.evidenceDigest)) return invalid("Evidence digest reused across task arms; independent run evidence is required.");
+    evidenceDigests.add(row.evidenceDigest);
     observed.set(key, row);
   }
   const trainPairs = [], heldPairs = [];

@@ -28,7 +28,7 @@ const DEFAULT_MODE = "observe";
 /** Stores whose contents are credentials, whatever the verb that reads them. */
 const CREDENTIAL_PATHS = [
   /(?:^|[\\/\s'"])\.env(?:\.[\w.-]+)?(?=$|[\\/\s'"])/i,
-  /(?:^|[\\/\s'"])(?:\.netrc|\.pypirc|\.aws|\.docker|\.gnupg|\.kube|secrets?|credentials(?:\.[\w.-]+)?)(?=$|[\\/\s'"])/i,
+  /(?:^|[\\/\s'"])(?:\.netrc|\.pypirc|\.aws|\.docker|\.gnupg|\.kube|(?:secrets?|credentials)(?:\.[\w.-]+)?)(?=$|[\\/\s'"])/i,
   /(?:^|[\\/\s'"])[\w.-]+\.(?:pem|p12|pfx|key|kdbx)(?=$|[\\/\s'"])/i,
   /(?:^|[\\/\s'"])(?:~|\$HOME|\$env:USERPROFILE)?[\\/]?\.ssh(?:[\\/]|\s|$)/i,
   /\.aws[\\/]credentials/i,
@@ -114,7 +114,9 @@ function decide(command, options) {
   trace.record("classify", assessment.decision, assessment.reasons.join("; "));
 
   const store = credentialRead(command);
-  const reads = store !== null && (usesReadVerb(command) || assessment.decision !== "allow");
+  // A classifier cannot prove that a command mentioning a protected path only
+  // accesses harmless metadata. Treat explicit protected paths conservatively.
+  const reads = store !== null;
   trace.record("credential", store ? "found" : "none", store || "");
 
   const base = { mode, decision: assessment.decision, credential: store, leaves: assessment.leaves };
