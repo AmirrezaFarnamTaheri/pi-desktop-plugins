@@ -129,6 +129,13 @@ function settingsToken(settings, vendorId) {
 
 
 function num(value) {
+  // `Number(null)` and `Number("")` are both 0, so an absent value would be
+  // published as a real zero: a window with no usage shows "0 % used /
+  // 100 % remaining", a missing reset reads as "resets now", an unknown
+  // duration becomes 0 minutes. Absent must stay absent and reach the callers
+  // as `null`, so each one can decide what "unknown" means.
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" && !value.trim()) return null;
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) ? n : null;
 }
@@ -165,6 +172,37 @@ async function readJsonFile(file) {
 
 function hasFetch() {
   return typeof pi?.net?.fetch === "function";
+}
+
+/**
+ * The host refuses a request whose host is not in `manifest.net.domains`, and
+ * that refusal reaches us as a thrown `net.fetch` error. Reporting it as a
+ * generic network failure sends the user hunting for an offline problem instead
+ * of fixing the source URL, so the host's own code/message decides the wording.
+ */
+const ALLOWLIST_HINT =
+  /domain|host not|allow-?list|not allowed|not permitted|permission|eacces|eperm|白名单|域名|权限/i;
+
+function hostOf(url) {
+  try {
+    return new URL(String(url)).host || null;
+  } catch {
+    return null;
+  }
+}
+
+function fetchError(url, cause) {
+  const detail = `${cause?.code ?? ""} ${cause?.message ?? ""}`.trim();
+  if (ALLOWLIST_HINT.test(detail)) {
+    const host = hostOf(url);
+    return Object.assign(
+      new Error(
+        `自定义来源${host ? ` ${host}` : ""}不在本插件的网络白名单内，请改用 manifest.json（net.domains）里声明过的域名`,
+      ),
+      { code: "DOMAIN_NOT_ALLOWED", host },
+    );
+  }
+  return Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
 }
 
 async function httpJson(url, headers, init) {
@@ -210,8 +248,8 @@ async function httpJson(url, headers, init) {
     let response;
     try {
       response = await pi.net.fetch(request);
-    } catch {
-      throw Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
+    } catch (cause) {
+      throw fetchError(request.url, cause);
     }
     let retryAt;
     const hint = retryAfterMs(response.headers, Date.now());
@@ -278,7 +316,46 @@ const PERIOD_LABEL_KEY = {
   other: "window.other",
 };
 
+/**
+ * Period names accepted from a user setting. The panel has a label for each
+ * canonical value; the aliases are what people (and the manifest used to) write
+ * by hand, so `weekly`/`monthly` must land on `week`/`month` instead of falling
+ * through to `other`.
+ */
+const PERIOD_ALIASES = {
+  session: "session",
+  day: "day",
+  week: "week",
+  month: "month",
+  credit: "credit",
+  other: "other",
+  hourly: "session",
+  "5h": "session",
+  "5-hour": "session",
+  "5 hour": "session",
+  daily: "day",
+  "24h": "day",
+  "24-hour": "day",
+  weekly: "week",
+  "7d": "week",
+  "7-day": "week",
+  "7 day": "week",
+  monthly: "month",
+  "30d": "month",
+  "30-day": "month",
+};
+
+function normalizePeriod(value) {
+  if (typeof value !== "string") return null;
+  const key = value.trim().toLowerCase();
+  if (!key) return null;
+  return PERIOD_ALIASES[key] ?? null;
+}
+
 function windowFrom({ period, labelKey, windowMinutes, usedPercent, resetsAt, used, limit, unit }) {
+  // A window that reports no usage value stays unknown. `windowFrom` returns
+  // null so the caller drops it, instead of publishing 0 % used / 100 %
+  // remaining for an account that answered with nothing.
   const usedPct = clampPercent(usedPercent);
   if (usedPct === null) return null;
   const shape = {
@@ -286,7 +363,9 @@ function windowFrom({ period, labelKey, windowMinutes, usedPercent, resetsAt, us
     labelKey: labelKey ?? PERIOD_LABEL_KEY[period] ?? PERIOD_LABEL_KEY.other,
     windowMinutes: num(windowMinutes),
     usedPercent: round1(usedPct),
-    remainingPercent: round1(100 - usedPct),
+    // The complement is derived from the rounded value so the pair can never sum
+    // above 100 (0.05 % used rounds to 0.1 and must leave 99.9, not 100).
+    remainingPercent: round1(100 - round1(usedPct)),
     resetsAt: isoOrNull(resetsAt),
   };
   const usedNum = num(used);
@@ -374,7 +453,10 @@ function openAiWindows(data) {
 }
 
 function resetRelativeToNow(seconds) {
-  return Date.now() + num(seconds) * 1000;
+  // `null * 1000` is 0, which turned a missing reset into "resets now" — and an
+  // account whose reset already passed is never recommended again.
+  const n = num(seconds);
+  return n === null ? null : Date.now() + n * 1000;
 }
 
 function dedupeWindows(windows) {
@@ -456,7 +538,9 @@ const REMAINING_FIELDS = ["percent_remaining", "percentRemaining", "remaining_pe
 /**
  */
 function minutesFrom(source, field) {
-  if (field) return num(source[field]);
+  // A field mapped by the user resolves dotted paths exactly like `path` and
+  // `remainingField` do; reading `source[field]` dropped `quota.windowMinutes`.
+  if (field) return num(pickPath(source, field));
   const minutes = num(source.window_minutes ?? source.windowMinutes);
   if (minutes !== null) return minutes;
   const seconds = num(source.limit_window_seconds ?? source.window_seconds);
@@ -562,21 +646,39 @@ function mappedWindows(data, specs) {
     const node = pickPath(data, spec.path);
     if (node == null) continue;
     const items = Array.isArray(node) ? node : [node];
-    for (const item of items) {
+    // The window key is semantic — the mapped path plus the item's position
+    // inside that path — instead of a global running count, so adding or
+    // removing a window in an earlier spec no longer renames every later one.
+    const fieldSelector = [
+      spec.usedField,
+      spec.remainingField,
+      spec.usedCountField,
+      spec.limitField,
+      spec.minutesField,
+      spec.resetField,
+    ]
+      .filter((field) => typeof field === "string" && field.trim())
+      .map((field) => field.trim())
+      .join(",");
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
       if (!item || typeof item !== "object") continue;
       const minutes = minutesFrom(item, spec.minutesField);
       const period =
-        (typeof spec.period === "string" && PERIOD_LABEL_KEY[spec.period] ? spec.period : null) ??
-        (minutes !== null ? periodFromMinutes(minutes) : "other");
+        normalizePeriod(spec.period) ?? (minutes !== null ? periodFromMinutes(minutes) : "other");
       const resetField = spec.resetField ?? "reset_at";
-      const resetRaw = item[resetField];
+      // `resetRelativeToNow` returns null for a missing value, so an absent reset
+      // stays absent instead of being published as "resets now".
+      const resetRaw = pickPath(item, resetField);
       const resetsAt = /seconds|_in_|_after_/.test(resetField) ? resetRelativeToNow(resetRaw) : resetRaw;
       // A quota may be published as what is *left* rather than what was used.
       // Antigravity's language server reports remainingFraction, so reading it as
       // "used" would render the card exactly backwards.
       const remainingRaw = spec.remainingField ? pickPath(item, spec.remainingField) : undefined;
-      let usedPercent = item[spec.usedField ?? "used_percent"];
-      // `num(null)` is 0, so a missing field must be excluded before the numeric test.
+      // Every field resolves dotted paths, like `path` and `remainingField`
+      // already did; reading `item[field]` dropped `quota.used_percent`.
+      let usedPercent = pickPath(item, spec.usedField ?? "used_percent");
+      // A missing field is unknown, not 0 % used: exclude it before the numeric test.
       if (usedPercent == null && remainingRaw != null && num(remainingRaw) !== null) {
         const scale = num(spec.remainingScale) ?? 1;
         usedPercent = (1 - num(remainingRaw) / scale) * 100;
@@ -587,12 +689,12 @@ function mappedWindows(data, specs) {
         windowMinutes: minutes,
         usedPercent,
         resetsAt,
-        used: item[spec.usedCountField ?? "used"] ?? null,
-        limit: item[spec.limitField ?? "limit"] ?? null,
+        used: pickPath(item, spec.usedCountField ?? "used"),
+        limit: pickPath(item, spec.limitField ?? "limit"),
         unit: spec.unit ?? null,
       });
       if (built) {
-        built.key = `${spec.path || "root"}-${out.length}`;
+        built.key = `${spec.path || "root"}#${index}${fieldSelector ? `|${fieldSelector}` : ""}`;
         if (typeof spec.label === "string" && spec.label.trim()) built.customLabel = spec.label.trim();
         out.push(built);
       }
@@ -972,10 +1074,11 @@ function manualAccounts(rawAccounts) {
     const rawWindows = Array.isArray(entry.windows) ? entry.windows : [];
     for (const item of rawWindows) {
       if (!item || typeof item !== "object") continue;
+      // `period: "weekly"` / `"monthly"` are accepted as aliases of `week` /
+      // `month`; an unrecognised value falls back to the duration, then `other`.
       const period =
-        typeof item.period === "string" && PERIOD_LABEL_KEY[item.period]
-          ? item.period
-          : periodFromMinutes(item.windowMinutes ?? num(item.minutes));
+        normalizePeriod(item.period) ??
+        periodFromMinutes(item.windowMinutes ?? num(item.minutes));
       let usedPercent = item.usedPercent ?? item.used_percent ?? null;
       const usedNum = num(item.used);
       const limitNum = num(item.limit);
@@ -1262,4 +1365,25 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric, refreshPlanFor };
+module.exports = {
+  onLoad,
+  onUnload,
+  onPanelInvoke,
+  collectGeneric,
+  refreshPlanFor,
+  // Exposed for the tests: the mapping layer is where "unknown" used to turn
+  // into a concrete number, so it has to be reachable without a host.
+  num,
+  clampPercent,
+  windowFrom,
+  resetRelativeToNow,
+  normalizePeriod,
+  minutesFrom,
+  pickPath,
+  mappedWindows,
+  autoWindows,
+  manualAccounts,
+  anthropicWindows,
+  openAiWindows,
+  fetchError,
+};

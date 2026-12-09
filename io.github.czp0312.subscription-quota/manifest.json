@@ -63,14 +63,14 @@
       },
       {
         "default": [],
-        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, method?, body?, token?, headers?, windows?: [{ path, period?, usedField?, remainingField?, remainingScale?, resetField?, minutesField? }] }.",
+        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, method?, body?, token?, headers?, windows?: [{ path, period?, usedField?, remainingField?, remainingScale?, resetField?, minutesField? }] }. path and every *Field accept a dotted lookup such as limits.0.quota.used_percent; period is session, day, week, month, credit or other.",
         "key": "sources",
         "title": "Custom quota sources (JSON array)",
         "type": "json"
       },
       {
         "default": [],
-        "description": "Fill windows by hand: { id, label, plan?, windows: [{ period, label?, used?, limit?, unit?, usedPercent?, resetsAt? }] }; period takes session, weekly or monthly.",
+        "description": "Fill windows by hand: { id, label, plan?, windows: [{ period, label?, used?, limit?, unit?, usedPercent?, resetsAt? }] }; period takes session, day, week, month, credit or other (weekly and monthly are accepted as aliases of week and month).",
         "key": "accounts",
         "title": "Manual quota (JSON array, offline)",
         "type": "json"

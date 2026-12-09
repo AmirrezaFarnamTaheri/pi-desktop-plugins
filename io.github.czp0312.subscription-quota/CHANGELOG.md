@@ -20,6 +20,17 @@
 - 输入异常（没有 `windows`、`usedPercent` 不是数字、日期是 `NaN`、传入的是字符串）一律退回到文档里写明的兜底值，不会把 `NaN` 漏进延迟。
 - 不新增权限或域名：这套策略只做算术。设置界面里也不新增输入项，只有上面那个开关。
 
+### 修复
+
+- 缺失的重置时间不再被发布成「立即重置」：相对秒数（`reset_in_seconds` / `resets_in_seconds` / `reset_after_seconds` 等）读不到时 `resetsAt` 是 `null`，不再取当前时间。此前卡片会显示 0 秒倒计时，并且该账号因为「重置时间已过去」永远不再被推荐。
+- 没有用量值的窗口不再被发布成「已用 0% / 剩余 100%」：`used_percent` 为 `null`、或只有 `used` 没有 `limit` 时该窗口不进入快照，账号按「没有可识别的额度窗口」提示；`null` 与空字符串也不会再被 `Number()` 变成 0。
+- 时长未知时 `windowMinutes` 是 `null`，不再是 `0`。
+- 自定义来源的 `usedField` / `minutesField` / `resetField` / `usedCountField` / `limitField` 现在和 `path`、`remainingField` 一样支持点号路径（如 `quota.used_percent`）；此前这种写法会静默丢掉整个窗口。
+- 映射窗口的 `key` 改为「路径 + 该路径下的序号（+ 字段选择器）」，在更靠前的 spec 里增删窗口不再重命名后面所有窗口，去重也只对真正相同的窗口生效。
+- 目标域名不在 `manifest.json` 的 `net.domains` 白名单内时，错误会明确指出是白名单问题（`DOMAIN_NOT_ALLOWED` 并给出域名），不再笼统报成网络故障。
+- 手动窗口的 `period` 除 `session` / `day` / `week` / `month` / `credit` / `other` 外，还接受 `weekly` / `monthly`（以及 `7d`、`30d` 等）作为别名，不再落到 `other`；`manifest.json` 里的说明同步更正。
+- `usedPercent` 与 `remainingPercent` 先四舍五入再取补数，两者之和不会超过 100%（此前 `0.05` 会变成 `0.1 + 100`）。
+
 ### 说明
 
 - 调度思路移植自 `SwitchAI-Account-Manager` 的 `auto_refresh.rs`（该仓库以 MIT 许可发布，版权归其作者）：这里只按它的行为描述**重新实现**了调度算术，没有复制代码。该项目里客户端指纹伪装与国家/地区相关的代码一律没有移植，本模块也不需要它们。
