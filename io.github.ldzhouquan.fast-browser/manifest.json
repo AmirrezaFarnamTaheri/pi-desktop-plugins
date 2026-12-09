@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.ldzhouquan.fast-browser",
   "name": "Jev Browser Use",
-  "version": "0.2.1",
+  "version": "0.5.0",
   "description": "Drives the work-panel browser with a Jev agent, exposing observe, act, run, wait and cancel tools over CDP.",
   "i18n": {
     "en": {
@@ -20,7 +20,7 @@
     "developer-tools",
     "community"
   ],
-  "changelog": "0.2.1: renamed to Jev Browser Use; skill doc moved to skills/jev-browser-use; test loader no longer uses dynamic code evaluation; dropped unused bus.subscribe permission. 0.2.0: full Jev loop (jev_observe / jev_act / jev_run / jev_wait / jev_cancel), page-freshness guards, host-model text fill, run progress events.",
+  "changelog": "0.5.0: storage_import with clear:true takes two identical calls — the first returns { pending: true, confirmed: false } and writes nothing, the second one clears and writes as before. The gate (lib/confirm.cjs, a kept copy of pi.workspace-file-guard/lib/confirm.cjs, drift-audited) keys on a sorted-key serialization of the state plus the clear flag, lapses an armed action after two minutes, and holds at most 32 entries. 0.4.0: page_markdown — dependency-free readability extraction (article container scoring, chrome removal, tables/links/code preserved) that renders to markdown in Node, so the renderer is testable without a browser; defuddle-class output without defuddle or jsdom. 0.3.0: storage_export / storage_import — cookies plus localStorage, sessionStorage and IndexedDB over the allowlisted CDP surface; credential values redacted unless asked for; keep:true re-applies after navigation. Technique from steel-dev/steel-browser (Apache-2.0), reimplemented without its CDP domains or native deps. 0.2.1: renamed to Jev Browser Use; skill doc moved to skills/jev-browser-use; test loader no longer uses dynamic code evaluation; dropped unused bus.subscribe permission. 0.2.0: full Jev loop (jev_observe / jev_act / jev_run / jev_wait / jev_cancel), page-freshness guards, host-model text fill, run progress events.",
   "author": "ldzhouquan",
   "license": "MIT",
   "main": "main.js",
@@ -62,6 +62,18 @@
       {
         "name": "jev_cancel",
         "description": "Cancel a running jev_run loop and release the work-panel browser."
+      },
+      {
+        "name": "storage_export",
+        "description": "Export cookies, localStorage, sessionStorage and IndexedDB from the work-panel page as one storage state. Credential values are redacted unless includeValues is set, and the result says when HttpOnly cookies could not be captured."
+      },
+      {
+        "name": "storage_import",
+        "description": "Import a storage state into the work-panel page: cookies via Network.setCookie with a document.cookie fallback, then localStorage/sessionStorage/IndexedDB by page script. keep:true re-applies it on later navigations of the same origin. clear:true is destructive and needs a second identical call: the first returns pending and writes nothing."
+      },
+      {
+        "name": "page_markdown",
+        "description": "Extract the readable part of the work-panel page as markdown — headings, paragraphs, lists, code fences, quotes, tables, image links — with title and page meta, dropping navigation and other chrome. Reports truncation when the cap is reached."
       }
     ],
     "bus": {

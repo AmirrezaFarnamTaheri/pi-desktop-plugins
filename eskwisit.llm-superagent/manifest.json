@@ -753,6 +753,13 @@
         "description": "Notes the orchestrator reads before it routes a ticket. Example: [\"gpt-5 times out on large diffs\"]",
         "type": "json",
         "default": []
+      },
+      {
+        "key": "delegation",
+        "title": "Delegation and judgment",
+        "description": "Your text for the Communication section that each worker reads. Empty uses the default. Example: Report in English. Keep summaries under 40 words.",
+        "type": "string",
+        "default": ""
       }
     ]
   },

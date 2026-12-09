@@ -53,3 +53,19 @@ One checkable test.
 6. Frame tools as PI: `read`, `write`, `edit`, `bash`, `grep`, `glob`.
 
 `skill_manage` arguments: `action` (create|patch|write_file|delete), `name`, plus `content` / `old_string` / `new_string` / `file_path`.
+
+## Make it testable
+
+A skill that cannot be checked decays. Ship the fixture at `references/test-prompts.json` — `skill_manage` writes only under `references/`, `templates/` and `scripts/`, so a root-level file cannot be created by the supported tooling:
+
+```json
+[{ "id": "happy-path", "prompt": "user phrasing that should trigger it",
+   "expected": { "triggers": true, "steps": ["read the config", "run the check"] } },
+{ "id": "near-miss", "prompt": "phrasing that should not trigger it",
+   "expected": { "triggers": false } }]
+```
+
+Each entry names the behaviour, not the output text: did it trigger, did it follow the
+steps, did it stop where the procedure says stop. A near-miss case is mandatory —
+without one, "it triggered" proves nothing. Re-read the file after any edit to the
+procedure; a stale fixture is worse than none.

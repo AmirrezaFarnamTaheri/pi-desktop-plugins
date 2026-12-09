@@ -142,6 +142,56 @@ shortens the floor — otherwise a server answering "retry in 1s" would keep the
 pool in a hot loop. A successful probe clears the cooldown and the backoff level.
 Re-enabling a key clears them too, because that is you overriding the guess.
 
+## When a probe result is thrown away
+
+A probe is one network round trip per key, and you can edit a key while it is in
+flight. Replacing a key's secret clears its cooldown, backoff and last outcome,
+because all three described the credential that just went away.
+
+That combination used to lose an edit: a probe started against the **old** secret
+could answer after the swap and write its failure, cooldown and quota onto the
+**new** key, benching a credential that nothing had ever sent a request with. The
+probe path now snapshots what the result is about *before* the request — the key
+id, a SHA-256 digest of the secret, and the cooldown/backoff level it was measured
+at — and commits the result only when the key is still in the pool **and** its
+secret is byte-for-byte the one that was probed. Otherwise the result is dropped:
+
+- the probe row still says what the provider answered, with `applied: false` and
+  `discarded: "secret_changed"` (or `"key_removed"`),
+- a per-reason counter (`__internals.probeDiscards`) records that it happened,
+- and a log line names the key and both penalty levels — never the secret.
+
+A probe against an unchanged key behaves exactly as before: a success clears the
+bench and adopts the advertised budget, a failure applies the class cooldown.
+
+## When the store file is unreadable
+
+Pool files are plain JSON in the plugin's data directory. If one will not parse —
+a truncated write, an interrupted save, an editor accident — the pool used to be
+unusable until somebody repaired the file by hand. The reader now repairs the
+situation instead:
+
+1. the bad file is renamed to `<provider>.json.corrupt-<timestamp>` (an ISO
+   timestamp with `:` and `.` flattened, because Windows file names cannot hold
+   them), so nothing is deleted and the bytes stay available for inspection;
+2. `<provider>.json.bak` is tried next. One backup copy of the previous save is
+   written before every atomic replace, so it is at worst a few seconds stale;
+3. only if that is missing or also unreadable does the pool start from an empty
+   document.
+
+Which of the three paths was taken is reported in the plugin log, with both file
+names, so the bad copy can be found without grepping the directory.
+
+The atomic replace itself retries. A rename onto a pool file can fail with
+`EPERM`, `EACCES` or `EBUSY` — access denied, **sharing violation, lock
+violation** — for a reason no operator can act on: on Windows an indexer, a backup
+agent or antivirus holds the file open for a moment in order to read it. That
+rename is retried up to five times with a ~50 ms pause and only then fails, with
+the original error rather than a rewritten one. After a successful write the file
+is fsynced, and so is the containing directory where the platform allows it
+(Windows does not), so the rename is not the only thing standing between you and a
+half-written pool.
+
 ## Budget headers understood
 
 Requests, tokens and reset windows, in whichever spelling the vendor uses:
@@ -267,6 +317,8 @@ node --test test/host-contract.test.js # the shapes the shipped host actually se
 node --test test/manifest.test.js      # manifest conformance the host enforces
 node --test test/sync.test.js          # provider-table sync and the manifest builder
 node --test test/accounts.test.js      # session affinity and the commit rule
+node --test test/storage.test.js       # quarantine/recover, retrying atomic replace
+node --test test/probe-race.test.js    # a probe that lands after its key changed
 ```
 
 All of them are offline: no network, no clock dependence, no real key files.
@@ -280,7 +332,7 @@ lib/presets.js     upstream catalogue (drives the manifest and the probes)
 main.js            host integration: credentials, panel bridge, tools
 renderer/          the full panel
 views/             the sidebar dock (views/index.html + dock.css + dock.js)
-test/              the three suites above
+test/              the suites above
 ```
 
 The engine is deliberately separate from the host: `selectKey(pool, now)` takes

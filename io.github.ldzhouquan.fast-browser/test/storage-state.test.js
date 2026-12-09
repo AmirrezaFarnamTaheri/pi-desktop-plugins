@@ -1,0 +1,260 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert");
+const path = require("node:path");
+
+const storage = require(path.join(__dirname, "..", "lib", "storage-state.js"));
+
+/* ------------------------------------------------------------------ stubs */
+
+/** A transport whose evaluate returns whatever the test queued. */
+function stubDeps({ evaluated = [], cdpImpl } = {}) {
+  const calls = { evaluate: [], cdp: [] };
+  const queue = [...evaluated];
+  return {
+    calls,
+    async evaluate(expression) {
+      calls.evaluate.push(expression);
+      return queue.length > 1 ? queue.shift() : queue[0];
+    },
+    async cdp(args) {
+      calls.cdp.push(args);
+      return cdpImpl ? cdpImpl(args) : {};
+    },
+  };
+}
+
+const PAGE_STATE = {
+  version: 1,
+  origin: "https://example.com",
+  cookies: [{ name: "sid", value: "abc", httpOnly: false }],
+  localStorage: [["theme", "dark"], ["auth_token", "super-secret-value"]],
+  sessionStorage: [["draft", "hello"]],
+  indexedDB: [{
+    name: "app-db",
+    version: 2,
+    stores: [{ name: "kv", keyPath: "id", autoIncrement: false, records: [{ key: "a", value: { id: "a", n: 1 } }] }],
+  }],
+  notes: ["indexedDB:no-databases-listed"],
+};
+
+/* --------------------------------------------------------------- normalize */
+
+test("normalizeState rejects anything that is not an object", () => {
+  for (const bad of [null, undefined, 42, "state", []]) {
+    const { state } = storage.normalizeState(bad);
+    assert.equal(state, null);
+  }
+});
+
+test("normalizeState drops malformed entries instead of throwing", () => {
+  const { state, notes } = storage.normalizeState({
+    cookies: [{ name: "ok", value: "1" }, { value: "no-name" }, null, "string"],
+    localStorage: [["keep", "v"], ["", "empty-key"], ["only-one"], { not: "a pair" }],
+    sessionStorage: "not-a-list",
+    indexedDB: [{ name: "db", stores: [{ name: "s", records: [{ key: 1, value: 2 }, null] }] }, {}],
+  });
+  assert.equal(state.cookies.length, 1);
+  assert.deepEqual(state.localStorage, [["keep", "v"]]);
+  assert.deepEqual(state.sessionStorage, []);
+  assert.equal(state.indexedDB.length, 1);
+  assert.equal(state.indexedDB[0].stores[0].records.length, 1);
+  assert.ok(notes.some((note) => note.includes("sessionStorage dropped")));
+});
+
+test("normalizeState caps counts and says so", () => {
+  const many = Array.from({ length: 900 }, (_, i) => [`k${i}`, "v"]);
+  const { state, notes } = storage.normalizeState({ localStorage: many });
+  assert.equal(state.localStorage.length, 500);
+  assert.ok(notes.some((note) => note.includes("truncated 900>500")));
+});
+
+/* --------------------------------------------------------------- redaction */
+
+test("export redacts cookie values and credential-shaped keys by default", async () => {
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => { throw new Error("not allowlisted"); } });
+  const result = await storage.exportState(deps);
+  assert.equal(result.ok, true);
+  assert.equal(result.redacted, true);
+  assert.match(result.state.cookies[0].value, /redacted/);
+  assert.match(result.state.localStorage[1][1], /redacted/);
+  // A non-secret key keeps its value, so the shape stays usable.
+  assert.equal(result.state.localStorage[0][1], "dark");
+  assert.equal(result.state.sessionStorage[0][1], "hello");
+});
+
+test("includeValues returns the real values and only then", async () => {
+  const deps = stubDeps({ evaluated: [PAGE_STATE] });
+  const result = await storage.exportState(deps, { includeValues: true });
+  assert.equal(result.redacted, false);
+  assert.equal(result.state.cookies[0].value, "abc");
+  assert.equal(result.state.localStorage[1][1], "super-secret-value");
+});
+
+/* ------------------------------------------------------------------ export */
+
+test("export falls back to document.cookie and reports the HttpOnly gap", async () => {
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => { throw new Error("denied by allowlist"); } });
+  const result = await storage.exportState(deps, { includeValues: true });
+  assert.equal(result.httpOnly, false);
+  assert.ok(result.notes.some((note) => note.includes("HttpOnly cookies were not captured")));
+  assert.equal(result.summary.cookies, 1);
+  assert.deepEqual(result.summary.indexedDB, { databases: 1, records: 1 });
+});
+
+test("export prefers Network.getAllCookies when the domain is allowed", async () => {
+  const cookies = [{ name: "sid", value: "abc", httpOnly: true, domain: "example.com", path: "/" }];
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => ({ cookies }) });
+  const result = await storage.exportState(deps, { includeValues: true });
+  assert.equal(result.httpOnly, true);
+  assert.equal(result.state.cookies[0].httpOnly, true);
+  assert.equal(deps.calls.cdp[0].method, "Network.getAllCookies");
+});
+
+test("export refuses a page that returns nothing", async () => {
+  const deps = stubDeps({ evaluated: [null] });
+  const result = await storage.exportState(deps);
+  assert.equal(result.ok, false);
+});
+
+/* ------------------------------------------------------------------ import */
+
+test("import writes cookies over CDP when allowed", async () => {
+  const deps = stubDeps({
+    evaluated: ["https://example.com", { localStorage: 2, sessionStorage: 1, indexedDB: 1, notes: [] }],
+    cdpImpl: () => ({}),
+  });
+  const result = await storage.importState(PAGE_STATE, deps);
+  assert.equal(result.ok, true);
+  assert.equal(result.cookies.written, 1);
+  assert.equal(deps.calls.cdp[0].method, "Network.setCookie");
+  assert.equal(deps.calls.evaluate.length, 2, "origin lookup, then the page script - CDP accepted the cookie");
+  assert.match(deps.calls.evaluate[1], /setItem/);
+  assert.match(deps.calls.evaluate[1], /createObjectStore/);
+});
+
+test("import falls back to document.cookie and counts what it could not write", async () => {
+  const state = {
+    origin: "https://example.com",
+    cookies: [
+      { name: "sid", value: "abc", httpOnly: true },
+      { name: "prefs", value: "1", httpOnly: false },
+    ],
+  };
+  const deps = stubDeps({
+    evaluated: [
+      "https://example.com", // origin lookup
+      { written: ["prefs"], skipped: ["sid"] }, // cookie fallback
+      { localStorage: 0, sessionStorage: 0, indexedDB: 0, notes: ["indexedDB:db:open-failed"] },
+    ],
+    cdpImpl: () => { throw new Error("method not in allowlist"); },
+  });
+  const result = await storage.importState(state, deps);
+  assert.equal(result.cookies.written, 1);
+  assert.equal(result.cookies.skipped, 1);
+  assert.ok(result.notes.some((note) => note.includes("HttpOnly cookies skipped")));
+  assert.ok(result.notes.some((note) => note.includes("open-failed")));
+  assert.equal(deps.calls.evaluate.length, 3, "origin lookup, cookie fallback, then the page script");
+});
+
+test("import never throws on a hostile state", async () => {
+  const deps = stubDeps({ evaluated: [{ notes: [] }] });
+  for (const bad of [null, 7, "text", []]) {
+    const result = await storage.importState(bad, deps);
+    assert.equal(result.ok, false);
+  }
+});
+
+test("import passes clear through to the page script", async () => {
+  const deps = stubDeps({ evaluated: ["https://example.com", { notes: [] }] });
+  await storage.importState({ origin: "https://example.com" }, deps, { clear: true });
+  assert.match(deps.calls.evaluate[1], /const clear = true/);
+});
+
+/* ------------------------------------------------------------- re-apply */
+
+test("an armed state is re-applied once per new URL in its origin", async () => {
+  storage.disarm();
+  const deps = stubDeps({ evaluated: [{ notes: [] }] });
+  assert.equal(storage.arm(PAGE_STATE).armed, true);
+
+  assert.equal((await storage.syncFrom("https://example.com/cart", deps)).reapplied, true);
+  assert.equal(await storage.syncFrom("https://example.com/cart", deps), null, "the same URL is not rewritten");
+  assert.equal(
+    (await storage.syncFrom("https://example.com/checkout", deps)).reapplied,
+    true,
+    "a route change rewrites it",
+  );
+  assert.equal(await storage.syncFrom("https://other.example.net/", deps), null, "another origin is never written");
+  storage.disarm();
+});
+
+test("a state without an origin is not armed, so nothing is re-applied", async () => {
+  storage.disarm();
+  const deps = stubDeps({ evaluated: [{ notes: [] }] });
+  const armed = storage.arm({ localStorage: [["a", "b"]] });
+  assert.equal(armed.armed, false);
+  assert.equal(await storage.syncFrom("https://example.com/", deps), null);
+  assert.equal(storage.armedOrigin(), null);
+});
+
+test("re-application stops after the cap", async () => {
+  storage.disarm();
+  const deps = stubDeps({ evaluated: [{ notes: [] }] });
+  storage.arm(PAGE_STATE);
+  for (let i = 0; i < 8; i += 1) {
+    await storage.syncFrom(`https://example.com/p${i}`, deps);
+  }
+  const capped = await storage.syncFrom("https://example.com/again", deps);
+  assert.equal(capped.ok, false);
+  assert.match(capped.reason, /re-applied 8 times/);
+  storage.disarm();
+});
+
+test("export redacts a credential nested inside an IndexedDB record", async () => {
+  const state = {
+    origin: "https://example.com",
+    indexedDB: [{
+      name: "app",
+      version: 1,
+      stores: [{
+        name: "auth",
+        keyPath: "id",
+        autoIncrement: false,
+        records: [{ key: "u1", value: { id: "u1", token: "live-secret", theme: "dark" } }],
+      }],
+    }],
+  };
+  const result = await storage.exportState(stubDeps({ evaluated: [state] }));
+  const record = result.state.indexedDB[0].stores[0].records[0];
+  // The primary key is opaque, which is the normal case — so keying redaction on it
+  // alone handed the token to the model.
+  assert.match(record.value.token, /redacted/);
+  assert.equal(record.value.theme, "dark", "a non-secret field survives, so the shape stays usable");
+
+  const raw = await storage.exportState(stubDeps({ evaluated: [state] }), { includeValues: true });
+  assert.equal(raw.state.indexedDB[0].stores[0].records[0].value.token, "live-secret");
+});
+
+test("export keeps only the cookies this page would send", async () => {
+  const cookies = [
+    { name: "sid", value: "ours", httpOnly: true, domain: "example.com", path: "/" },
+    { name: "other", value: "theirs", httpOnly: false, domain: ".other.test", path: "/" },
+    { name: "parent", value: "ours", httpOnly: false, domain: ".example.com", path: "/" },
+  ];
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => ({ cookies }) });
+  const result = await storage.exportState(deps, { includeValues: true });
+  // getAllCookies answers for the whole browser, so an unfiltered set would hand the
+  // agent another site's session.
+  assert.deepEqual(result.state.cookies.map((cookie) => cookie.name), ["sid", "parent"]);
+  assert.ok(result.notes.some((note) => note.includes("belonging to other sites")));
+});
+
+test("import refuses a state captured on a different origin", async () => {
+  const deps = stubDeps({ evaluated: ["https://elsewhere.test"] });
+  const result = await storage.importState({ origin: "https://example.com", localStorage: [["a", "b"]] }, deps);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /captured on https:\/\/example\.com but the attached page is https:\/\/elsewhere\.test/);
+  assert.equal(deps.calls.cdp.length, 0, "nothing is written when the guard refuses");
+});

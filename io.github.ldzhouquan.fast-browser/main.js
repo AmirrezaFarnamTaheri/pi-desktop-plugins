@@ -1,5 +1,5 @@
 /**
- * Jev Browser Use (io.github.ldzhouquan.fast-browser) — v0.2.1
+ * Jev Browser Use (io.github.ldzhouquan.fast-browser) — v0.5.0
  *
  * Jev-powered browser agent for PI-Desktop. One TypeSafe request per decision,
  * work-panel browser via the host's allowlisted CDP surface, session-model text
@@ -10,6 +10,9 @@
  *   jev_act      — execute one action (manual stepping / debugging)
  *   jev_run      — full autonomous loop (returns runId immediately)
  *   jev_wait     — poll a run to completion / timeout
+ *   storage_export — cookies + localStorage/sessionStorage/IndexedDB, out
+ *   storage_import — write a state back; keep:true re-applies after navigation,
+ *                    clear:true takes two identical calls to confirm
  *   jev_cancel   — stop a run and release the browser
  *
  * Runs live in-process (RunManager) as fire-and-forget promises, so tool calls
@@ -21,9 +24,25 @@
 
 const policy = require("./lib/policy.js");
 const executor = require("./lib/executor.js");
+const cdp = require("./lib/cdp.js");
+const storage = require("./lib/storage-state.js");
+const readability = require("./lib/readability.js");
 const { RunManager } = require("./lib/loop.js");
+const confirm = require("./lib/confirm.cjs");
 
+
+/** The two host surfaces storage-state.js needs, resolved per call. */
+const storageDeps = () => ({
+  evaluate: cdp.evaluate,
+  cdp: (args) => pi.browser.cdp(args),
+});
 const manager = new RunManager();
+
+// clear:true empties the page's storage before writing, so the previous contents
+// are gone for good. No point inside a tool call can ask the model "are you
+// sure", so that form is gated instead: the first request only arms the action,
+// and the identical resubmission inside the window performs it.
+const clearGate = confirm.createGate();
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -67,6 +86,16 @@ function renderTable(elements, controls, maxElements = 60) {
 
 async function doObserve(includeText = true, maxElements = 60) {
   const info = await executor.observe();
+  // The armed storage state is re-applied here, after the page is known: this
+  // plugin has no navigation event, so the next tool call is the earliest point
+  // that can name the URL. Reading it before `observe()` returned was the bug —
+  // the reference threw, the catch swallowed it, and the state was never applied.
+  let storageSync = null;
+  try {
+    storageSync = await storage.syncFrom(info.url, storageDeps());
+  } catch (error) {
+    storageSync = { ok: false, error: String((error && error.message) || error) };
+  }
   const { elements, targets, controls } = policy.actionSpace(info.actions || []);
   const result = {
     ok: true,
@@ -80,6 +109,7 @@ async function doObserve(includeText = true, maxElements = 60) {
     elementTable: renderTable(elements, controls, maxElements),
     pageChangedMarkers: { actions: (info.actions || []).length, omitted: info.omitted_actions ?? 0 },
   };
+  if (storageSync) result.storageSync = storageSync;
   if (includeText) {
     const text = String(info.text || "");
     result.pageTextPreview =
@@ -293,10 +323,112 @@ async function onLoad() {
       return { ok: true, runId, canceled };
     },
   });
+
+  await pi.agent.registerTool({
+    name: "storage_export",
+    description:
+      "Read cookies, localStorage, sessionStorage and IndexedDB from the work-panel page as one " +
+      "storage state object. Values are redacted by default — cookie values and credential-shaped " +
+      "keys — so pass includeValues only when the state is about to be re-imported, and treat the " +
+      "result as live credentials when you do. HttpOnly cookies need Network.getAllCookies; when " +
+      "that domain is not permitted the result says they were not captured.",
+    risk: "medium",
+    schema: {
+      type: "object",
+      properties: {
+        includeValues: {
+          type: "boolean",
+          description: "Return real values instead of redactions (default false).",
+        },
+      },
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before exporting storage.");
+      }
+      return storage.exportState(storageDeps(), { includeValues: args?.includeValues === true });
+    },
+  });
+
+  await pi.agent.registerTool({
+    name: "storage_import",
+    description:
+      "Write a storage state into the work-panel page: cookies through Network.setCookie (falling " +
+      "back to document.cookie, which cannot set HttpOnly ones), then localStorage, sessionStorage " +
+      "and IndexedDB through one page script. keep:true re-applies the state on later navigations " +
+      "of the same origin; clear:true is destructive and needs two identical calls: the first " +
+      "returns pending and writes nothing.",
+    risk: "high",
+    schema: {
+      type: "object",
+      properties: {
+        state: { type: "object", description: "A state object as returned by storage_export." },
+        clear: { type: "boolean", description: "Clear localStorage/sessionStorage before writing." },
+        keep: { type: "boolean", description: "Re-apply the state on navigations of the same origin." },
+      },
+      required: ["state"],
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before importing storage.");
+      }
+      const state = args?.state;
+      const clear = args?.clear === true;
+      // clear:true destroys what the page currently has stored, and a tool call has
+      // no place to ask "are you sure", so the gate answers instead: the first
+      // identical request arms the action, the second one performs it.
+      const decision = clear ? clearGate.request({ clear: true, state }) : null;
+      if (decision && decision.state !== "confirmed") {
+        return {
+          ok: true,
+          confirmed: false,
+          pending: true,
+          clear: true,
+          expiresAt: decision.expiresAt,
+          message:
+            "clear:true destroys the page's current localStorage/sessionStorage before writing and cannot be undone. " +
+            "Nothing was cleared and nothing was written. Resubmit the identical call (same state, same clear flag) " +
+            "before expiresAt to proceed; any other request does not confirm this one.",
+        };
+      }
+      const result = await storage.importState(state, storageDeps(), { clear });
+      const outcome = decision ? { ...result, confirmed: true } : result;
+      // A plain import also disarms anything left over from an earlier one.
+      if (args?.keep !== true) {
+        storage.disarm();
+        return outcome;
+      }
+      return { ...outcome, reapply: storage.arm(state) };
+    },
+  });
+  await pi.agent.registerTool({
+    name: "page_markdown",
+    description:
+      "Extract the readable part of the work-panel page as markdown: headings, paragraphs, lists, " +
+      "code fences, quotes, tables and image links, plus title and page meta. Navigation, footers, " +
+      "cookie banners and other chrome are dropped. Content longer than maxChars is cut with an " +
+      "ellipsis and the result says so.",
+    risk: "medium",
+    schema: {
+      type: "object",
+      properties: {
+        maxChars: {
+          type: "number",
+          description: "Cap the returned markdown (default 20000, max 120000).",
+        },
+      },
+    },
+    execute: async (args) => {
+      if (manager.hasActiveRun()) {
+        throw new Error("A jev_run is active; cancel it or wait before extracting markdown.");
+      }
+      return readability.pageToMarkdown({ evaluate: cdp.evaluate }, { maxChars: args?.maxChars });
+    },
+  });
 }
 
 async function onUnload() {
-  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel"]) {
+  for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import", "page_markdown"]) {
     try {
       await pi.agent.unregisterTool(tool);
     } catch {

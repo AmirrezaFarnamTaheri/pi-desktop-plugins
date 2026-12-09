@@ -12,7 +12,7 @@ const path = require("node:path");
 
 delete require.cache[require.resolve("./memory-store.js")];
 const store = require("./memory-store.js");
-const PLUGIN_VERSION = "0.1.7";
+const PLUGIN_VERSION = "0.2.0";
 
 function grokEnhanceOwnsPrompt() {
   try {
@@ -85,6 +85,25 @@ function currentConfig(root) {
   return store.loadConfig(root);
 }
 
+/**
+ * Tool events differ per host build, so treat anything that looks like a failure
+ * as one: an explicit flag, a thrown error, or an `isError` result. These checks
+ * stay conservative on purpose — a false negative only means no recall nudge,
+ * while a false positive would nag after successful calls.
+ */
+function toolFailed(event) {
+  if (!event || typeof event !== "object") return false;
+  if (event.isError === true || event.error) return true;
+  if (event.result && event.result.isError === true) return true;
+  if (typeof event.status === "string" && /^(error|failed)$/i.test(event.status)) return true;
+  return false;
+}
+
+function toolError(event) {
+  if (!event || typeof event !== "object") return "";
+  return event.error || (event.result && event.result.error) || "";
+}
+
 function userProfileExtension(pi) {
   const seenToolIds = new Set();
 
@@ -133,6 +152,18 @@ function userProfileExtension(pi) {
 
   pi.on("tool_execution_end", (event) => {
     noteTool(event);
+    try {
+      const outcomeRoot = currentRoot();
+      // Disabled means disabled: no recall state, no repair file, matching
+      // applyAction, buildInjection and bumpToolCount.
+      if (currentConfig(outcomeRoot).enabled) store.noteToolOutcome(outcomeRoot, {
+        name: String((event && (event.toolName || event.name)) || ""),
+        failed: toolFailed(event),
+        error: toolError(event),
+      });
+    } catch {
+      /* recall is advisory; never break a tool result */
+    }
   });
 
   pi.on("before_agent_start", async (event) => {

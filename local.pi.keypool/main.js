@@ -22,6 +22,7 @@
  * papered over by inventing numbers.
  */
 
+const crypto = require("node:crypto");
 const path = require("node:path");
 
 const pool = require("./lib/pool");
@@ -92,8 +93,35 @@ async function initStore() {
       log("warn", `could not resolve the plugin data directory: ${error && error.message}`);
     }
   }
-  store = storage.createStore(dir);
+  // One bad byte must not take the pool out of service: the reader quarantines a
+  // file it cannot parse, falls back to `.bak`, and `reportStorageRepair` says
+  // which path was taken.
+  store = storage.createStore(dir, { onReport: reportStorageRepair });
   return store;
+}
+
+/**
+ * `lib/storage.js` repairs an unreadable pool file instead of throwing, so the
+ * pool keeps rotating; the path it took is reported here rather than in a UI,
+ * because the operator's repair action is the same either way: look at the file
+ * names this line prints.
+ */
+function reportStorageRepair(report) {
+  const name = path.basename(report.file);
+  const bad = report.quarantined ? path.basename(report.quarantined) : null;
+  if (report.source === "backup") {
+    log(
+      "warn",
+      `${name} could not be parsed (${report.reason}); recovered from ${path.basename(report.backup)}` +
+        (bad ? `, the bad copy is ${bad}` : ""),
+    );
+    return;
+  }
+  log(
+    "warn",
+    `${name} could not be parsed (${report.reason}) and there is no usable backup; starting from an empty pool` +
+      (bad ? `, the bad copy is ${bad}` : ""),
+  );
 }
 
 function requireStore() {
@@ -224,6 +252,33 @@ function assignKey(providerId, options = {}) {
 
 /* ------------------------------------------------------------------- probing */
 
+/**
+ * A stable, non-reversible identity for one credential.
+ *
+ * The point of a digest rather than the secret itself is that the snapshot can be
+ * carried in a result, a log line or a test without holding a second copy of key
+ * material in it.
+ */
+function secretFingerprint(secret) {
+  return crypto.createHash("sha256").update(String(secret ?? ""), "utf8").digest("hex").slice(0, 16);
+}
+
+/** Probe results thrown away instead of landing on a key, counted by reason. */
+const probeDiscards = { secret_changed: 0, key_removed: 0 };
+
+/**
+ * Probe one key, or every key of a provider.
+ *
+ * A probe is a network round trip, and `updateKey` deliberately wipes a key's
+ * cooldown, backoff and quota when an operator replaces its secret — "the old
+ * penalty described the old credential". Those two facts collide unless the
+ * result is tied to the credential it was measured against: a probe that started
+ * against the old secret and lands after the swap would otherwise write the old
+ * key's failure, cooldown and quota onto the new one, benching a credential that
+ * has never been used. So everything that identifies the credential is
+ * snapshotted *before* the request, and the result is committed only when the key
+ * is still in the pool and its secret is the one that was probed.
+ */
 async function probeOne(providerId, keyId) {
   const preset = presets.getPreset(providerId);
   if (!preset) throw new Error(`Unknown key pool provider: ${providerId}`);
@@ -236,34 +291,96 @@ async function probeOne(providerId, keyId) {
 
   const results = [];
   let latest = providerPool;
-  for (const key of targets) {
-    const result = await probeLib.probeKey({ preset, secret: key.secret, fetch });
-    // Re-read between probes: a probe can take seconds and the operator may have
-    // added or removed a key in the meantime.
-    latest = mutatePool(providerId, (current) =>
-      pool.findKey(current, key.id)
-        ? (pool.noteResult(
-            current,
-            key.id,
-            {
-              ok: result.ok,
-              status: result.status,
-              message: result.message,
-              retryAfterMs: result.retryAfterMs,
-              quota: result.quota,
-            },
-            Date.now(),
-          ),
-          current)
-        : current,
-    );
-    results.push({
+  for (const target of targets) {
+    // Re-read between probes: an earlier probe in this run may have run for
+    // seconds, and the operator may have added, replaced or removed a key.
+    const key = pool.findKey(latest, target.id);
+    if (!key) {
+      probeDiscards.key_removed += 1;
+      results.push({
+        keyId: target.id,
+        ok: false,
+        status: 0,
+        message: "This key was removed before it could be probed.",
+        remainingRequests: null,
+        resetAt: null,
+        applied: false,
+        discarded: "key_removed",
+      });
+      continue;
+    }
+
+    // What this result will be about: the key id, the credential, and the
+    // penalty level it was measured against. Taken before any await.
+    const snapshot = {
       keyId: key.id,
+      secretPrint: secretFingerprint(key.secret),
+      cooldownUntil: key.cooldownUntil,
+      backoffLevel: key.backoffLevel,
+    };
+
+    const result = await probeLib.probeKey({ preset, secret: key.secret, fetch });
+
+    let applied = false;
+    let discarded = null;
+    let currentPenalty = null;
+    latest = mutatePool(providerId, (current) => {
+      const live = pool.findKey(current, snapshot.keyId);
+      if (!live) {
+        discarded = "key_removed";
+        return current;
+      }
+      if (secretFingerprint(live.secret) !== snapshot.secretPrint) {
+        // The credential this result describes is gone. Writing it here would
+        // bench (or clear) a key the probe never touched.
+        discarded = "secret_changed";
+        currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
+        return current;
+      }
+      pool.noteResult(
+        current,
+        live.id,
+        {
+          ok: result.ok,
+          status: result.status,
+          message: result.message,
+          retryAfterMs: result.retryAfterMs,
+          quota: result.quota,
+        },
+        Date.now(),
+      );
+      applied = true;
+      return current;
+    });
+
+    if (discarded) {
+      probeDiscards[discarded] += 1;
+      // Recorded, not silent: "the probe was discarded" and "the key is healthy"
+      // look identical in the pool, and only one of them is a fact.
+      const why =
+        discarded === "key_removed"
+          ? "the key was removed while the probe was in flight"
+          : "its secret was replaced while the probe was in flight";
+      const now = currentPenalty
+        ? `cooldown ${currentPenalty.cooldownUntil}ms / backoff ${currentPenalty.backoffLevel}`
+        : "key gone";
+      log(
+        "warn",
+        `${providerId}/${snapshot.keyId}: probe result discarded — ${why}` +
+          ` (probed at cooldown ${snapshot.cooldownUntil}ms / backoff ${snapshot.backoffLevel}, key now at ${now})`,
+      );
+    }
+
+    results.push({
+      keyId: snapshot.keyId,
       ok: result.ok,
       status: result.status,
       message: result.message,
       remainingRequests: result.quota ? result.quota.remainingRequests : null,
       resetAt: result.quota ? result.quota.resetAt : null,
+      // `applied: false` means the pool was deliberately left untouched.
+      applied,
+      discarded,
     });
   }
 
@@ -1040,5 +1157,17 @@ module.exports = {
   activate: onLoad,
   deactivate: onUnload,
   // Kept for the verification harness: pure enough to drive from a test.
-  __internals: { assignKey, overview, initStore, probeOne, autoProbeTick, addKeyBatch, adoptReplacedPools },
+  __internals: {
+    assignKey,
+    overview,
+    initStore,
+    probeOne,
+    autoProbeTick,
+    addKeyBatch,
+    adoptReplacedPools,
+    // Read-only handle on the discard counters: "the probe ran" and "the probe
+    // changed the pool" are different facts, and only the second is worth alerting on.
+    probeDiscards,
+    secretFingerprint,
+  },
 };

@@ -66,3 +66,76 @@ python scripts/security_audit.py --check-packages
 | 网络 / 剪贴板 / 后台服务 | 无 | 不申请、不使用 |
 
 失败路径：没有打开工作区且未传 `root` 时工具返回 `ok: false`，不会回退到插件安装目录或 cwd。桌面、下载、文档、系统临时目录即使 `explicit=true` 也拒绝。
+
+## Command permission policy
+
+`lib/command-guard.cjs` classifies a shell line; `lib/permission-policy.cjs` turns that
+classification into a decision, because a classifier nobody consults stops nothing.
+
+Three modes, defaulting to the one that cannot break a session:
+
+| Mode | Blocks |
+|---|---|
+| `observe` (default) | nothing — returns the decision and the reasons |
+| `deny` | a denied leaf (interpreter, remote fetch, deletion, persistence) and any read of a credential store |
+| `strict` | `deny`, plus anything the classifier could only answer `ask` |
+
+The credential tier (`~/.ssh`, `~/.aws/credentials`, `.npmrc`, `.pgpass`,
+`.git-credentials`, `.kube/config`, `.docker/config.json`, `state.vscdb`,
+`google_accounts.json`, `oauth_creds.json`) exists because verbs cannot see intent:
+`cat` is read-only right up until the file is an RSA key. `allowCredentialRead: true`
+is the explicit opt-in, so a legitimate key read is a decision, not an accident.
+
+Every decision also carries an ordered **stage trace** — `classify`, `credential`,
+`mode`, then `decision` — capped at twelve stages with a `traceTruncated` flag, and
+`assess_command` returns it. A verdict alone cannot be audited: when the guard
+allows something surprising, the useful question is which stage allowed it and
+which stages never ran. `decide()` is pure, so the same command line replays the
+same trace. (The shape is taken from prodex's `route_decision` — the ordering and
+the explicit truncation accounting are the value; the code is ours, since prodex
+is a Rust and Mojo proxy behind a resident daemon.)
+
+**Not yet wired to enforcement.** `decide()` returns `{ block, reason }` in the shape a
+`tool_call` hook expects, but this plugin declares no `agentExtensions` entry today, so
+nothing calls it automatically — `assess_command` remains advisory. Wiring it means one
+`.mjs` under `extensions/` (the host loads `contributes.agentExtensions: ["extensions/x.mjs"]`,
+as `pi.thinkrail` does) calling `pi.on("tool_call", …)` and returning the decision. That
+was left undone on purpose: an interceptor that misfires in front of every tool call is
+worse than none, and its runtime contract should be confirmed against a live host first.
+
+## Two-call confirmation gate
+
+`lib/confirm.cjs` is the confirmation for actions that cannot be undone.
+`clear: true` on fast-browser's `storage_import` is its first caller: that option
+empties the page's storage before writing, and a tool call has nowhere inside it to
+ask "are you sure" — so the protocol asks the model to say the same thing twice
+instead.
+
+| Request | Result |
+|---|---|
+| first sighting of a key | `{ state: "pending", key, expiresAt }` — nothing is performed |
+| the same key again inside the window | `{ state: "confirmed", key, expiresAt: null }` — the caller performs the action |
+| the same key after the window | pending again, because an expired entry is dropped rather than reused |
+
+`canonicalKey(action)` sorts object keys at every depth, so a request built in
+another key order still counts as identical, while `5`, `"5"` and `[5]` stay
+distinct. A canonical text longer than 512 characters is hashed rather than
+truncated: truncation made correctness depend on where the difference fell, so two
+states agreeing over the first 512 characters shared a key and the second one
+confirmed an action nobody had seen. Below the depth limit the same reasoning
+applies — a subtree that deep is digested, not replaced by a marker, so two
+payloads differing only at depth 14 stay distinct. The only values that share a
+marker are those JSON itself cannot render: a cycle, a `BigInt`, a throwing getter.
+
+`createGate({ maxEntries = 32, ttlMs = 120000, now = Date.now })` returns
+`{ request, reset, size }`. Expired entries are deleted on the way past, so `size()`
+cannot grow forever, and overflow evicts the oldest *insertion* — FIFO, not LRU:
+the key that keeps arriving is the one being repeated, so refreshing its position
+would keep an armed action alive while the ones nobody confirms fall out. The
+module is pure on purpose — no timers, no I/O, no persistence — because an armed
+destructive action surviving a reload is the failure mode nobody wants.
+
+`tests/confirm.test.js` covers the gate. `io.github.ldzhouquan.fast-browser/lib/confirm.cjs`
+is a byte-identical copy, since plugins install independently and cannot require
+across plugin directories; `scripts/audit-plugins.cjs` declares the pair, so
+`npm test` fails if the two drift.

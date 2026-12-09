@@ -2,6 +2,70 @@
 
 本文件记录所有用户可见的改动，最新在前。版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 未发布
+
+### 新增
+
+- 设置项 `adaptiveRefresh`（默认关闭）：开启后按额度状态决定下一次刷新间隔，而不是所有账号都按同一个固定间隔轮询。
+  - 已用尽（已用 ≥ 99.5%）的账号睡到该窗口重置时间再加 60 秒宽限；该窗口没有 `resetsAt` 或 `resetsAt` 已过期时退回基准间隔。
+  - 接近用尽（已用 ≥ 85%），或 30 分钟内就要重置的账号，按 5 分钟（短间隔）轮询；两者同时成立时按「接近用尽」归因。
+  - 其余账号按基准间隔轮询，基准就是上面那个「自动刷新间隔」设置，不会被悄悄改掉。
+  - 非活跃账号再乘以 4 倍，最低 60 分钟。
+  - 最终延迟带 ±10% 抖动（下限 30 秒），避免所有账号在同一秒一起刷新。
+- 面板拿到的快照新增 `refreshPlan: { delayMs, reason }`，把这次选中的间隔与原因（`exhausted-until-reset`、`low-remaining`、`reset-soon`、`base`，非活跃账号再带 `+idle`）显式回传；关闭该设置时该字段为 `null`，原有固定节奏**完全不变**。
+- 新增 `lib/refresh-policy.cjs`：纯函数模块，时钟与随机源由调用方注入，没有定时器、没有 I/O、没有新依赖，也不发任何请求。阈值、间隔、抖动比例、上限都能通过 `options` 覆盖。除 `nextDelayMs` 外还提供：
+  - `backoffDelayMs`：失败后的重试间隔，`Retry-After` 优先（最低 5 秒），否则按 `baseMs · 2^min(failures, 6)` 指数退避，两者都以 6 小时封顶；
+  - `isFresh`：超过 1 小时、时间戳跑到未来、或某个窗口在取数之后已经重置的额度判为过期；
+  - `remainingPercent`：取所有窗口里**最小**的剩余百分比，而不是第一个窗口的。
+- 输入异常（没有 `windows`、`usedPercent` 不是数字、日期是 `NaN`、传入的是字符串）一律退回到文档里写明的兜底值，不会把 `NaN` 漏进延迟。
+- 不新增权限或域名：这套策略只做算术。设置界面里也不新增输入项，只有上面那个开关。
+
+### 说明
+
+- 调度思路移植自 `SwitchAI-Account-Manager` 的 `auto_refresh.rs`（该仓库以 MIT 许可发布，版权归其作者）：这里只按它的行为描述**重新实现**了调度算术，没有复制代码。该项目里客户端指纹伪装与国家/地区相关的代码一律没有移植，本模块也不需要它们。
+- 关闭 `adaptiveRefresh`（默认）时，面板仍然按原来的固定间隔轮询，行为与 0.5.0 一致。
+
+## [0.5.0] - 未发布
+
+- 自定义来源支持 `method` 与 `body`：非 GET 请求把 body 作为 JSON 文本发出，并在缺省时补上 `content-type: application/json`；GET 携带 body 会直接报 `UNSUPPORTED`，而不是丢掉 body 后当成空响应。
+- 新增 `remainingField` / `remainingScale`：接口给的是**剩余**比例时按 `(1 - 剩余 / scale) * 100` 换算成已用百分比，支持点号路径（如 `quotaInfo.remainingFraction`）；字段缺失时不会因为 `num(null) === 0` 被误算成 100% 已用。
+- 网络白名单增加 `127.0.0.1`，用于把本机语言服务器的额度接口作为来源；该条目只有你自己配置的 sources 会用到。
+
+### 把本机语言服务器当作额度来源
+
+IDE 的语言服务器在 `127.0.0.1:<端口>` 上暴露 Connect 协议接口，例如
+`/exa.language_server_pb.LanguageServerService/GetUserStatus`，需要 IDE 自己的 CSRF 令牌，
+body 为 `{"wrapper_data":{}}`。这类接口不会返回 `used_percent`，所以要用
+`remainingField` 而不是 `usedField`：
+
+```json
+[
+  {
+    "vendor": "antigravity",
+    "label": "本地语言服务器",
+    "url": "http://127.0.0.1:<端口>/exa.language_server_pb.LanguageServerService/GetUserStatus",
+    "method": "POST",
+    "headers": {
+      "X-Codeium-Csrf-Token": "<IDE 的 CSRF 令牌>",
+      "Connect-Protocol-Version": "1"
+    },
+    "body": { "wrapper_data": {} },
+    "windows": [
+      {
+        "path": "<返回结构里额度列表的路径>",
+        "remainingField": "<该元素下剩余比例的字段，可为点号路径>",
+        "resetField": "<重置时间字段>",
+        "period": "session"
+      }
+    ]
+  }
+]
+```
+
+- `path` / `remainingField` 是占位符：不同版本的语言服务器返回结构不同，请按 `GetUserStatus` 的实际响应对照填写；填错时卡片会显示「接口有响应，但没有识别到额度窗口」，不会伪造数字。
+- 端口和令牌需要自己填：插件不扫描进程、不读取 IDE 的令牌文件，因此也不受 IDE 启动顺序影响。
+- 该令牌等同于你的 IDE 会话，不要贴到公开位置或提交进仓库。
+
 ## [0.4.2] - 未发布
 
 - 移除账号备注：账号名只显示检测到的身份，不再支持手填或改名（管理账号里的备注输入框一并移除）。

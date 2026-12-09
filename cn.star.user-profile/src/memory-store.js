@@ -9,6 +9,9 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const guard = require("./entry-guard.js");
+const recall = require("./failure-recall.js");
+const admission = require("./admission.cjs");
 
 const DEFAULT_USER_LIMIT = 1375;
 const DEFAULT_MEMORY_LIMIT = 2200;
@@ -35,7 +38,21 @@ const POLICY = [
   "Write declarative facts, not imperatives (\"User prefers concise replies\", not \"Always be concise\").",
   "There is no read action — this block is the snapshot. Use memory (add|replace|remove).",
   "If a store is over 80% capacity, replace/remove to consolidate before add. Over-limit writes are rejected, never truncated.",
+  // Grounding and correction rules, added after reviewing how other memory
+  // systems keep facts from silently drifting.
+  "Date every fact absolutely (\"since 2026-03-14\"), never relatively (\"since yesterday\") — a relative phrase is wrong by the next session.",
+  "Add rather than overwrite: when a fact changes, add the new entry and remove the superseded one, so the correction stays traceable.",
+  "When a new fact extends an existing entry, name that entry so the pair reads together.",
+  "The store redacts credentials mechanically on write (keys, tokens, passwords) and truncates oversized entries. That is a backstop, not permission: do not store secrets.",
 ].join("\n");
+
+/** A short, value-free note for a write result when the guard changed the text. */
+function sanitizeNote(clean) {
+  const parts = [];
+  if (clean.redactions.length) parts.push(`redacted: ${clean.redactions.join(", ")}`);
+  if (clean.truncated) parts.push(`truncated to ${guard.MAX_ENTRY_CHARS} chars`);
+  return parts.join("; ");
+}
 
 function homedir() {
   return os.homedir();
@@ -157,9 +174,15 @@ function usageString(used, limit) {
 }
 
 function readEntries(root, target) {
-  const file = fileFor(root, target);
-  if (!fs.existsSync(file)) return [];
-  return parseEntries(fs.readFileSync(file, "utf8"));
+  // Fail open: an unreadable, locked, or oversized profile must degrade to "no
+  // entries" instead of throwing inside prompt composition.
+  try {
+    const file = fileFor(root, target);
+    if (!fs.existsSync(file)) return [];
+    return parseEntries(fs.readFileSync(file, "utf8"));
+  } catch {
+    return [];
+  }
 }
 
 function writeEntries(root, target, entries) {
@@ -228,6 +251,27 @@ function targetEnabled(config, target) {
   return config.userProfileEnabled;
 }
 
+/**
+ * Is it safe to write this store?
+ *
+ * A missing file is fine — that is a first write. An existing file that cannot be
+ * read is not: `readEntries` fails open so prompt injection never throws, and an
+ * `add` on top of that empty list would rewrite the file and lose its entries.
+ * The write path asks this question and refuses instead.
+ */
+function storeReadable(root, target) {
+  const file = fileFor(root, target);
+  try {
+    if (!fs.existsSync(file)) return true;
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return false;
+    fs.accessSync(file, fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function applyAction(root, rawConfig, params) {
   const config = clampConfig(rawConfig || loadConfig(root));
   const action = String(params?.action || "").trim();
@@ -252,28 +296,55 @@ function applyAction(root, rawConfig, params) {
     return { success: false, error: 'action must be "add", "replace", or "remove"' };
   }
 
+  if (!storeReadable(root, target)) {
+    // A read that fails is not an empty store: writing now would replace entries
+    // that exist but could not be parsed.
+    return {
+      success: false,
+      target,
+      error: `cannot read the existing ${target} store; refusing to overwrite it`,
+    };
+  }
   ensureDir(root);
   const before = snapshot(root, target, config);
   const entries = before.entries.slice();
   const limit = before.limit;
 
   if (action === "add") {
-    const next = content.replace(/^\s+|\s+$/g, "");
+    const cleanAdd = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
+    const next = cleanAdd.text;
     if (!next) return fail(before, "content is required for add");
     if (entries.some((e) => e === next)) {
-      return ok(before, { duplicate: true, message: "no duplicate added" });
+      return ok(before, {
+        duplicate: true,
+        message: "no duplicate added",
+        ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
+      });
     }
+    // Admission runs before the write and before the budget check: a near-duplicate
+    // is a merge instruction, not an addition, and saying so is more useful than
+    // letting the store fill up first. The length limit stays with the budget check
+    // below so its message keeps naming the store it is about.
+    const verdict = admission.evaluate(next, entries);
+    if (!verdict.admit) return fail(before, verdict.reason);
     const proposed = serializeEntries(entries.concat([next]));
     const used = charCount(proposed);
     if (used > limit) {
+      // The store's limit is measured over serialized text, so the order is asked for
+      // directly rather than through evaluate's own budget accounting: two different
+      // measures of "full" would disagree and the advice would attach to neither.
+      const advice = admission.evictionAdvice(entries, {});
       return fail(
         before,
-        `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. Consolidate now: use replace to merge overlapping entries or remove stale ones (see current_entries), then retry this add.`,
-        { would_be: `${used}/${limit}` },
+        `${target} at ${before.usage}. Adding this entry (${charCount(next)} chars) would exceed the limit. ${advice.suggestion}`,
+        { would_be: `${used}/${limit}`, ...advice },
       );
     }
     writeEntries(root, target, entries.concat([next]));
-    return ok(snapshot(root, target, config), { added: true });
+    return ok(snapshot(root, target, config), {
+      added: true,
+      ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
+    });
   }
 
   if (!oldText) {
@@ -297,7 +368,8 @@ function applyAction(root, rawConfig, params) {
     return ok(snapshot(root, target, config), { removed: true });
   }
 
-  const next = content.replace(/^\s+|\s+$/g, "");
+  const cleanReplace = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
+  const next = cleanReplace.text;
   if (!next) return fail(before, "content is required for replace");
   entries[idx] = next;
   const proposed = serializeEntries(entries);
@@ -310,12 +382,19 @@ function applyAction(root, rawConfig, params) {
     );
   }
   writeEntries(root, target, entries);
-  return ok(snapshot(root, target, config), { replaced: true });
+  return ok(snapshot(root, target, config), {
+    replaced: true,
+    ...(cleanReplace.changed ? { sanitized: sanitizeNote(cleanReplace) } : {}),
+  });
 }
 
 function renderStoreBlock(title, marker, snap, enabled) {
   if (!enabled) return "";
-  const body = snap.entries.length ? snap.entries.join("\n§\n") : "(empty)";
+  // Numbered so the model can say "entry 3" when consolidating, and so a recall
+  // nudge can point at one fact instead of repeating the whole block.
+  const body = snap.entries.length
+    ? snap.entries.map((entry, i) => `${i + 1}. ${entry}`).join("\n§\n")
+    : "(empty)";
   const warn = snap.limit > 0 && snap.used / snap.limit >= 0.8
     ? "\n(over 80% — consolidate with replace/remove before add)"
     : "";
@@ -362,15 +441,21 @@ function skillLearningFragmentPath(home) {
 }
 
 function skillLearningNudgePath(home) {
-  return path.join(
-    home || homedir(),
-    ".pi-desktop",
-    "plugins",
-    "installed",
-    "cn.star.skill-learning",
-    "src",
-    "review-prompt.js",
-  );
+  // cn.star.skill-learning was consolidated into io.github.xideadev.skill-hub,
+  // so look for the installed copy under both layouts and prefer the current one.
+  const base = path.join(home || homedir(), ".pi-desktop", "plugins", "installed");
+  const candidates = [
+    path.join(base, "io.github.xideadev.skill-hub", "src", "review-prompt.js"),
+    path.join(base, "cn.star.skill-learning", "src", "review-prompt.js"),
+  ];
+  const found = candidates.find((file) => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  });
+  return found || candidates[0];
 }
 
 function skillLearningEnabled() {
@@ -480,9 +565,16 @@ function consumeNudge(root, rawConfig) {
 
 function buildFullInjection(root, rawConfig) {
   const own = buildInjection(root, rawConfig);
+  // The repair nudge talks about the MEMORY snapshot above it, so it is only
+  // meaningful when the plugin and the memory store are both enabled. Otherwise it
+  // would be consumed and injected while describing a block that is not there.
+  const repairConfig = clampConfig(rawConfig || loadConfig(root));
+  const repair = repairConfig.enabled && repairConfig.memoryEnabled ? recall.consumeRepair(root) : "";
   const extra = loadSkillLearningNudge();
   const nudge = consumeNudge(root, rawConfig);
-  return [own, extra, nudge].filter(Boolean).join("\n\n");
+  // Order matters: the repair nudge tells the model to consult the MEMORY
+  // snapshot above it, so it can never precede `own`.
+  return [own, repair, extra, nudge].filter(Boolean).join("\n\n");
 }
 
 module.exports = {
@@ -519,4 +611,15 @@ module.exports = {
   consumeNudge,
   loadNudgeState,
   buildFullInjection,
+  // Write-path guard and failure recall, re-exported so the extension and the
+  // tests reach them through the store rather than importing twice.
+  guard,
+  recall,
+  redactSecrets: guard.redactSecrets,
+  sanitizeEntry: guard.sanitizeEntry,
+  boundedText: guard.boundedText,
+  noteToolOutcome: recall.noteToolOutcome,
+  consumeRepair: recall.consumeRepair,
+  loadRecallState: recall.readState,
+  resetRecall: recall.resetRecall,
 };

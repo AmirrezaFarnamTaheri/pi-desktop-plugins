@@ -389,6 +389,45 @@ function awaitOrThrow(promise) {
   });
 }
 
+async function testArmedStorageOnObserve() {
+  const pi = makePiStub();
+  const tools = {};
+  pi.agent.registerTool = async (definition) => { tools[definition.name] = definition; };
+  pi.agent.unregisterTool = async () => {};
+  pi.services = { register: async () => {}, unregister: async () => {} };
+  let imported = false;
+  pi.browser.cdp = async ({ method, params }) => {
+    if (method === "Network.setCookie") return {};
+    if (method !== "Runtime.evaluate") throw new Error(`unexpected ${method} in storage test`);
+    const expression = String((params && params.expression) || "");
+    if (expression.includes("__jevFast")) {
+      return { result: { value: { url: "https://example.com/cart", title: "Cart", w: 800, h: 600, actions: [] } } };
+    }
+    if (expression.includes("createObjectStore")) {
+      imported = true;
+      return { result: { value: { localStorage: 1, sessionStorage: 0, indexedDB: 0, notes: [] } } };
+    }
+    throw new Error("unexpected evaluate in storage test");
+  };
+  const plugin = loadModule("main.js", pi);
+  await plugin.onLoad();
+  try {
+    const armed = await tools.storage_import.execute({
+      state: { origin: "https://example.com", localStorage: [["a", "b"]] },
+      keep: true,
+    });
+    assert.strictEqual(armed.reapply.armed, true, "the state is armed before any page is known");
+    const observed = await tools.jev_observe.execute({});
+    // Reading info.url before observe() resolved threw, the catch swallowed it,
+    // and the armed state was never applied during observation.
+    assert.ok(observed.storageSync && observed.storageSync.reapplied === true, "observation applies the armed state");
+    assert.strictEqual(imported, true, "the import page script ran");
+    console.log("  ✓ storage re-applied during observation");
+  } finally {
+    await plugin.onUnload();
+  }
+}
+
 // ---------------------------------------------------------------------------
 
 async function main() {
@@ -401,6 +440,7 @@ async function main() {
   console.log("loop:");
   await testRunManager();
   await testSkipFill();
+  await testArmedStorageOnObserve();
   console.log("\nALL TESTS PASSED ✅");
 }
 
@@ -408,3 +448,4 @@ main().catch((e) => {
   console.error(e);
   process.exit(1);
 });
+

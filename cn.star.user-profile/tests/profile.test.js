@@ -53,6 +53,9 @@ describe("cn.star.user-profile memory-store", () => {
     });
     assert.equal(over.success, false);
     assert.match(over.error, /exceed the limit/);
+    // The rejection used to end with advice and no order. Now it names the next move,
+    // and when nothing qualifies it says that instead of inventing a candidate.
+    assert.match(over.error, /retireable|Retire/, "the rejection says what to do next");
 
     const rep = store.applyAction(root, cfg, {
       target: "user",

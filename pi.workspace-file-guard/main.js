@@ -18,7 +18,8 @@ const {
   tmpLayout,
 } = require("./guard");
 
-const TOOLS = ["project_root", "check_path", "temp_env", "tmp_layout"];
+const TOOLS = ["project_root", "check_path", "temp_env", "tmp_layout", "assess_command",
+];
 
 async function workspacePath() {
   try {
@@ -102,6 +103,41 @@ async function toolTmpLayout(args) {
     hint:
       "Create these folders only when needed. Put throwaway files in Temp or scratch; keep durable source in the project tree.",
   });
+}
+
+const commandGuard = require("./lib/command-guard.cjs");
+const permissionPolicy = require("./lib/permission-policy.cjs");
+
+/**
+ * Advisory answer to "what would this command line do?".
+ * The plugin cannot intercept tool calls, so this is pre-flight advice, not
+ * enforcement: it decomposes the line and labels the decision with reasons.
+ *
+ * The trace is the part the classifier alone cannot give — which stage produced
+ * the verdict, in order, and which stages were never reached — and it is bounded,
+ * so a long line cannot make the answer grow without limit.
+ */
+async function toolAssessCommand(args) {
+  const command = args && typeof args.command === "string" ? args.command : "";
+  const result = commandGuard.assess(command);
+  let policy;
+  try {
+    const settings = await pi.plugin.getSettings();
+    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+  } catch {
+    // No settings surface: still explain the decision, in the default mode.
+    policy = permissionPolicy.decide(command);
+  }
+  return {
+    ok: true,
+    decision: result.decision,
+    reasons: result.reasons,
+    leaves: result.leaves,
+    policy: { mode: policy.mode, block: policy.block, reason: policy.reason },
+    trace: policy.trace,
+    traceTruncated: policy.traceTruncated,
+    note: "Advisory only: this plugin cannot intercept tool calls, so policy.block reflects the configured commandPolicy mode and is advice too. deny means do not run it without asking the user.",
+  };
 }
 
 async function onLoad() {
@@ -194,6 +230,25 @@ async function onLoad() {
       execute: (args) => toolTmpLayout(args),
     });
     registered.push("tmp_layout");
+
+    await pi.agent.registerTool({
+      name: "assess_command",
+      description:
+        "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a destructive option was found. Output redirection asks (unless a denied leaf already makes the line deny). Subshell syntax $( ) is not decomposed and asks. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
+      risk: "low",
+      schema: {
+        type: "object",
+        properties: {
+          command: {
+            type: "string",
+            description: "The exact command line you are about to run",
+          },
+        },
+        required: ["command"],
+      },
+      execute: (args) => toolAssessCommand(args),
+    });
+    registered.push("assess_command");
   } catch (error) {
     for (const name of registered.reverse()) {
       try {
@@ -216,4 +271,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, toolCheckPath, toolProjectRoot, toolTempEnv, toolTmpLayout };
+module.exports = { onLoad, onUnload, toolCheckPath, toolProjectRoot, toolTempEnv, toolTmpLayout, toolAssessCommand };

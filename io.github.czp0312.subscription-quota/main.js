@@ -14,6 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createAuth } = require("./lib/oauth");
 const { recommendAccounts } = require("./lib/recommendations");
+const { nextDelayMs } = require("./lib/refresh-policy.cjs");
 
 const REQUEST_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 60_000;
@@ -49,6 +50,7 @@ const DEFAULT_SETTINGS = {
   autoDetect: true,
   demoMode: false,
   refreshSeconds: 300,
+  adaptiveRefresh: false,
   credentials: {},
   sources: [],
   accounts: [],
@@ -83,6 +85,7 @@ async function getSettings() {
     autoDetect: raw.autoDetect !== false,
     demoMode: raw.demoMode === true,
     refreshSeconds,
+    adaptiveRefresh: raw.adaptiveRefresh === true,
     credentials: credentials && typeof credentials === "object" ? credentials : {},
     sources: Array.isArray(sources) ? sources : [],
     accounts: Array.isArray(accounts) ? accounts : [],
@@ -139,15 +142,28 @@ function hasFetch() {
   return typeof pi?.net?.fetch === "function";
 }
 
-async function httpJson(url, headers) {
+async function httpJson(url, headers, init) {
   if (!hasFetch()) {
     const error = new Error("宿主未提供 net.fetch");
     error.code = "UNSUPPORTED";
     throw error;
   }
+  const options = init && typeof init === "object" ? init : {};
+  const method = typeof options.method === "string" && options.method ? options.method.toUpperCase() : "GET";
+  const request = { url, method, headers, timeoutMs: REQUEST_TIMEOUT_MS };
+  if (options.body !== undefined) {
+    // A body is sent as text, and only for a non-GET request; a GET carrying a body
+    // is rejected by the host, and silently dropping it would look like an empty
+    // response rather than a misconfiguration.
+    if (method === "GET") throw Object.assign(new Error("GET 请求不能携带 body"), { code: "UNSUPPORTED" });
+    request.body = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
+    if (!headers || !Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+      request.headers = { ...(headers || {}), "content-type": "application/json" };
+    }
+  }
   let response;
   try {
-    response = await pi.net.fetch({ url, method: "GET", headers, timeoutMs: REQUEST_TIMEOUT_MS });
+    response = await pi.net.fetch(request);
   } catch {
     throw Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
   }
@@ -495,11 +511,21 @@ function mappedWindows(data, specs) {
       const resetField = spec.resetField ?? "reset_at";
       const resetRaw = item[resetField];
       const resetsAt = /seconds|_in_|_after_/.test(resetField) ? resetRelativeToNow(resetRaw) : resetRaw;
+      // A quota may be published as what is *left* rather than what was used.
+      // Antigravity's language server reports remainingFraction, so reading it as
+      // "used" would render the card exactly backwards.
+      const remainingRaw = spec.remainingField ? pickPath(item, spec.remainingField) : undefined;
+      let usedPercent = item[spec.usedField ?? "used_percent"];
+      // `num(null)` is 0, so a missing field must be excluded before the numeric test.
+      if (usedPercent == null && remainingRaw != null && num(remainingRaw) !== null) {
+        const scale = num(spec.remainingScale) ?? 1;
+        usedPercent = (1 - num(remainingRaw) / scale) * 100;
+      }
       const built = windowFrom({
         period,
         labelKey: PERIOD_LABEL_KEY[period],
         windowMinutes: minutes,
-        usedPercent: item[spec.usedField ?? "used_percent"],
+        usedPercent,
         resetsAt,
         used: item[spec.usedCountField ?? "used"] ?? null,
         limit: item[spec.limitField ?? "limit"] ?? null,
@@ -529,7 +555,10 @@ async function collectGeneric(settings, vendor) {
   const headers = { accept: "application/json", ...(source.headers ?? {}) };
   const token = (typeof source.token === "string" && source.token) || settingsToken(settings, vendor.id);
   if (token) headers.authorization = `${source.authScheme ?? "Bearer"} ${token}`;
-  const response = await httpJson(source.url, headers);
+  const response = await httpJson(source.url, headers, {
+    method: typeof source.method === "string" ? source.method : undefined,
+    body: source.body,
+  });
   if (response.status < 200 || response.status >= 300) {
     throw httpError(source.label || vendor.name, response);
   }
@@ -992,12 +1021,54 @@ function errorAccount(vendor, error) {
   };
 }
 
+/**
+ * Next poll delay for the whole panel. The panel polls every account on one
+ * timer, so the most urgent per-account plan wins. Only consulted when the
+ * `adaptiveRefresh` setting is on; `refreshSeconds` stays the user's cadence and
+ * is passed in as the base interval rather than being overridden elsewhere.
+ */
+function refreshPlanFor(accounts, now, refreshSeconds) {
+  const baseIntervalMs = Math.max(MIN_REFRESH_SECONDS, num(refreshSeconds) ?? 0) * 1000;
+  let plan = null;
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!Array.isArray(account?.windows) || !account.windows.length) continue;
+    let candidate;
+    try {
+      // `refresh-policy` caps the short interval by the base and keeps hostile
+      // input away from the arithmetic, so nothing here may throw.
+      candidate = nextDelayMs(
+        { windows: account.windows, active: account.status === "ok" },
+        now,
+        { baseIntervalMs },
+      );
+    } catch {
+      continue;
+    }
+    if (!plan || candidate.delayMs < plan.delayMs) plan = candidate;
+  }
+  return plan ?? { delayMs: baseIntervalMs, reason: "base" };
+}
+
+function refreshPlanOf(settings, accounts, now) {
+  return settings.adaptiveRefresh
+    ? refreshPlanFor(accounts, now, settings.refreshSeconds)
+    : null;
+}
+
 async function buildSnapshot({ force = false } = {}) {
   const now = Date.now();
   const snapshotEpoch = cacheEpoch;
   const settings = await getSettings();
   if (!force && cache && cache.snapshot?.demo === settings.demoMode && now - cache.at < CACHE_TTL_MS) {
-    return { ...cache.snapshot, accounts: recommendAccounts(cache.snapshot.accounts, now), cached: true };
+    const cachedAccounts = recommendAccounts(cache.snapshot.accounts, now);
+    // The plan is cheap arithmetic over the cached windows, so it is re-derived
+    // for this `now` instead of reusing a stale delay.
+    return {
+      ...cache.snapshot,
+      accounts: cachedAccounts,
+      refreshPlan: refreshPlanOf(settings, cachedAccounts, now),
+      cached: true,
+    };
   }
 
   const accounts = [];
@@ -1036,13 +1107,17 @@ async function buildSnapshot({ force = false } = {}) {
     for (const account of manualAccounts(settings.accounts)) accounts.push(account);
   }
 
+  const recommended = recommendAccounts(accounts);
   const snapshot = {
     ok: true,
     generatedAt: new Date().toISOString(),
     demo: settings.demoMode,
     autoDetect: settings.autoDetect,
     refreshSeconds: settings.refreshSeconds,
-    accounts: recommendAccounts(accounts),
+    // Null unless `adaptiveRefresh` is on, so the default fixed cadence is
+    // reported exactly as before.
+    refreshPlan: refreshPlanOf(settings, recommended, now),
+    accounts: recommended,
   };
   if (snapshotEpoch !== cacheEpoch) {
     // Refresh/login/logout occurred while fetching: never cache another epoch.
@@ -1117,4 +1192,4 @@ async function onUnload() {
   }
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke };
+module.exports = { onLoad, onUnload, onPanelInvoke, collectGeneric };

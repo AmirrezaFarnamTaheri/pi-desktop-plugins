@@ -134,8 +134,8 @@ const DEFAULT_RULES = [
     instruction: "A clear request to fix local spacing, alignment, overflow or styling, where the wanted result is stated or an existing standard or earlier correct state shows it. Pointing at an element, or calling it odd, inconsistent or hard to read, does not state a result. Never choose visual style, hierarchy, rendering or interaction for the person, never redesign, and never change behaviour. A known spacing problem does not license nearby restyling; assess only a part that is clearly separate and settled. When direction or scope is open, only observe: no acknowledgement, no worker, no question.",
   },
 ];
-const TEAM_KEYS = { communication: "communication", scope: "ticketScope", delivery: "delivery" };
-const TEAM_TITLES = { communication: "Communication", scope: "Ticket scope", delivery: "Delivery requirements" };
+const TEAM_KEYS = { communication: "communication", scope: "ticketScope", delivery: "delivery", delegation: "delegation" };
+const TEAM_TITLES = { communication: "Communication", scope: "Ticket scope", delivery: "Delivery requirements", delegation: "Delegation and judgment" };
 
 function teamDefault(name) {
   try {

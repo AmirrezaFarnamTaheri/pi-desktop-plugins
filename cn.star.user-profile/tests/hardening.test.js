@@ -1,0 +1,236 @@
+"use strict";
+
+/**
+ * Write-path hardening checks: mechanical redaction, entry bounding, numbered
+ * recall blocks, and failure-triggered recall.
+ *
+ * These are the claims the plugin makes about itself, so each one is exercised
+ * against a temp profile root rather than trusted by inspection.
+ */
+
+const { describe, it, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const store = require("../src/memory-store.js");
+const guard = require("../src/entry-guard.js");
+const recall = require("../src/failure-recall.js");
+
+const tempDirs = [];
+function makeTempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+describe("entry-guard: credential redaction", () => {
+  it("redacts provider tokens, keys, JWTs and assignments, and names the rules", () => {
+    const cases = [
+      ["uses ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4", "github-token", "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"],
+      ["key sk-proj-AbCdEfGhIjKlMnOpQrStUv", "openai-key", "sk-proj-AbCdEfGhIjKlMnOpQrStUv"],
+      ["slack xoxb-1234567890-abcdefghij", "slack-token", "xoxb-1234567890-abcdefghij"],
+      ["aws AKIAIOSFODNN7EXAMPLE", "aws-key-id", "AKIAIOSFODNN7EXAMPLE"],
+      ["db password=hunter2hunter2", "assignment", "hunter2hunter2"],
+      ["proxy http://user:supersecret@host:8080", "url-credentials", "supersecret"],
+      [
+        "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        "jwt",
+        "eyJhbGciOiJIUzI1NiJ9",
+      ],
+      [
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+        "private-key",
+        "MIIEow",
+      ],
+    ];
+
+    for (const [input, ruleId, secretFragment] of cases) {
+      const result = guard.redactSecrets(input);
+      assert.ok(result.redactions.includes(ruleId), `${ruleId} should fire for: ${input}`);
+      assert.equal(result.text.includes(secretFragment), false, `${ruleId} must remove the value`);
+      assert.ok(result.text.includes("[redacted"), `${ruleId} should leave a marker`);
+    }
+  });
+
+  it("leaves ordinary prose untouched", () => {
+    const text = "User prefers TypeScript, short answers, and pnpm over npm.";
+    const result = guard.redactSecrets(text);
+    assert.equal(result.text, text);
+    assert.deepEqual(result.redactions, []);
+  });
+
+  it("bounds long entries and normalises whitespace", () => {
+    const collapsed = guard.boundedText("  two\n\nlines\tspaced  ");
+    assert.equal(collapsed.text, "two lines spaced");
+    assert.equal(collapsed.truncated, false);
+
+    const long = guard.boundedText("y".repeat(guard.MAX_ENTRY_CHARS + 50));
+    assert.equal(long.truncated, true);
+    assert.equal([...long.text].length, guard.MAX_ENTRY_CHARS);
+    assert.ok(long.text.endsWith("…"));
+
+    const custom = guard.boundedText("z".repeat(40), 10);
+    assert.equal([...custom.text].length, 10);
+  });
+
+  it("reports whether sanitising changed the caller's text", () => {
+    const clean = guard.sanitizeEntry("User likes dark themes");
+    assert.equal(clean.changed, false);
+    assert.deepEqual(clean.redactions, []);
+
+    const dirty = guard.sanitizeEntry("token=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4");
+    assert.equal(dirty.changed, true);
+    assert.ok(dirty.redactions.includes("github-token"));
+  });
+});
+
+describe("user-profile store: the guard is on the write path", () => {
+  it("redacts a secret before it reaches USER.md", () => {
+    const root = makeTempDir("up-guard-");
+    const cfg = store.saveConfig(root, {});
+    const result = store.applyAction(root, cfg, {
+      action: "add",
+      target: "user",
+      content: "Deploy key is ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4 from the bot account",
+    });
+
+    assert.equal(result.success, true);
+    assert.match(result.sanitized, /redacted: github-token/);
+
+    const onDisk = fs.readFileSync(store.fileFor(root, "user"), "utf8");
+    assert.equal(onDisk.includes("ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"), false);
+    assert.ok(onDisk.includes("[redacted github token]"));
+  });
+
+  it("treats two different secrets as the same entry once redacted", () => {
+    const root = makeTempDir("up-guard-dup-");
+    const cfg = store.saveConfig(root, {});
+    const first = store.applyAction(root, cfg, {
+      action: "add",
+      target: "memory",
+      content: "API key ghp_AAAAAAAAAAAAAAAAAAAA",
+    });
+    assert.equal(first.added, true);
+
+    const second = store.applyAction(root, cfg, {
+      action: "add",
+      target: "memory",
+      content: "API key ghp_BBBBBBBBBBBBBBBBBBBB",
+    });
+    assert.equal(second.success, true);
+    assert.equal(second.duplicate, true, "both redact to one entry");
+  });
+
+  it("redacts on replace as well as add", () => {
+    const root = makeTempDir("up-guard-replace-");
+    const cfg = store.saveConfig(root, { userCharLimit: 400 });
+    store.applyAction(root, cfg, { action: "add", target: "user", content: "Old deploy note" });
+    const replaced = store.applyAction(root, cfg, {
+      action: "replace",
+      target: "user",
+      old_text: "Old deploy note",
+      content: "New deploy note password=correcthorsebattery",
+    });
+    assert.equal(replaced.success, true);
+    assert.match(replaced.sanitized, /redacted: assignment/);
+    assert.equal(
+      fs.readFileSync(store.fileFor(root, "user"), "utf8").includes("correcthorsebattery"),
+      false,
+    );
+  });
+
+  it("fails open when the profile file cannot be read", () => {
+    const root = makeTempDir("up-guard-read-");
+    // A directory where the store expects USER.md: readFileSync throws EISDIR.
+    fs.mkdirSync(store.fileFor(root, "user"), { recursive: true });
+    assert.deepEqual(store.readEntries(root, "user"), []);
+    assert.equal(store.buildInjection(root, store.saveConfig(root, {})).includes("(empty)"), true);
+  });
+
+  it("numbers recall entries so one fact can be named", () => {
+    const root = makeTempDir("up-guard-number-");
+    const cfg = store.saveConfig(root, {});
+    store.applyAction(root, cfg, { action: "add", target: "user", content: "Likes dark themes" });
+    store.applyAction(root, cfg, { action: "add", target: "user", content: "Works on Windows" });
+    const block = store.buildInjection(root, cfg);
+    assert.ok(block.includes("1. Likes dark themes"));
+    assert.ok(block.includes("2. Works on Windows"));
+  });
+});
+
+describe("failure-recall: repeated failures stage one nudge", () => {
+  it("triggers only when the same tool fails three times in the window", () => {
+    const root = makeTempDir("up-recall-");
+    assert.equal(recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT: no such file" }).triggered, false);
+    assert.equal(recall.noteToolOutcome(root, { name: "bash", failed: false }).triggered, false);
+    // Two failures inside the window is not a loop yet.
+    assert.equal(
+      recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT: no such file" }).triggered,
+      false,
+    );
+    const third = recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT: no such file" });
+    assert.equal(third.triggered, true);
+    assert.equal(third.code, "ENOENT");
+
+    const text = recall.consumeRepair(root);
+    assert.ok(text.includes("Recall before retrying"));
+    assert.ok(text.includes("`bash`"));
+    assert.ok(text.includes("ENOENT"));
+    assert.equal(recall.consumeRepair(root), "", "the nudge is delivered once");
+  });
+
+  it("keeps a bounded rolling window instead of counting forever", () => {
+    const root = makeTempDir("up-recall-mixed-");
+    recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT" });
+    recall.noteToolOutcome(root, { name: "Read", failed: true, error: "ENOENT" });
+    recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT" });
+    recall.noteToolOutcome(root, { name: "Grep", failed: true, error: "ENOENT" });
+    recall.noteToolOutcome(root, { name: "bash", failed: true, error: "ENOENT" });
+    // bash failed 3 times in the last 5 outcomes, so this one does trigger; the
+    // assertion below pins the window size rather than the absence of a trigger.
+    const state = recall.readState(root);
+    assert.equal(state.recent.length, recall.WINDOW);
+    assert.equal(state.pending.name, "bash");
+  });
+
+  it("survives a corrupt state file and unreadable profile root", () => {
+    const root = makeTempDir("up-recall-corrupt-");
+    fs.writeFileSync(recall.statePath(root), "{ this is not json", "utf8");
+    assert.deepEqual(recall.readState(root), { recent: [], pending: null });
+    assert.doesNotThrow(() => recall.noteToolOutcome(root, { name: "bash", failed: true, error: "X" }));
+    assert.equal(recall.consumeRepair(root), "");
+    assert.doesNotThrow(() => recall.noteToolOutcome("", { name: "bash", failed: true }));
+  });
+
+  it("lands in the injected prompt above the nudge lines", () => {
+    const root = makeTempDir("up-recall-inject-");
+    const cfg = store.saveConfig(root, { nudgeInterval: 0 });
+    store.applyAction(root, cfg, { action: "add", target: "memory", content: "Uses pnpm workspaces" });
+    for (let i = 0; i < 3; i += 1) {
+      store.noteToolOutcome(root, { name: "bash", failed: true, error: "EACCES: permission denied" });
+    }
+    const block = store.buildFullInjection(root, cfg);
+    const repairAt = block.indexOf("Recall before retrying");
+    const memoryAt = block.indexOf("MEMORY (agent notes)");
+    assert.ok(repairAt > -1, "the recall nudge is injected");
+    assert.ok(memoryAt > -1 && repairAt > memoryAt, "it follows the snapshot it refers to");
+    assert.ok(block.includes("EACCES"));
+    assert.equal(store.buildFullInjection(root, cfg).includes("Recall before retrying"), false);
+  });
+
+  it("extracts useful codes from error objects and strings", () => {
+    assert.equal(recall.errorCodeOf("ENOENT: no such file or directory"), "ENOENT");
+    assert.equal(recall.errorCodeOf({ code: "EACCES" }), "EACCES");
+    assert.equal(recall.errorCodeOf("command failed with TOOL_TIMEOUT after 30s"), "TOOL_TIMEOUT");
+    assert.equal(recall.errorCodeOf(""), "");
+    assert.equal(recall.errorCodeOf(null), "");
+  });
+});

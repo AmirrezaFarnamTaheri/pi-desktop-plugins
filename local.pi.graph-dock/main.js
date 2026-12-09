@@ -19,6 +19,9 @@
  */
 
 const languages=require("./shared/languages.cjs");
+const analysis = require("./shared/analysis.cjs");
+const symbols = require("./shared/symbols.cjs");
+const graphRecall = require("./shared/recall.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { workspaceChanges, changeState } = require("./shared/git.cjs");
@@ -103,23 +106,32 @@ function isLocalSpecifier(spec) {
   return spec.startsWith(".") || spec.startsWith("@/") || spec.startsWith("~/");
 }
 
+/**
+ * Resolve one specifier, reporting how confident the match is.
+ *
+ * `extracted` — the path as written exists, or an extensionless specifier was
+ * completed to a file with the same stem. `inferred` — it only matched through a
+ * guessed `index.*` file or a `.js` → `.ts`/`.tsx` substitution, which is a
+ * convention rather than a fact.
+ */
 function resolveSpecifier(fromFile, spec, index) {
-  const base = spec.startsWith("@/") || spec.startsWith("~/") ? spec.slice(2) : spec;
-  const target = spec.startsWith("@/") || spec.startsWith("~/")
-    ? path.join(index.root, base)
-    : path.resolve(path.dirname(fromFile), base);
+  const aliased = spec.startsWith("@/") || spec.startsWith("~/");
+  const base = aliased ? spec.slice(2) : spec;
+  const target = aliased ? path.join(index.root, base) : path.resolve(path.dirname(fromFile), base);
 
-  const candidates = [target];
+  const candidates = [{ path: target, kind: "extracted" }];
   if (!path.extname(target)) {
-    for (const ext of CODE_EXTENSIONS) candidates.push(`${target}${ext}`);
-    for (const ext of CODE_EXTENSIONS) candidates.push(path.join(target, `index${ext}`));
+    for (const ext of CODE_EXTENSIONS) candidates.push({ path: `${target}${ext}`, kind: "extracted" });
+    for (const ext of CODE_EXTENSIONS) candidates.push({ path: path.join(target, `index${ext}`), kind: "inferred" });
   } else if ([".js", ".mjs", ".cjs"].includes(path.extname(target))) {
     // TypeScript sources are commonly imported with a .js specifier.
     const stem = target.slice(0, -path.extname(target).length);
-    candidates.push(`${stem}.ts`, `${stem}.tsx`);
+    candidates.push({ path: `${stem}.ts`, kind: "inferred" });
+    candidates.push({ path: `${stem}.tsx`, kind: "inferred" });
   }
   for (const candidate of candidates) {
-    if (index.byPath.has(candidate)) return index.byPath.get(candidate);
+    const node = index.byPath.get(candidate.path);
+    if (node) return { target: node, kind: candidate.kind };
   }
   return null;
 }
@@ -181,14 +193,33 @@ function buildGraph(root, options) {
     }
     if (node.size > 0) node.loc = source.split("\n").length;
 
-    const seen = new Set();
-    const add=target=>{if(!target||target.id===node.id||seen.has(target.id))return;seen.add(target.id);edges.push({from:node.id,to:target.id});node.imports++;};
+    // One edge per pair. A self-import is kept: the file graph view does not draw
+    // it, but cycle analysis needs it. A duplicate pair is upgraded to the
+    // strongest evidence instead of being dropped, so an exact match is never
+    // recorded as a guess just because a speculative import came first.
+    const seen = new Map();
+    const RANK = { extracted: 3, inferred: 2, ambiguous: 1 };
+    const add = (target, kind) => {
+      if (!target) return;
+      const existing = seen.get(target.id);
+      if (existing) {
+        if ((RANK[kind] || 0) > (RANK[existing.kind] || 0)) {
+          existing.kind = kind;
+          existing.confidence = analysis.edgeConfidence(kind);
+        }
+        return;
+      }
+      const edge = { from: node.id, to: target.id, kind, confidence: analysis.edgeConfidence(kind) };
+      seen.set(target.id, edge);
+      edges.push(edge);
+      node.imports++;
+    };
     const extracted=languages.dependencies(source,file,index);
-    if(extracted!==null){for(const dep of extracted){if(dep.kind==='external')external++;else if(dep.kind==='unresolved')unresolved++;else for(const target of dep.files)add(index.byPath.get(target));}continue;}
+    if(extracted!==null){for(const dep of extracted){if(dep.kind==='external')external++;else if(dep.kind==='unresolved')unresolved++;else for(const target of dep.files)add(index.byPath.get(target),'extracted');}continue;}
     for (const spec of specifiersOf(source, `.${node.ext}`)) {
       if (!isLocalSpecifier(spec)) {external++;continue;}
-      const target = resolveSpecifier(file, spec, index);
-      if(!target){unresolved++;continue;}add(target);
+      const resolved = resolveSpecifier(file, spec, index);
+      if(!resolved){unresolved++;continue;}add(resolved.target, resolved.kind);
     }
   }
 
@@ -251,6 +282,23 @@ async function graphData(payload) {
     .filter((file) => git.changes[file] === "deleted" && !graph.nodes.some((node) => node.id === file))
     .map((file) => ({ id: file, change: "deleted" }));
 
+  // The structure questions a reviewer asks before touching a file. Four linear
+  // passes over an edge list that is already in memory — no extra IO.
+  const analysisLevels = analysis.levels(graph);
+  const analysisData = {
+    godNodes: analysis.godNodes(graph.nodes, graph.edges),
+    communities: analysis.communities(graph.nodes, graph.edges),
+    cycles: analysis.cycles(graph.nodes, graph.edges),
+    // A Map does not survive the panel bridge, so the payload carries plain data:
+    // the level per file id, the acyclic maximum, and the residual cycle members.
+    levels: {
+      byId: Object.fromEntries(analysisLevels.levels),
+      maxLevel: analysisLevels.maxLevel,
+      cycleMembers: analysisLevels.cycleMembers,
+    },
+    edgeConfidence: analysis.confidenceSummary(graph.edges),
+  };
+
   const data = {
     ok: true,
     root,
@@ -259,6 +307,7 @@ async function graphData(payload) {
     nodes,
     edges: graph.edges,
     deleted,
+    analysis: analysisData,
     externalImports: graph.external,
     unresolvedImports:graph.unresolved, unsupportedLanguages:graph.unsupportedLanguages, unreadableFiles:graph.unreadable, truncatedFiles:graph.truncatedFiles, analysisMode:graph.analysisMode,
     truncated: graph.truncated,
@@ -267,10 +316,123 @@ async function graphData(payload) {
       edges: graph.edges.length,
       changed: changed.length,
       groups: new Set(nodes.map((node) => node.group)).size,
+      communities: analysisData.communities.count,
+      cycles: analysisData.cycles.count,
     },
     scannedAt: now,
   };
   cache = { root, at: now, data };
+  return data;
+}
+
+/* ---------------------------------------------------------------- symbols */
+
+let symbolCache = { root: null, at: 0, data: null };
+const MAX_SYMBOL_FILES = 400;
+const MAX_SYMBOL_BYTES = 64 * 1024;
+
+/** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
+function collectSymbolSources(root) {
+  const entries = [];
+  const candidates = walk(root, MAX_FILES);
+  // Two caps can cut the set short: the walk limit and the symbol file limit.
+  // Either one means a caller must not read the result as complete.
+  let partial = candidates.length >= MAX_FILES;
+  for (const file of candidates) {
+    if (entries.length >= MAX_SYMBOL_FILES) {
+      partial = true;
+      break;
+    }
+    const ext = path.extname(file).toLowerCase().slice(1);
+    if (!symbols.supported.has(ext)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      // A supported file we cannot stat is a hole in the symbol set, not a complete
+      // scan of what happened to be visible.
+      partial = true;
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    if (stat.size > MAX_SYMBOL_BYTES) {
+      // Same reasoning as above: skipping a supported file silently let the response
+      // claim completeness while declarations were missing.
+      partial = true;
+      continue;
+    }
+    let source;
+    try {
+      source = fs.readFileSync(file, "utf8");
+    } catch {
+      partial = true;
+      continue;
+    }
+    entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });
+  }
+  // Carried on the array so every existing caller keeps working unchanged.
+  entries.partial = partial;
+  return entries;
+}
+
+/**
+ * The symbol graph, built on demand.
+ *
+ * Kept out of `graphData` deliberately: the panel polls the file graph every few
+ * seconds, and re-parsing every file for symbols on that path would tax the UI
+ * for an answer it only sometimes needs. Same 4 s window, separate cache entry.
+ */
+async function symbolData(payload) {
+  let graph = await graphData(payload || {});
+  if (!graph.ok) return graph;
+  let root = graph.root;
+  // Check the cache before collecting: otherwise every poll re-reads up to 400 files
+  // (~25 MiB) and throws the result away on the next line.
+  const hitAt = Date.now();
+  if (symbolCache.data && symbolCache.root === root && hitAt - symbolCache.at < CACHE_MS) {
+    return symbolCache.data;
+  }
+  let entries = collectSymbolSources(root);
+
+  // The file graph may be up to CACHE_MS old. If any file we are about to parse
+  // changed since that scan, rebuild both halves instead of mixing snapshots:
+  // otherwise a call edge can name an import the file no longer has.
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const stale = entries.some((entry) => {
+    const node = byId.get(entry.id);
+    if (!node) return true;
+    try {
+      return Math.round(fs.statSync(path.join(root, entry.id)).mtimeMs) !== node.mtime;
+    } catch {
+      return true;
+    }
+  });
+  if (stale) {
+    cache = { root: null, at: 0, data: null };
+    // The symbol payload is keyed to the same snapshot, so it goes stale with it.
+    symbolCache = { root: null, at: 0, data: null };
+    graph = await graphData(payload || {});
+    if (!graph.ok) return graph;
+    root = graph.root;
+    entries = collectSymbolSources(root);
+  }
+
+  const now = Date.now();
+  if (symbolCache.data && symbolCache.root === root && now - symbolCache.at < CACHE_MS) {
+    return symbolCache.data;
+  }
+  const built = symbols.buildSymbolGraph(entries, graph.edges, {
+    maxFiles: MAX_SYMBOL_FILES,
+    maxSymbols: 4000,
+  });
+  const data = {
+    ok: true,
+    root,
+    partial: symbols.isPartial(entries.partial, built),
+    ...built,
+    scannedAt: now,
+  };
+  symbolCache = { root, at: now, data };
   return data;
 }
 
@@ -300,6 +462,7 @@ async function onLoad(ctx) {
 
 async function onUnload() {
   cache = { root: null, at: 0, data: null };
+  symbolCache = { root: null, at: 0, data: null };
   const api = hostPi();
   if (api && api.commands && typeof api.commands.unregister === "function") {
     try {
@@ -318,7 +481,10 @@ async function onPanelInvoke(channel, payload = {}) {
       case "graph.impact": {
         const graph=await graphData({});if(!graph.ok)return graph;
         if(payload.root&&graph.root!==payload.root)return {ok:false,error:"Workspace changed; refresh the graph."};
-        return {ok:true,data:require("./shared/impact.cjs").impactOf(graph,payload.id)};
+        // The caller's own caps, forwarded so a bounded walk is reachable from the
+        // panel. A `filter` cannot cross the bridge, so only numbers are passed.
+        const caps={maxDepth:payload.maxDepth,maxNodes:payload.maxNodes};
+        return {ok:true,data:require("./shared/impact.cjs").impactOf(graph,payload.id,caps)};
       }
       case "graph.reveal": {
         const target = typeof payload.path === "string" ? payload.path : "";
@@ -334,6 +500,65 @@ async function onPanelInvoke(channel, payload = {}) {
         await api.fs.reveal(absolute);
         return { ok: true };
       }
+      case "graph.analysis": {
+        const graph = await graphData({});
+        if (!graph.ok) return graph;
+        if (payload.root && graph.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        return {
+          ok: true,
+          data: {
+            analysisMode: graph.analysisMode,
+            truncated: graph.truncated,
+            godNodes: graph.analysis.godNodes,
+            communities: graph.analysis.communities,
+            cycles: graph.analysis.cycles,
+            levels: graph.analysis.levels,
+            edgeConfidence: graph.analysis.edgeConfidence,
+          },
+        };
+      }
+      case "graph.recall": {
+        const graph = await graphData({});
+        if (!graph.ok) return graph;
+        if (payload.root && graph.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        const query = typeof payload.query === "string" ? payload.query : "";
+        if (!query.trim()) return { ok: false, error: "A query is required." };
+        return { ok: true, data: graphRecall.recall(graph, query, { limit: 10 }) };
+      }
+      case "graph.symbols": {
+        const built = await symbolData({});
+        if (!built.ok) return built;
+        if (payload.root && built.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        return {
+          ok: true,
+          data: {
+            root: built.root,
+            stats: built.stats,
+            partial: built.partial === true,
+            symbols: built.symbols,
+            calls: built.calls.length,
+            note: "Symbols and call edges are heuristic (INFERRED/AMBIGUOUS), not parser-exact.",
+          },
+        };
+      }
+      case "graph.callers": {
+        // Build from the active workspace, then reject a stale requested root: passing
+        // payload through would silently scan the previous project.
+        const built = await symbolData({});
+        if (!built.ok) return built;
+        if (payload.root && built.root !== payload.root) {
+          return { ok: false, error: "Workspace changed; refresh the graph." };
+        }
+        const found = symbols.callersOf(built, payload.symbol);
+        if (!found) return { ok: false, error: `unknown symbol: ${payload.symbol}` };
+        return { ok: true, data: { root: built.root, ...found } };
+      }
       default:
         return { ok: false, error: `unknown channel ${channel}` };
     }
@@ -348,5 +573,15 @@ module.exports = {
   onPanelInvoke,
   activate: onLoad,
   deactivate: onUnload,
-  __internals: { buildGraph, specifiersOf, changeState, readGitChanges, graphData },
+  __internals: {
+    buildGraph,
+    specifiersOf,
+    changeState,
+    readGitChanges,
+    graphData,
+    symbolData,
+    collectSymbolSources,
+    analysis,
+    symbols,
+  },
 };

@@ -100,6 +100,45 @@
             }
           }
         }
+      },
+      {
+        "name": "assess_command",
+        "description": "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf; redirection asks, and $( ) is not decomposed so it asks. Also returns an ordered, bounded stage trace (classify → credential → mode → decision) so a verdict can be audited rather than taken on trust. Cannot intercept tool calls; the answer is advice, not enforcement.",
+        "risk": "low",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The exact command line you are about to run"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    ],
+    "settings": [
+      {
+        "key": "commandPolicy",
+        "title": "Shell command policy (advisory until wired to tool_call)",
+        "type": "select",
+        "default": "observe",
+        "enum": [
+          {
+            "label": "Observe (report only)",
+            "value": "observe"
+          },
+          {
+            "label": "Deny (block denied commands and credential reads)",
+            "value": "deny"
+          },
+          {
+            "label": "Strict (also block unclassified commands)",
+            "value": "strict"
+          }
+        ]
       }
     ]
   },

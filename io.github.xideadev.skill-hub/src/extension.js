@@ -6,10 +6,114 @@ const store = require("./skill-store.js");
 const learningStore = require("./learning-store.js");
 const prompts = require("./review-prompt.js");
 const compose = require("./prompt-compose.js");
+const rank = require("./skill-rank.js");
+const trial = require("./skill-trial.js");
+const gateEngine = require("./skill-gate.js");
+
+/**
+ * Process-local strike ledger for `skill_trial`. Deliberately not persisted:
+ * it only annotates an answer ("this shape was already rejected N times"), and
+ * a restart is allowed to forget. Nothing is blocked either way.
+ */
+const trialLedger = trial.createLedger();
 
 const PLUGIN_ID = "io.github.xideadev.skill-hub";
-const PLUGIN_VERSION = "0.2.0";
+const PLUGIN_VERSION = "0.3.0";
 const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
+
+/* ------------------------------------------------------------ opt-in ranker */
+
+/** "off" unless the host setting says "on". Resolved once per process. */
+let rankerModeFromHost = "off";
+const skillIndexCache = rank.createIndexCache({ maxEntries: 8 });
+
+function normalizeRankerMode(value) {
+  return String(value == null ? "" : value).trim().toLowerCase() === "on" ? "on" : "off";
+}
+
+/** Ask the host once for the setting; any failure leaves ranking off. */
+function primeRankerMode(pi) {
+  try {
+    if (!pi || !pi.plugin || typeof pi.plugin.getSettings !== "function") return;
+    Promise.resolve(pi.plugin.getSettings())
+      .then((settings) => {
+        rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+      })
+      .catch(() => {
+        /* stays off */
+      });
+  } catch {
+    /* stays off */
+  }
+}
+
+/** The user's turn text, wherever this host build puts it. */
+function queryText(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  if (typeof payload.prompt === "string") return payload.prompt;
+  if (typeof payload.content === "string") return payload.content;
+  if (Array.isArray(payload.content)) {
+    return payload.content
+      .map((part) => (typeof part === "string" ? part : part && typeof part.text === "string" ? part.text : ""))
+      .join(" ");
+  }
+  return "";
+}
+
+/**
+ * Rank and gate the enabled skills for this turn.
+ *
+ * Returns `Map(id → provenance note)`, an empty Map when nothing cleared the
+ * gate, or null when ranking is unavailable — the caller then injects the full
+ * index exactly as before. Never throws: a ranker bug must not cost a turn.
+ */
+function selectRankedSkills(skills, payload) {
+  try {
+    const query = queryText(payload).trim();
+    if (!query) return null;
+
+    const docs = skills.map((skill) => ({
+      id: skill.id,
+      path: skill.path || "",
+      name: skill.name || "",
+      description: skill.desc || "",
+      body: skill.content || "",
+    }));
+    // Fingerprint every field the index and the ranker read: a body edit that
+    // keeps the same length ("staging" -> "testing") must invalidate the cache.
+    const digest = (text) => {
+      let hash = 2166136261;
+      for (let i = 0; i < text.length; i += 1) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return (hash >>> 0).toString(36);
+    };
+    const key = docs
+      .map((doc) => `${doc.id}:${digest([doc.name, doc.description, doc.body].join("\u0000"))}`)
+      .sort()
+      .join("|");
+    const index = skillIndexCache.get(key, () => rank.buildIndex(docs));
+    // The gate must judge the same text the ranker scored: pass name, description
+    // and body through, not just the id (aliases like "resumable backfill" live in
+    // the body, so id-only overlap rejected correct matches).
+    const byId = new Map(docs.map((doc) => [doc.id, doc]));
+    const candidates = rank.rankSkills(docs, query, { limit: 5, index }).map((entry) => {
+      const doc = byId.get(entry.id) || { name: "", description: "", body: "" };
+      return { ...entry, name: doc.name, description: doc.description, text: doc.body };
+    });
+    const kept = gateEngine.gate(candidates, query, { maxSelect: 2 });
+
+    const picked = new Map();
+    for (const entry of kept) {
+      const skill = skills.find((candidate) => candidate.id === entry.id);
+      picked.set(entry.id, `ranked locally; source: ${skill && skill.path ? skill.path : "skill-hub"}`);
+    }
+    return picked;
+  } catch {
+    return null;
+  }
+}
 
 let Type;
 try {
@@ -64,6 +168,81 @@ function buildParameters() {
     },
     required: ["action", "name"],
   };
+}
+function numberParam(description) {
+  if (Type) return Type.Optional(Type.Number({ description }));
+  return { type: "number", description };
+}
+
+/** Parameters for `skill_trial`: labelled queries plus the candidate description. */
+function buildTrialParameters() {
+  const queriesDescription = "Labelled query set: { text, expect: \"trigger\" | \"no-trigger\" }";
+  if (Type) {
+    return Type.Object({
+      queries: Type.Array(
+        Type.Object({
+          text: Type.String({ description: "Query text, as a user would type it" }),
+          expect: Type.String({ description: "\"trigger\" or \"no-trigger\"" }),
+        }),
+        { description: queriesDescription },
+      ),
+      candidate: stringParam("Proposed description to test"),
+      incumbent: stringParam("Current description to beat; defaults to the on-disk skill named by name", true),
+      name: stringParam("Skill id whose on-disk description is the incumbent", true),
+      margin: numberParam("Minimum mean delta worth claiming (default 0.01)"),
+      z: numberParam("Confidence multiplier on the standard error (default 2)"),
+      falseTriggerTolerance: numberParam("Allowed rise in false triggers (default 0)"),
+      regressionTolerance: numberParam("Allowed drop in true triggers (default 0)"),
+      maxQueries: numberParam("Cap on scored queries (default 400)"),
+    });
+  }
+  return {
+    type: "object",
+    properties: {
+      queries: {
+        type: "array",
+        description: queriesDescription,
+        items: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Query text, as a user would type it" },
+            expect: { type: "string", description: "\"trigger\" or \"no-trigger\"" },
+          },
+          required: ["text", "expect"],
+        },
+      },
+      candidate: { type: "string", description: "Proposed description to test" },
+      incumbent: { type: "string", description: "Current description to beat; defaults to the on-disk skill named by name" },
+      name: { type: "string", description: "Skill id whose on-disk description is the incumbent" },
+      margin: { type: "number", description: "Minimum mean delta worth claiming (default 0.01)" },
+      z: { type: "number", description: "Confidence multiplier on the standard error (default 2)" },
+      falseTriggerTolerance: { type: "number", description: "Allowed rise in false triggers (default 0)" },
+      regressionTolerance: { type: "number", description: "Allowed drop in true triggers (default 0)" },
+      maxQueries: { type: "number", description: "Cap on scored queries (default 400)" },
+    },
+    required: ["queries", "candidate"],
+  };
+}
+
+/**
+ * The incumbent description, read from disk when the caller did not pass one.
+ * Read-only: a trial never writes a skill file.
+ */
+function lookupSkillDescription(name) {
+  const clean = String(name || "").trim();
+  if (!clean) return null;
+  try {
+    const all = [...store.scanAllGlobalSkills()];
+    try {
+      all.push(...store.scanSkillsInDir(store.getProjectSkillsDir(turn.cwd || process.cwd()), "project"));
+    } catch {
+      /* the project scan is best effort */
+    }
+    const found = all.find((skill) => skill.id === clean) || all.find((skill) => skill.name === clean);
+    return found ? String(found.desc || "") : null;
+  } catch {
+    return null;
+  }
 }
 
 const turn = {
@@ -159,6 +338,8 @@ function isBlockedSkillsWrite(toolName, input) {
  * 3. Queues non-trivial finished turns for background skill-learning review
  */
 function skillHubExtension(pi) {
+  // The host setting decides whether ranking runs at all; off unless "on".
+  primeRankerMode(pi);
   try {
     learningStore.migrateNestedLearned(learningStore.learnedRoot({ scope: "global" }));
   } catch {
@@ -225,6 +406,52 @@ function skillHubExtension(pi) {
     });
   }
 
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "skill_trial",
+      label: "Skill trial",
+      description:
+        "Measure a proposed skill description against the current one instead of guessing. Runs a paired comparison over a caller-supplied labelled query set using the local ranker only (no model call, nothing written): deterministic hash split into train and held-out, per-query deltas averaged within each expect group, false-trigger and regression gates before any statistics, then a three-way verdict. Accept requires the lower confidence bound to clear the margin on both splits; a candidate that fires more false triggers or loses true triggers is rejected with the gate named. A proposal whose shape was already rejected repeatedly within this process comes back with cooled: true and a reason — the trial still runs to completion and nothing is persisted.",
+      parameters: buildTrialParameters(),
+      async execute(_id, params) {
+        try {
+          const queries = Array.isArray(params && params.queries) ? params.queries : [];
+          const candidate = typeof (params && params.candidate) === "string" ? params.candidate : "";
+          let incumbent = typeof (params && params.incumbent) === "string" ? params.incumbent : "";
+          let incumbentSource = incumbent ? "argument" : "empty";
+          if (!incumbent && params && typeof params.name === "string") {
+            const fromDisk = lookupSkillDescription(params.name);
+            if (fromDisk !== null) {
+              incumbent = fromDisk;
+              incumbentSource = "on-disk";
+            }
+          }
+          const result = trial.runTrial({
+            queries,
+            incumbent,
+            candidate,
+            options: {
+              margin: params && params.margin,
+              z: params && params.z,
+              falseTriggerTolerance: params && params.falseTriggerTolerance,
+              regressionTolerance: params && params.regressionTolerance,
+              maxQueries: params && params.maxQueries,
+              skillName: params && typeof params.name === "string" && params.name ? params.name : undefined,
+              // Read-only annotation: the ledger never blocks or changes a
+              // verdict, it only says whether this shape was already rejected
+              // enough times to make resubmitting it pointless.
+              ledger: trialLedger,
+              now: Date.now(),
+            },
+          });
+          return textResult({ tool: "skill_trial", incumbentSource, ...result });
+        } catch (err) {
+          return errorResult(String(err && err.message ? err.message : err));
+        }
+      },
+    });
+  }
+
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("learn", {
       description: "Distill a reusable learned skill from a path, URL, or this conversation",
@@ -246,8 +473,11 @@ function skillHubExtension(pi) {
     });
   }
 
-  pi.on("before_agent_start", (payload, ctx) => {
+  pi.on("before_agent_start", async (payload, ctx) => {
     resetTurn(ctx);
+    // The agent sidecar holds its own copy of the mode, set once at load. Without
+    // this the setting only takes effect after the extension reloads.
+    await refreshRankerMode(pi);
     try {
       const cfg = readConfigSafe();
       const workspace = (ctx && ctx.cwd) || process.cwd();
@@ -271,10 +501,27 @@ function skillHubExtension(pi) {
       const directInjections = [];
       const indexList = [];
 
+      // Opt-in local ranking (see README). A null result means ranking is off or
+      // unavailable, and the plain full index is injected exactly as before.
+      const ranked = normalizeRankerMode(rankerModeFromHost) === "on"
+        ? selectRankedSkills(activeSkills, payload)
+        : null;
+
       for (const skill of activeSkills) {
         if (cfg.directInjections && cfg.directInjections[skill.id]) {
           directInjections.push(`\n\n--- [Skill: ${skill.name}] ---\n${skill.content}\n`);
-        } else {
+        }
+      }
+      if (ranked) {
+        // The gate returned a short list (possibly empty): inject only that, with
+        // provenance, so the model knows why each skill was offered.
+        for (const skill of activeSkills) {
+          const note = ranked.get(skill.id);
+          if (note) indexList.push(`- \`${skill.name}\` — ${skill.desc} (${note})`);
+        }
+      } else {
+        for (const skill of activeSkills) {
+          if (cfg.directInjections && cfg.directInjections[skill.id]) continue;
           indexList.push(`- \`${skill.name}\` — ${skill.desc}`);
         }
       }
@@ -420,3 +667,15 @@ function skillHubExtension(pi) {
 
 module.exports = skillHubExtension;
 module.exports.default = skillHubExtension;
+
+/** Re-read `skillRanker` from the host; used by the settingsChanged handler. */
+module.exports.refreshRankerMode = async (pi) => {
+  try {
+    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
+      ? await pi.plugin.getSettings()
+      : null;
+    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+  } catch {
+    rankerModeFromHost = "off";
+  }
+};
