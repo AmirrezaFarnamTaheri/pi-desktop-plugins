@@ -41,22 +41,45 @@ The tests reside in each plugin's normal test directory and run via `npm test`; 
 - Runtime fixes: [run 48317442425](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48317442425) passed all three jobs.
 - Final lexical and legacy privacy regression tests: [run 48317921468](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48317921468) is the test-first revision; [run 48318017578](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48318017578) verifies its implementation. Consult the current PR head checks for final status.
 
+## Continuation checkpoint — persistence, restart recovery and provider integrity
+
+The resumed implementation extends A01, A03, E05 and E06. It is still on PR #7, not merged.
+
+| Work item | Delivered | Evidence |
+| --- | --- | --- |
+| A01 | Serialize all keypool store operations that can recover or mutate files. Acquire both provider locks in stable order during migration; remove the backup before the primary to avoid accidental resurrection. | Two-store contention and multi-lock failure/release regression tests |
+| E06 | Keep a verified previous workflow revision, reject a stale loaded revision, enforce size/schema checks, and use an optional atomic-write capability provided by the workbench. Commit terminal state before removing worker evidence. | Interrupted write, missing primary, stale revision, optional capability and failed-cleanup regression tests |
+| A03/E05 | Store exact-request cooldown digests and deadlines in a bounded versioned ledger in the plugin data directory. Validate on read, merge deadlines monotonically under cooperative lock, reject invalid or full ledgers, retain process-local protection if persistence fails. | Restart, corruption, independent ledger handles and deadline expiry tests |
+| E05 | Preserve the stricter cooldown/known quota state on credential migration, including crash-repeated duplicate adoption. Reject committed requests with no verifiable session pin and invalidate pins when credentials are replaced or removed. | Migration, duplicate adoption, account routing and host-contract tests |
+
+### Verification
+
+- [Eight regression failures reproduced](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48319079409) on test-first commit `047bd3b`. [All three jobs passed](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48319382213) on implementation `4856020`.
+- [Three further regression failures reproduced](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48319863159) on `ac8bd75`; [all three jobs passed](https://github.com/AmirrezaFarnamTaheri/pi-desktop-plugins/actions/runs/48320060116) on `dac1bb6`. Additional ledger and migration integrity assertions are in `54c2d69`; consult the current head run before accepting the checkpoint.
+
+### Operator recovery and limitations
+
+- Superagent writes `.superagent/state.json.previous` before replacing the primary. If state is missing or invalid, stop the orchestrator and workers, preserve both files, inspect the previous revision and reconcile tickets, worktrees, reports and any external actions before explicitly restoring it. Never replay a worker just because the backup says it was running. The workbench's optional atomic write protects individual files; native fallback retains and verifies the previous revision but does not implement transactional compare-and-swap or guarantee filesystem durability.
+- Subscription Quota stores `quota-cooldowns.json` in its private plugin data directory. The ledger contains exact-request hashes, statuses and deadlines, not raw credentials or URLs. A damaged ledger blocks requests; preserve and inspect it rather than deleting it to bypass a cooldown. Hashes are still sensitive metadata. Hosts without the data-path capability retain only process-local cooldowns. Ledger writes cooperate across processes, but the network request itself is not covered by a distributed reservation.
+- Keypool migration intentionally chooses the stricter known restriction when a duplicate is encountered. No session pin crosses provider IDs. A committed request without a known session pin is refused; overlapping responses sharing a session cannot be fully distinguished without a native request identity.
+- No native-host run, power-loss certification or distributed exactly-once dispatch guarantee is claimed.
+
 ## Remaining architecture and expansion work
 
 The concrete F01–F15 remediation is implemented within the existing runtime contracts. The architecture and expansion proposals are broader than these defects; do not mark them wholly complete based solely on a passing unit suite.
 
 | Track | Delivered in this PR | Further acceptance work |
 | --- | --- | --- |
-| A01 – persistence consolidation | Shared bounded reads, durable writes and cooperative locks; keypool and profile adoption; state schema protection | Native-host transactional state API, lock recovery with fencing, fully serialized migration/recovery across independent processes and crash-injection testing |
+| A01 – persistence consolidation | Shared bounded reads and durable writes; recovery-aware provider transactions and ordered migration locks; profile locks; workflow revision recovery | Native-host transactional state API, lock recovery with fencing, fully serialized migration/recovery across independent processes and crash-injection testing |
 | A02 – security consolidation | Shared privacy rules, common confirmation patterns and conservative read/write boundaries | Capability-specific host authorization, robust shell parsing, privacy threat model and platform-specific boundary tests |
-| A03 – host lifecycle / scheduling / diagnostics | Target-scoped cleanup, cancellation, cooldowns and structured diagnostics | Native Pi Desktop capability matrix and live multi-target testing, common lifecycle/diagnostic contracts, persistent scheduler and restart-safe cooldown state |
+| A03 – host lifecycle / scheduling / diagnostics | Target-scoped cleanup, cancellation, persistent exact-request quota cooldowns and structured diagnostics | Native Pi Desktop capability matrix and live multi-target testing, common lifecycle/diagnostic contracts, persistent scheduler and provider-wide distributed reservations |
 | A04 – retrieval consolidation | Common Unicode normalization, content-addressed snapshots and stronger cache identity | Benchmark corpus, parser accuracy metrics, bounded incremental indexing and cross-plugin retrieval evaluation |
 | E01 – repository intelligence | Consistent dependency/symbol source capture, lexical recall, cycle/blocked distinction, bounded source evidence | Optional parser-backed cross-language symbol resolution and incremental index with accuracy/performance benchmarks |
 | E02 – governed memory | Redaction, bounded reads, lock-protected mutations and safe response rendering | Versioned provenance/retention metadata, explicit user review/deletion/export controls, migration and conflict-resolution UX |
 | E03 – skill evaluation | Multilingual lexical ranker and stronger content fingerprint; existing paired local skill trials retained | Real task-outcome evaluation datasets, held-out usage observations, model/cost/latency measurements and controlled promotion gates |
 | E04 – secure browser automation | Origin/target-scoped storage, validated cookie outcomes and cleanup | Native host verification of pinned target identity across navigation, permission UX, isolation for same-origin target switches and live browser integration coverage |
-| E05 – provider resource management | Correct Retry-After, cooldown enforcement, locking and stale probe protection | OS credential-vault integration where host support exists, persistent account-wide quota/cost budgets and telemetry; no unauthorized credential sharing or rate-limit bypass |
-| E06 – recoverable orchestration | Missing vs unreadable state discrimination and schema checks | Atomic host-side state commits, durable intent/outbox and idempotent worker dispatch, restart reconciliation and recovery/failure-injection scenarios |
+| E05 – provider resource management | Correct Retry-After, persisted request cooldowns, conservative migration, committed-session guards and stale probe protection | OS credential-vault integration where host support exists, persistent account-wide quota/cost budgets and telemetry; no unauthorized credential sharing or rate-limit bypass |
+| E06 – recoverable orchestration | Missing vs unreadable state discrimination, schema/size checks, verified previous revision and pre-cleanup state commit | Native-host transactional state commits, durable intent/outbox and idempotent worker dispatch, restart reconciliation and recovery/failure-injection scenarios |
 
 ## Residual constraints
 
@@ -64,7 +87,7 @@ The concrete F01–F15 remediation is implemented within the existing runtime co
 - Cooperative file locks serialize participating writers, not external editors. An abandoned lock requires explicit operator recovery. Backup and rename behavior is tested with fault simulation, not a proof of durability under every filesystem, power loss, or process crash.
 - Path and content filtering are deliberately best-effort. The workspace itself is not a confidentiality boundary; unknown secret formats and concurrent filesystem changes cannot be ruled out.
 - Static graph and symbol extraction is heuristic. Source reads are internally consistent per file, not a globally atomic filesystem snapshot.
-- Quota cooldowns in the subscription monitor are process-local and keyed by the exact request identity. They do not prove provider-wide or cross-process rate-limit coordination.
+- Quota cooldowns in the subscription monitor persist by exact request identity where the host provides a private data directory. Cooperative ledger writes do not establish provider-wide or distributed request reservations; hosts without that capability use process-local state.
 - Local Git cloning was blocked by the execution environment's DNS. Changes were published through the authenticated repository connector and exercised by remote CI; no native desktop tests or local clean-clone verification are claimed.
 
 **Release gate:** preserve the unmerged PR, require green checks on the final head, review security-sensitive changes, and verify native-host assumptions before treating the broader architecture and feature program as complete.
