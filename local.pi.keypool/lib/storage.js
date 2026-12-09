@@ -173,12 +173,26 @@ function fsyncDirectory(dir) {
 /* ----------------------------------------------------------- read and repair */
 
 function readTextFile(file) {
+  let fd;
   try {
-    return fs.readFileSync(file, "utf8");
+    fd = fs.openSync(file, "r");
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Not a regular pool file.");
+    const tooLarge = () => new Error(path.basename(file) + " is larger than " + MAX_FILE_BYTES + " bytes; refusing to load it.");
+    if (stat.size > MAX_FILE_BYTES) throw tooLarge();
+    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (!count) break;
+      offset += count;
+    }
+    if (offset > MAX_FILE_BYTES) throw tooLarge();
+    return buffer.subarray(0, offset).toString("utf8");
   } catch (error) {
     if (error && error.code === "ENOENT") return null;
     throw error;
-  }
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function backupPathFor(file) {
@@ -229,7 +243,7 @@ function quarantineFile(file, date) {
  * A structural problem (an absurdly large file) still throws: that is not a
  * corruption to route around, it is a file this plugin must not load.
  */
-function readJsonReported(file) {
+function readJsonReported(file, validate = () => true) {
   const raw = readTextFile(file);
   let reason = null;
   let quarantine = { path: null, error: null };
@@ -238,7 +252,9 @@ function readJsonReported(file) {
       throw new Error(`${path.basename(file)} is larger than ${MAX_FILE_BYTES} bytes; refusing to load it.`);
     }
     try {
-      return { value: JSON.parse(raw), source: "file", file, quarantined: null, backup: null, reason: null };
+      const value = JSON.parse(raw);
+      if (!validate(value)) throw new Error("Invalid pool document schema");
+      return { value, source: "file", file, quarantined: null, backup: null, reason: null };
     } catch (cause) {
       reason = cause instanceof Error ? cause.message : String(cause);
     }
@@ -258,7 +274,7 @@ function readJsonReported(file) {
     let valid = false;
     try {
       value = JSON.parse(backupRaw);
-      valid = true;
+      valid = validate(value);
     } catch {
       /* the backup is corrupt too */
     }
@@ -351,6 +367,10 @@ function createStore(dir, options) {
   ensureDir(dir);
   const settings = options && typeof options === "object" ? options : {};
   const onReport = typeof settings.onReport === "function" ? settings.onReport : null;
+  const validPool = (providerId) => (value) => Boolean(value && typeof value === "object" &&
+    value.version === 1 && Array.isArray(value.keys) &&
+    (value.providerId === undefined || value.providerId === providerId) &&
+    value.keys.every(key => key && typeof key === "object" && !Array.isArray(key)));
   const notify = (report) => {
     if (!onReport) return;
     if (report.source === "file" || report.source === "absent") return;
@@ -366,13 +386,13 @@ function createStore(dir, options) {
     file: (providerId) => poolFile(dir, providerId),
     /** The parsed document; an unreadable file is quarantined, not thrown. */
     read(providerId) {
-      const report = readJsonReported(poolFile(dir, providerId));
+      const report = readJsonReported(poolFile(dir, providerId), validPool(providerId));
       notify(report);
       return report.value;
     },
     /** The same read, with the path it took: file / backup / empty / absent. */
     readReported(providerId) {
-      const report = readJsonReported(poolFile(dir, providerId));
+      const report = readJsonReported(poolFile(dir, providerId), validPool(providerId));
       notify(report);
       return report;
     },

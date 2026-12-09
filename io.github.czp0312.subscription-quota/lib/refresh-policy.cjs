@@ -187,6 +187,11 @@ function nextDelayMs(account, now, options) {
   // Rule 3: nothing is urgent.
   if (!chosen) chosen = { ms: Math.max(0, cfg.baseIntervalMs), reason: "base" };
 
+  // A known reset is an absolute deadline, not a polling cadence.
+  if (chosen.reason === "exhausted-until-reset") {
+    return { delayMs: Math.max(0, chosen.ms), reason: chosen.reason };
+  }
+
   // Rule 4: an idle account is polled less often, but never less than the floor.
   if (!active) {
     const multiplier = Math.max(1, cfg.idleMultiplier);
@@ -201,8 +206,8 @@ function nextDelayMs(account, now, options) {
 
 /**
  * Retry delay after a failed poll. A `Retry-After` value (minimum 5 s) outranks
- * the exponential; otherwise `baseMs · 2^min(failures, 6)`. Both are capped by
- * `maxBackoffMs`. No jitter, so the result stays predictable for callers.
+ * the exponential; otherwise `baseMs · 2^min(failures, 6)`. Only exponential backoff is capped by
+ * `maxBackoffMs`; the explicit server delay is a minimum. No jitter, so the result stays predictable for callers.
  *
  * @param {number} failures  consecutive failures; junk counts as 0.
  * @param {number} [baseMs]  first-step delay; defaults to 60 s.
@@ -215,7 +220,7 @@ function backoffDelayMs(failures, baseMs, retryAfterMs, options) {
   const maxBackoffMs = Math.max(0, cfg.maxBackoffMs);
   const retryAfter = numberOrNull(retryAfterMs);
   if (retryAfter !== null && retryAfter >= 0) {
-    return Math.min(maxBackoffMs, Math.max(retryAfter, Math.max(0, cfg.minRetryAfterMs)));
+    return Math.max(retryAfter, Math.max(0, cfg.minRetryAfterMs));
   }
   const base = numberOrNull(baseMs) ?? cfg.baseBackoffMs;
   const exponent = Math.floor(clamp(numberOrNull(failures) ?? 0, 0, Math.max(0, cfg.maxBackoffExponent)));

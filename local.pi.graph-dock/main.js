@@ -508,6 +508,30 @@ async function symbolData(payload) {
 
 const CONTEXT_DEFAULT_BUDGET = 12_000;
 const CONTEXT_MAX_BUDGET = 40_000;
+const CONTEXT_MAX_PATHS = 128;
+const CONTEXT_MAX_INPUT_BYTES = 8 * 1024 * 1024;
+function sensitiveContextPath(relative) {
+  return relative.split(/[\\/]/).some(part => /^(?:\.git|\.ssh|\.aws|\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(part));
+}
+function readContextFile(file) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_READ_BYTES) throw new Error("Not a bounded regular file");
+    const buffer = Buffer.alloc(MAX_READ_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = fs.readSync(fd, buffer, size, buffer.length - size, size);
+      if (!read) break;
+      size += read;
+    }
+    if (size > MAX_READ_BYTES) throw new Error("File grew beyond limit");
+    const bytes = buffer.subarray(0, size);
+    const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (source.includes("\0")) throw new Error("Binary input");
+    return { source, bytes: size };
+  } finally { fs.closeSync(fd); }
+}
 
 /**
  * `context_pack` — the consumer of `shared/chunk.cjs`.
@@ -570,6 +594,9 @@ async function contextPack(args) {
     return { ok: false, error: "No verified workspace is open." };
   }
 
+  if (Array.isArray(payload.paths) && payload.paths.length > CONTEXT_MAX_PATHS) {
+    return { ok: false, error: "Context pack path limit exceeded (" + CONTEXT_MAX_PATHS + ")." };
+  }
   const requested = (Array.isArray(payload.paths) ? payload.paths : [])
     .filter((entry) => typeof entry === "string" && entry.trim());
   if (requested.length === 0) {
@@ -580,16 +607,22 @@ async function contextPack(args) {
   const budgetChars = Number.isFinite(rawBudget) && rawBudget >= 1
     ? Math.min(CONTEXT_MAX_BUDGET, Math.floor(rawBudget))
     : CONTEXT_DEFAULT_BUDGET;
-  const query = typeof payload.query === "string" ? payload.query.trim() : "";
+  const query = typeof payload.query === "string" ? payload.query.trim().slice(0, 4096) : "";
   // Same tokeniser as graph recall: a second spelling of "token" is one too many.
   const tokens = graphRecall.tokensOf(query);
 
   const files = [];
   const seen = new Set();
   const skipped = [];
+  let inputBytes = 0;
+  const skip = (path, reason) => skipped.push({ path, reason });
   for (const requestedPath of requested) {
     const absolute = insideWorkspace(root, requestedPath);
     if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    if (sensitiveContextPath(path.relative(root, absolute))) {
+      skip(requestedPath, "sensitive path");
+      continue;
+    }
     // The same path twice is the same file; the second copy must not spend budget.
     if (seen.has(absolute)) continue;
     seen.add(absolute);
@@ -600,31 +633,45 @@ async function contextPack(args) {
       if (!insideWorkspace(realRoot, realFile)) {
         return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
       }
+      if (sensitiveContextPath(path.relative(realRoot, realFile))) {
+        skip(requestedPath, "sensitive canonical path");
+        continue;
+      }
       stat = fs.statSync(realFile);
     } catch {
-      skipped.push(`${requestedPath} (not found or unreadable)`);
+      skip(requestedPath, "not found or unreadable");
       continue;
     }
     if (!stat.isFile()) {
-      skipped.push(`${requestedPath} (not a file)`);
+      skip(requestedPath, "not a file");
       continue;
     }
     if (stat.size > MAX_READ_BYTES) {
-      skipped.push(`${requestedPath} (${stat.size} bytes, over the ${MAX_READ_BYTES}-byte read limit)`);
+      skip(requestedPath, "per-file byte limit");
       continue;
     }
     let source;
     try {
       // Read the verified canonical target, not the original symlink or junction.
-      source = readWorkspaceFile(realFile);
+      if (inputBytes + stat.size > CONTEXT_MAX_INPUT_BYTES) {
+        skip(requestedPath, "aggregate input byte limit");
+        continue;
+      }
+      const read = readContextFile(realFile);
+      if (inputBytes + read.bytes > CONTEXT_MAX_INPUT_BYTES) {
+        skip(requestedPath, "aggregate input byte limit");
+        continue;
+      }
+      inputBytes += read.bytes;
+      source = read.source;
     } catch {
-      skipped.push(`${requestedPath} (unreadable)`);
+      skip(requestedPath, "unreadable or invalid UTF-8");
       continue;
     }
     files.push({ path: path.relative(root, absolute).split(path.sep).join("/"), source });
   }
   if (files.length === 0) {
-    return { ok: false, error: `No requested file could be read: ${skipped.join("; ")}.` };
+    return { ok: false, error: `No requested file could be read: ${skipped.map(entry => entry.path + " (" + entry.reason + ")").join("; ")}.` };
   }
 
   const entries = [];
@@ -697,7 +744,10 @@ async function contextPack(args) {
     omitted,
     // Honest about both kinds of loss: chunks this budget dropped, and files the
     // chunker itself capped.
-    truncated: omitted > 0 || scanTruncated,
+    truncated: omitted > 0 || scanTruncated || skipped.length > 0,
+    partial: omitted > 0 || scanTruncated || skipped.length > 0,
+    skippedFiles: skipped,
+    inputBytes,
     files: [...byPath.entries()]
       .filter(([, chunks]) => chunks.length > 0)
       .map(([filePath, chunks]) => ({ path: filePath, chunks })),
@@ -709,12 +759,13 @@ const CONTEXT_TOOL = {
   name: "context_pack",
   description:
     "The relevant chunks of workspace files, with byte and line spans, packed into one text. Reads only files under the open workspace root and returns their text to the agent; never writes. Each chunk is prefixed with `--- <path> [bytes a-b] <heading>` so a claim can cite the span instead of paraphrasing a whole file. Paths must be workspace-relative; anything outside the root is refused by name. With a query, chunks that mention its words come first; without one, chunks arrive in document order. Chunks that do not fit `budgetChars` are omitted and counted, never truncated mid-chunk.",
-  risk: "low",
+  risk: "medium",
   schema: {
     type: "object",
     properties: {
       paths: {
         type: "array",
+        maxItems: CONTEXT_MAX_PATHS,
         items: { type: "string" },
         description: "Workspace-relative file paths (for example `src/app.ts`). A path outside the open workspace is rejected by name.",
       },

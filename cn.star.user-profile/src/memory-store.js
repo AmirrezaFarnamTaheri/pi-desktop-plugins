@@ -9,6 +9,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
 const admission = require("./admission.cjs");
@@ -77,26 +78,26 @@ function ensureDir(dir) {
 
 function atomicWrite(file, data) {
   ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data, "utf8");
+  const tmp = file + "." + process.pid + "." + crypto.randomUUID() + ".tmp";
+  let handle;
   try {
-    fs.unlinkSync(file);
-  } catch {
-    // first write
-  }
-  try {
+    handle = fs.openSync(tmp, "wx", 0o600);
+    fs.writeFileSync(handle, data, "utf8");
+    fs.fsyncSync(handle);
+    fs.closeSync(handle);
+    handle = undefined;
+    // Never unlink the previous revision before publishing its replacement.
     fs.renameSync(tmp, file);
-  } catch (err) {
+    let directory;
     try {
-      fs.copyFileSync(tmp, file);
-      fs.unlinkSync(tmp);
-    } catch (err2) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        /* ignore */
-      }
-      throw err2 || err;
+      directory = fs.openSync(path.dirname(file), "r");
+      fs.fsyncSync(directory);
+    } catch { /* directory fsync is unavailable on some platforms */ }
+    finally { if (directory !== undefined) fs.closeSync(directory); }
+  } finally {
+    if (handle !== undefined) fs.closeSync(handle);
+    try { fs.unlinkSync(tmp); } catch (error) {
+      if (error.code !== "ENOENT") throw error;
     }
   }
 }
@@ -273,6 +274,30 @@ function storeReadable(root, target) {
 }
 
 function applyAction(root, rawConfig, params) {
+  // Sidecar and plugin processes share these files. Lock the complete
+  // read/modify/write operation, not just the final rename.
+  const target = String(params?.target || "").trim();
+  if (target !== "user" && target !== "memory") return applyActionUnlocked(root, rawConfig, params);
+  ensureDir(root);
+  const lock = fileFor(root, target) + ".lock";
+  let fd;
+  try {
+    fd = fs.openSync(lock, "wx", 0o600);
+  } catch (error) {
+    return { success: false, target, error: error.code === "EEXIST"
+      ? "Memory store is locked by another writer; retry later. If a process crashed, verify it is stopped before removing the lock."
+      : "Unable to acquire memory store lock." };
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid), "utf8");
+    return applyActionUnlocked(root, rawConfig, params);
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+  }
+}
+
+function applyActionUnlocked(root, rawConfig, params) {
   const config = clampConfig(rawConfig || loadConfig(root));
   const action = String(params?.action || "").trim();
   const target = String(params?.target || "").trim();
@@ -306,8 +331,17 @@ function applyAction(root, rawConfig, params) {
     };
   }
   ensureDir(root);
-  const before = snapshot(root, target, config);
-  const entries = before.entries.slice();
+  let entries;
+  try {
+    entries = parseEntries(fs.readFileSync(fileFor(root, target), "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") return { success: false, target, error: "Cannot read existing store; refusing to overwrite it." };
+    entries = [];
+  }
+  const body = serializeEntries(entries);
+  const used = charCount(body);
+  const max = limitFor(config, target);
+  const before = { target, entries, used, limit: max, usage: used + "/" + max, usageLabel: usageString(used, max), path: fileFor(root, target) };
   const limit = before.limit;
 
   if (action === "add") {

@@ -95,7 +95,7 @@ test("the tool is registered, and the manifest advertises the same surface", asy
   try {
     const tool = await loadTool(root);
     assert.equal(tool.name, "context_pack");
-    assert.equal(tool.risk, "low");
+    assert.equal(tool.risk, "medium");
     assert.equal(typeof tool.execute, "function");
     assert.deepEqual(tool.schema.required, ["paths"]);
     assert.deepEqual(Object.keys(tool.schema.properties).sort(), ["budgetChars", "paths", "query"]);
