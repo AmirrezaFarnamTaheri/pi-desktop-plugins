@@ -351,3 +351,54 @@ test("several files keep their own spans and their own order", async () => {
     await settle(root);
   }
 });
+
+test("identical contents in different requested files retain both paths and spans", async () => {
+  const root = fixture();
+  try {
+    fs.writeFileSync(path.join(root, "src/copy.js"), APP, "utf8");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "src/copy.js", "src/app.js"], budgetChars: 40000 });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(result.files.map((file) => file.path), ["src/app.js", "src/copy.js"]);
+    for (const file of result.files) {
+      assert.equal(file.chunks[0].startByte, 0);
+      assert.equal(file.chunks[0].endByte, Buffer.byteLength(APP));
+      assert.ok(result.text.includes("--- " + file.path + " [bytes "));
+    }
+    assert.equal(result.included, 2);
+    assert.equal(result.usedChars, result.text.length);
+  } finally {
+    await settle(root);
+  }
+});
+
+test("refuses a workspace symlink or junction to an external directory", async () => {
+  const root = fixture();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "graphdock-outside-"));
+  try {
+    fs.writeFileSync(path.join(outside, "private.txt"), "outside-test-data");
+    fs.symlinkSync(outside, path.join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["src/app.js", "linked/private.txt"] });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /outside the workspace root/);
+    assert.ok(result.error.includes("linked/private.txt"));
+    assert.equal(result.text, undefined);
+  } finally {
+    await settle(root);
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("an internal directory link retains its requested attribution", async () => {
+  const root = fixture();
+  try {
+    fs.symlinkSync(path.join(root, "src"), path.join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const tool = await loadTool(root);
+    const result = await tool.execute({ paths: ["alias/app.js"], budgetChars: 40000 });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(result.files.map((file) => file.path), ["alias/app.js"]);
+  } finally {
+    await settle(root);
+  }
+});
