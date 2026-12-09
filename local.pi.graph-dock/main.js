@@ -51,39 +51,100 @@ const SKIP_DIRS = new Set([
 const MAX_FILES = 1500;
 const MAX_DEPTH = 8;
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+const MAX_SCAN_ENTRIES = 40000;
 const GIT_TIMEOUT_MS = 5_000;
 
 /* ------------------------------------------------------------------ scanning */
 
-function walk(root, limit) {
+function walk(root, limit, diagnostics) {
   const files = [];
   const stack = [{ dir: root, depth: 0 }];
-  while (stack.length > 0 && files.length < limit) {
+  let inspected = 0;
+  while (stack.length > 0 && files.length < limit && inspected < MAX_SCAN_ENTRIES) {
     const { dir, depth } = stack.pop();
-    let entries;
+    const entries = [];
+    let handle;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+      if (fs.realpathSync(dir) !== dir && dir !== root) { diagnostics.pathSkipped++; continue; }
+      handle = fs.opendirSync(dir);
+      while (inspected < MAX_SCAN_ENTRIES) {
+        const entry = handle.readSync();
+        if (!entry) break;
+        inspected++;
+        entries.push(entry);
+      }
+    } catch { diagnostics.directoryErrors++; continue; }
+    finally { if (handle) handle.closeSync(); }
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const dirs = [];
     for (const entry of entries) {
       if (files.length >= limit) break;
       const full = path.join(dir, entry.name);
+      if (sensitiveContextPath(path.relative(root, full))) { diagnostics.pathSkipped++; continue; }
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
-        if (depth >= MAX_DEPTH) continue;
-        stack.push({ dir: full, depth: depth + 1 });
+        if (depth >= MAX_DEPTH) { diagnostics.depthSkipped++; continue; }
+        dirs.push({ dir: full, depth: depth + 1 });
         continue;
       }
       if (!entry.isFile()) continue;
       const ext = path.extname(entry.name).toLowerCase();
-      // Documentation is a node too: a README that names code is evidence of a
-      // dependency, so the file has to exist in the graph to be an endpoint.
-      if (!CODE_EXTENSIONS.has(ext) && !DOC_EXTENSIONS.has(ext)) continue;
-      files.push(full);
+      if (CODE_EXTENSIONS.has(ext) || DOC_EXTENSIONS.has(ext)) files.push(full);
     }
+    stack.push(...dirs.reverse());
   }
+  diagnostics.entryLimit = inspected >= MAX_SCAN_ENTRIES;
+  diagnostics.fileLimit = files.length >= limit;
   return files;
+}
+
+/** Bounded scan reader shared by source, docs and module configuration.
+ * The file descriptor is checked after opening; no partial source is parsed.
+ * This reduces races but cannot guarantee atomic containment against an
+ * adversarial concurrent filesystem replacement on every platform.
+ */
+function scanReader(root, diagnostics, maxInputBytes) {
+  return (file, maxBytes = MAX_READ_BYTES, optional = false) => {
+    let fd;
+    try {
+      const absolute = path.resolve(file);
+      if (!insideWorkspace(root, absolute) || sensitiveContextPath(path.relative(root, absolute))) {
+        diagnostics.pathSkipped++; return null;
+      }
+      const real = fs.realpathSync(absolute);
+      if (!insideWorkspace(root, real) || real !== absolute || sensitiveContextPath(path.relative(root, real))) {
+        diagnostics.pathSkipped++; return null;
+      }
+      fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) { diagnostics.pathSkipped++; return null; }
+      if (stat.size > maxBytes) { diagnostics.fileSizeSkipped++; return null; }
+      if (stat.size > maxInputBytes - diagnostics.inputBytes) { diagnostics.budgetSkipped++; return null; }
+      const buffer = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const n = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
+        if (!n) break;
+        offset += n;
+        diagnostics.inputBytes += n;
+      }
+      const after = fs.fstatSync(fd);
+      if (offset !== buffer.length || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
+        diagnostics.changedDuringRead++; return null;
+      }
+      let source;
+      try {
+        source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+        if (source.includes("\0")) throw new Error("Binary input");
+      } catch { diagnostics.invalidText++; return null; }
+      if (hasStrongSecret(source)) { diagnostics.credentialContent++; return null; }
+      return source;
+    } catch (error) {
+      if (!(optional && error?.code === "ENOENT")) diagnostics.readErrors++;
+      return null;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  };
 }
 
 /** Extract import specifiers from one file's head. */
@@ -157,9 +218,12 @@ function resolveSpecifier(fromFile, spec, index) {
  * project-relative id so the view never sees an absolute path.
  */
 function buildGraph(root, options) {
-  const limit = (options && options.maxFiles) || MAX_FILES;
-  root=path.resolve(root);
-  const absolute = walk(root, limit);
+  const bounded = (value, maximum) => Number.isSafeInteger(value) && value > 0 ? Math.min(value, maximum) : maximum;
+  const limit = bounded(options?.maxFiles, MAX_FILES);
+  root = fs.realpathSync(path.resolve(root));
+  const scanDiagnostics = { inputBytes: 0, pathSkipped: 0, directoryErrors: 0, depthSkipped: 0, entryLimit: false, fileLimit: false, fileSizeSkipped: 0, budgetSkipped: 0, changedDuringRead: 0, invalidText: 0, credentialContent: 0, readErrors: 0 };
+  const readSource = scanReader(root, scanDiagnostics, bounded(options?.maxInputBytes, MAX_SCAN_BYTES));
+  const absolute = walk(root, limit, scanDiagnostics);
   const nodes = [];
   const byPath = new Map();
   const symbolSources = options?.captureSymbols ? [] : null;
@@ -167,8 +231,10 @@ function buildGraph(root, options) {
   for (const file of absolute) {
     let stat;
     try {
-      stat = fs.statSync(file);
+      stat = fs.lstatSync(file);
+      if (!stat.isFile()) { scanDiagnostics.pathSkipped++; continue; }
     } catch {
+      scanDiagnostics.readErrors++;
       continue;
     }
     const id = path.relative(root, file).split(path.sep).join("/");
@@ -191,7 +257,7 @@ function buildGraph(root, options) {
     byPath.set(file, node);
   }
 
-  const index = languages.context(root,byPath);
+  const index = languages.context(root, byPath, (file) => readSource(file, 64 * 1024, true));
   const edges = [];
   let external = 0, unresolved = 0, unreadable = 0, truncatedFiles=0;
   const unsupportedLanguages=new Set();
@@ -200,20 +266,11 @@ function buildGraph(root, options) {
     if (node.docs) continue;
     const file = path.join(root, node.id);
     if (!languages.supported.has(node.ext)) {unsupportedLanguages.add(node.ext);continue;}
-    if(node.size>MAX_READ_BYTES)truncatedFiles++;
-    let source;
-    try {
-      const handle = fs.openSync(file, "r");
-      try {
-        const buffer = Buffer.alloc(MAX_READ_BYTES);
-        const read = fs.readSync(handle, buffer, 0, MAX_READ_BYTES, 0);
-        source = buffer.subarray(0, read).toString("utf8");
-      } finally {
-        fs.closeSync(handle);
-      }
-    } catch {
+    const source = readSource(file);
+    if (source === null) {
       if (symbolSources && symbols.supported.has(node.ext)) symbolPartial = true;
-      unreadable++;continue;
+      if (node.size > MAX_READ_BYTES) truncatedFiles++; else unreadable++;
+      continue;
     }
     if (symbolSources && symbols.supported.has(node.ext)) {
       if (symbolSources.length >= MAX_SYMBOL_FILES || node.size > MAX_SYMBOL_BYTES ||
@@ -269,12 +326,9 @@ function buildGraph(root, options) {
     const docIndex = pathcite.indexOf(nodes.map((node) => node.id));
     for (const node of docNodes) {
       citations.docs += 1;
-      if (node.size > MAX_READ_BYTES) truncatedFiles++;
-      let source;
-      try {
-        source = readWorkspaceFile(path.join(root, node.id));
-      } catch {
-        unreadable += 1;
+      const source = readSource(path.join(root, node.id));
+      if (source === null) {
+        if (node.size > MAX_READ_BYTES) truncatedFiles++; else unreadable++;
         continue;
       }
       if (node.size > 0) node.loc = source.split("\n").length;
@@ -290,8 +344,9 @@ function buildGraph(root, options) {
     }
   }
 
-  if (symbolSources) symbolSources.partial = symbolPartial || unreadable > 0;
-  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: absolute.length >= limit,
+  const partial = Object.entries(scanDiagnostics).some(([key, value]) => key !== "inputBytes" && Boolean(value)) || unsupportedLanguages.size > 0;
+  if (symbolSources) symbolSources.partial = symbolPartial || partial;
+  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: scanDiagnostics.fileLimit || scanDiagnostics.entryLimit || scanDiagnostics.budgetSkipped > 0, partial, scanDiagnostics,
     ...(symbolSources ? { symbolSources } : {}) };
 }
 
@@ -392,6 +447,8 @@ async function graphData(payload) {
     unresolvedImports:graph.unresolved, unsupportedLanguages:graph.unsupportedLanguages, unreadableFiles:graph.unreadable, truncatedFiles:graph.truncatedFiles, analysisMode:graph.analysisMode,
     citations: graph.citations,
     truncated: graph.truncated,
+    partial: graph.partial,
+    scanDiagnostics: graph.scanDiagnostics,
     stats: {
       files: nodes.length,
       edges: graph.edges.length,
@@ -415,46 +472,7 @@ const MAX_SYMBOL_BYTES = 64 * 1024;
 
 /** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
 function collectSymbolSources(root) {
-  const entries = [];
-  const candidates = walk(root, MAX_FILES);
-  // Two caps can cut the set short: the walk limit and the symbol file limit.
-  // Either one means a caller must not read the result as complete.
-  let partial = candidates.length >= MAX_FILES;
-  for (const file of candidates) {
-    if (entries.length >= MAX_SYMBOL_FILES) {
-      partial = true;
-      break;
-    }
-    const ext = path.extname(file).toLowerCase().slice(1);
-    if (!symbols.supported.has(ext)) continue;
-    let stat;
-    try {
-      stat = fs.statSync(file);
-    } catch {
-      // A supported file we cannot stat is a hole in the symbol set, not a complete
-      // scan of what happened to be visible.
-      partial = true;
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    if (stat.size > MAX_SYMBOL_BYTES) {
-      // Same reasoning as above: skipping a supported file silently let the response
-      // claim completeness while declarations were missing.
-      partial = true;
-      continue;
-    }
-    let source;
-    try {
-      source = fs.readFileSync(file, "utf8");
-    } catch {
-      partial = true;
-      continue;
-    }
-    entries.push({ id: path.relative(root, file).split(path.sep).join("/"), ext, source });
-  }
-  // Carried on the array so every existing caller keeps working unchanged.
-  entries.partial = partial;
-  return entries;
+  return buildGraph(root, { captureSymbols: true }).symbolSources;
 }
 
 /**
@@ -857,8 +875,12 @@ async function onUnload() {
 async function onPanelInvoke(channel, payload = {}) {
   try {
     switch (channel) {
-      case "graph.data":
-        return { ok: true, data: await graphData(payload) };
+      case "graph.data": {
+        const root = await resolveRoot();
+        if (!root || (payload.root && path.resolve(payload.root) !== path.resolve(root))) return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        const data = await graphData({ root });
+        return data.ok ? { ok: true, data } : data;
+      }
       case "graph.impact": {
         const graph=await graphData({});if(!graph.ok)return graph;
         if(payload.root&&graph.root!==payload.root)return {ok:false,error:"Workspace changed; refresh the graph."};
@@ -878,7 +900,10 @@ async function onPanelInvoke(channel, payload = {}) {
         if(!root||payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
         const absolute=path.resolve(root,target),relative=path.relative(root,absolute);
         if(!relative||relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative))return {ok:false,error:"File is outside the current workspace."};
-        await api.fs.reveal(absolute);
+        const realRoot = fs.realpathSync(root);
+        const realFile = fs.realpathSync(absolute);
+        if (!insideWorkspace(realRoot, realFile) || sensitiveContextPath(relative) || sensitiveContextPath(path.relative(realRoot, realFile))) return { ok: false, error: "File is outside the current workspace or protected." };
+        await api.fs.reveal(realFile);
         return { ok: true };
       }
       case "graph.analysis": {
@@ -892,6 +917,8 @@ async function onPanelInvoke(channel, payload = {}) {
           data: {
             analysisMode: graph.analysisMode,
             truncated: graph.truncated,
+            partial: graph.partial,
+            scanDiagnostics: graph.scanDiagnostics,
             godNodes: graph.analysis.godNodes,
             communities: graph.analysis.communities,
             cycles: graph.analysis.cycles,

@@ -1,13 +1,11 @@
 "use strict";
 
 /**
- * Permission policy on top of the command classifier.
+ * Advisory permission policy on top of the command classifier.
  *
  * `assess_command` is advisory: it is an agentTool the model has to volunteer to
- * call, so it can inform a decision but cannot stop one. The host does expose a
- * decision channel — `pi.on("tool_call")` may return `{ block: true, reason }` —
- * and pi.thinkrail already uses it (for session state, not command content). This
- * module is the piece that turns the classifier into a decision.
+ * call, so it can inform a decision but cannot stop one. The host must enforce
+ * any actual authorization separately. This module returns the proposed policy.
  *
  * Three modes, mirroring the harness we took the idea from:
  *
@@ -29,6 +27,9 @@ const DEFAULT_MODE = "observe";
 
 /** Stores whose contents are credentials, whatever the verb that reads them. */
 const CREDENTIAL_PATHS = [
+  /(?:^|[\\/\s'"])\.env(?:\.[\w.-]+)?(?=$|[\\/\s'"])/i,
+  /(?:^|[\\/\s'"])(?:\.netrc|\.pypirc|\.aws|\.docker|\.gnupg|\.kube|secrets?|credentials(?:\.[\w.-]+)?)(?=$|[\\/\s'"])/i,
+  /(?:^|[\\/\s'"])[\w.-]+\.(?:pem|p12|pfx|key|kdbx)(?=$|[\\/\s'"])/i,
   /(?:^|[\\/\s'"])(?:~|\$HOME|\$env:USERPROFILE)?[\\/]?\.ssh(?:[\\/]|\s|$)/i,
   /\.aws[\\/]credentials/i,
   /(?:^|[\\/\s'"])(?:~|\$HOME)?[\\/]?\.gnupg[\\/]/i,
