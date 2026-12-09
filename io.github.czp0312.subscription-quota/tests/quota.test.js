@@ -155,3 +155,22 @@ test('a GET source that carries a body is rejected rather than sent without it',
     globalThis.pi = prevPi;
   }
 });
+
+test('server cooldown is enforced at the request boundary and isolated by credential', async () => {
+  const prevPi = globalThis.pi;
+  let calls = 0;
+  globalThis.pi = { net: { fetch: async () => {
+    calls++;
+    return { status: 429, headers: { 'Retry-After': '36000' }, bodyText: '{}' };
+  } } };
+  const vendor = { id: 'custom', name: 'Custom' };
+  const settings = { sources: [{ vendor: 'custom', url: 'https://example.com/audit-quota' }], credentials: { custom: 'test-credential-a' } };
+  try {
+    const start = Date.now();
+    await assert.rejects(() => quota.collectGeneric(settings, vendor), e => e.retryAt >= start + 36_000_000);
+    await assert.rejects(() => quota.collectGeneric(settings, vendor), e => e.retryAt >= start + 36_000_000);
+    assert.equal(calls, 1, 'manual retries must not bypass Retry-After');
+    await assert.rejects(() => quota.collectGeneric({ ...settings, credentials: { custom: 'test-credential-b' } }, vendor));
+    assert.equal(calls, 2, 'another credential has an independent cooldown');
+  } finally { globalThis.pi = prevPi; }
+});

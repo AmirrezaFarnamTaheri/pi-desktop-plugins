@@ -320,3 +320,13 @@ test("never replaces a valid backup with invalid primary bytes on save", () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(storage.backupPathFor(store.file("openai")), "utf8")), valid);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("provider mutation lock rejects overlapping writers and releases after failure", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    assert.throws(() => store.withLock("openai", () => store.withLock("openai", () => {})), /lock|exist|busy/i);
+    assert.throws(() => store.withLock("openai", () => { throw new Error("mutation failed"); }), /mutation failed/);
+    assert.equal(store.withLock("openai", () => 42), 42);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

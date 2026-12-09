@@ -165,3 +165,18 @@ test("the credential identity is a digest, not the secret", () => {
   assert.equal(fingerprint(OLD_SECRET).length, 16);
   assert.ok(!fingerprint(OLD_SECRET).includes("sk-live"), "the digest never carries key material");
 });
+
+test("an older in-flight success cannot erase a newly recorded cooldown", async () => {
+  const added = await plugin.onPanelInvoke("keypool.addKey", { providerId: "openai", label: "cooldown", secret: NEW_SECRET });
+  assert.equal(added.ok, true);
+  const old = probe(added.keyId);
+  const newer = probe(added.keyId);
+  inflight.at(-1).resolve({ status: 429, headers: { "retry-after": "120" }, bodyText: "" });
+  await newer;
+  inflight.at(-2).resolve({ status: 200, headers: {}, bodyText: "{}" });
+  const result = await old;
+  assert.equal(result.results[0].applied, false);
+  assert.equal(result.results[0].discarded, "outcome_changed");
+  assert.equal(result.pool.keys.find(k => k.id === added.keyId).state, "cooldown");
+  assert.throws(() => plugin.__internals.assignKey("openai"), /cooldown|unavailable|benched/i);
+});

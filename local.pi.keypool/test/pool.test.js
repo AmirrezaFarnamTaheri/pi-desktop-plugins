@@ -519,3 +519,9 @@ test("a space-separated paste splits too, because a key never contains a space",
   // One key, wrapped in padding, stays one key.
   assert.deepEqual(pool.parseKeyBatch("  sk-only-one  ").secrets, ["sk-only-one"]);
 });
+
+test("a server cooldown longer than the local backoff cap is preserved", () => {
+  const value = poolWithKeys(1);
+  pool.noteResult(value, "k1", { ok: false, status: 429, retryAfterMs: 36_000_000 }, T0);
+  assert.ok(value.keys[0].cooldownUntil >= T0 + 36_000_000);
+});
