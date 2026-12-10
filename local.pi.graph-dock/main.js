@@ -29,7 +29,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { foldText } = require("./shared/lexical.cjs");
 const { sensitivePath: sensitiveContextPath, hasStrongSecret } = require("./shared/privacy.cjs");
-const { workspaceChanges, changeState } = require("./shared/git.cjs");
+const { changeState, runGit, parseStatusPorcelain, isSafeRelativePath } = require("./shared/git.cjs");
 
 const CODE_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -323,7 +323,7 @@ function buildGraph(root, options) {
    * Nothing is dropped in silence: references that name no file, or that match
    * more than one file, are counted on `citations`.
    */
-  const citations = { docs: 0, edges: 0, references: 0, resolved: 0, unresolved: 0, ambiguous: 0, selfCitations: 0, fenced: 0, longLines: 0, backticked: 0, link: 0, bare: 0 };
+  const citations = { docs: 0, edges: 0, references: 0, resolved: 0, unresolved: 0, ambiguous: 0, selfCitations: 0, fenced: 0, longLines: 0, backticked: 0, link: 0, bare: 0, angleBracketed: 0 };
   const docNodes = nodes.filter((node) => node.docs === true);
   if (docNodes.length > 0) {
     const docIndex = pathcite.indexOf(nodes.map((node) => node.id));
@@ -336,7 +336,7 @@ function buildGraph(root, options) {
       }
       if (node.size > 0) node.loc = source.split("\n").length;
       const found = pathcite.citations(source, { from: node.id, index: docIndex });
-      for (const key of ["references", "resolved", "unresolved", "ambiguous", "selfCitations", "fenced", "longLines", "backticked", "link", "bare"]) {
+      for (const key of ["references", "resolved", "unresolved", "ambiguous", "selfCitations", "fenced", "longLines", "backticked", "link", "bare", "angleBracketed"]) {
         citations[key] += found.counters[key] || 0;
       }
       for (const edge of found.edges) {
@@ -355,8 +355,56 @@ function buildGraph(root, options) {
 
 /* -------------------------------------------------------------------- changes */
 
+const GIT_CACHE_MS = 1_500;
+let gitCache = { root: null, at: 0, value: null };
+
+/**
+ * Working-tree state, off the panel's blocking path.
+ *
+ * `workspaceChanges` in `shared/git.cjs` is synchronous: it spawns git twice
+ * (`rev-parse --show-prefix`, then `status --porcelain=v1 -z -uall`) with
+ * `execFileSync`, so a cold `graph.data` used to spend the whole spawn waiting
+ * on the main thread — 55 ms in a plain folder, 113 ms in a repository, measured
+ * on the review box. The same two commands, the same parser and the same state
+ * mapping run here through that module's own async transport, so the child
+ * process overlaps the synchronous scan instead of following it, and the answer
+ * is reused for `GIT_CACHE_MS` because a working tree does not change between two
+ * polls of the panel.
+ *
+ * The sync and async readings are pinned against each other in
+ * `test/report-fixes.test.js`, so this pair cannot drift apart in silence.
+ */
 function readGitChanges(root) {
-  return workspaceChanges(root, { timeoutMs: GIT_TIMEOUT_MS });
+  const now = Date.now();
+  if (gitCache.root === root && gitCache.value && now - gitCache.at < GIT_CACHE_MS) return gitCache.value;
+  const value = gitChangesOf(root).catch((error) => ({
+    repo: false,
+    changes: Object.create(null),
+    errorCode: (error && error.code) || "GIT_FAILED",
+  }));
+  gitCache = { root, at: now, value };
+  return value;
+}
+
+/** The async body of `workspaceChanges`, built from the same shared primitives. */
+async function gitChangesOf(root) {
+  const changes = Object.create(null);
+  try {
+    // Ask Git for the workspace prefix rather than comparing junction/symlink
+    // spellings returned by two different filesystem implementations.
+    const realWorkspace = fs.realpathSync.native(root);
+    const prefix = (await runGit(realWorkspace, ["rev-parse", "--show-prefix"], { timeoutMs: GIT_TIMEOUT_MS })).replace(/\r?\n$/, "");
+    const status = parseStatusPorcelain(await runGit(realWorkspace, ["status", "--porcelain=v1", "-z", "-uall"], { timeoutMs: GIT_TIMEOUT_MS }));
+    for (const entry of status.entries) {
+      const relative = entry.path.slice(prefix.length);
+      if (!entry.path.startsWith(prefix) || !relative || !isSafeRelativePath(relative)) continue;
+      const state = changeState(entry.x + entry.y);
+      if (state) changes[relative] = state;
+    }
+    return { repo: true, changes };
+  } catch (error) {
+    return { repo: false, changes, errorCode: /not a git repository/i.test(error.message || "") ? null : error.code || "GIT_FAILED" };
+  }
 }
 
 /* ------------------------------------------------------------------ the scan */
@@ -400,8 +448,11 @@ async function graphData(payload) {
   }
   if (!stat.isDirectory()) return { ok: false, error: `Not a folder: ${root}` };
 
+  // Start Git first: the child process then runs while `buildGraph` (which is
+  // synchronous) blocks the loop, so the two costs overlap instead of adding up.
+  const gitPending = readGitChanges(root);
   const graph = buildGraph(root);
-  const git = readGitChanges(root);
+  const git = await gitPending;
 
   const nodes = graph.nodes.map((node) => ({ ...node, change: git.changes[node.id] || null }));
   const changed = nodes.filter((node) => node.change);
@@ -525,7 +576,10 @@ const CONTEXT_MAX_CANDIDATES = 4000;
 const CONTEXT_MAX_MS = 5000;
 let activeContextPacks = 0;
 async function readContextFile(file) {
-  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  // `O_NOFOLLOW` is the same guard `scanReader` uses: after the caller's
+  // `realpath` + containment check, a symlink swapped in at that canonical path
+  // would otherwise be followed. Windows defines no `O_NOFOLLOW`, hence `|| 0`.
+  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
   try {
     const stat = await fd.stat();
     if (!stat.isFile() || stat.size > MAX_READ_BYTES) throw new Error("Not a bounded regular file");
@@ -622,11 +676,26 @@ async function contextPackOnce(args, context) {
   const requested = (Array.isArray(payload.paths) ? payload.paths : [])
     .filter((entry) => typeof entry === "string" && entry.trim());
   if (requested.length === 0) {
-    return { ok: false, error: "paths must be a non-empty array of workspace-relative file paths." };
+    // Two different mistakes, two different answers: an array with no usable
+    // strings was given (the entries were wrong), while an empty or absent one
+    // was not given at all.
+    const given = Array.isArray(payload.paths) && payload.paths.length > 0;
+    return {
+      ok: false,
+      error: given
+        ? "paths entries must be non-empty workspace-relative path strings."
+        : "paths must be a non-empty array of workspace-relative file paths.",
+    };
   }
 
-  const rawBudget = Number(payload.budgetChars);
-  const budgetChars = Number.isFinite(rawBudget) && rawBudget >= 1
+  // A caller asking for a smaller pack than 1 character gets a refusal, not a
+  // silent 12000-character default it did not ask for.
+  const budgetValue = typeof payload.budgetChars === "string" ? payload.budgetChars.trim() : payload.budgetChars;
+  const rawBudget = budgetValue === undefined || budgetValue === null || budgetValue === "" ? NaN : Number(budgetValue);
+  if (Number.isFinite(rawBudget) && rawBudget < 1) {
+    return { ok: false, error: "budgetChars must be at least 1." };
+  }
+  const budgetChars = Number.isFinite(rawBudget)
     ? Math.min(CONTEXT_MAX_BUDGET, Math.floor(rawBudget))
     : CONTEXT_DEFAULT_BUDGET;
   const query = typeof payload.query === "string" ? payload.query.trim().slice(0, 4096) : "";
@@ -645,7 +714,13 @@ async function contextPackOnce(args, context) {
     if (expired()) { skip(requestedPath, "processing deadline"); continue; }
     if (requestedPath.length > 4096) return { ok: false, error: "Path must be at most 4096 characters." };
     const absolute = insideWorkspace(root, requestedPath);
-    if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    if (!absolute) {
+      // A path that resolves to the root itself names a directory, not a file:
+      // it is refused for that reason, not accused of escaping the workspace.
+      return path.resolve(root, requestedPath) === root
+        ? { ok: false, error: `Path must name a file inside the workspace root, not the root itself: ${requestedPath}` }
+        : { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    }
     if (path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative." };
     if (sensitiveContextPath(path.relative(root, absolute))) {
       skip(requestedPath, "sensitive path");
@@ -857,6 +932,7 @@ async function onLoad(ctx) {
 async function onUnload() {
   cache = { root: null, at: 0, data: null };
   symbolCache = { root: null, at: 0, data: null };
+  gitCache = { root: null, at: 0, value: null };
   const api = hostPi();
   if (api && api.commands && typeof api.commands.unregister === "function") {
     try {
@@ -880,7 +956,13 @@ async function onPanelInvoke(channel, payload = {}) {
     switch (channel) {
       case "graph.data": {
         const root = await resolveRoot();
-        if (!root || (payload.root && path.resolve(payload.root) !== path.resolve(root))) return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        // One state, one message: no workspace at all is not the same thing as a
+        // workspace that changed under a stale request, and `context_pack` already
+        // words the first case. The panel gets the same words as the tool.
+        if (!root) return { ok: false, error: "No verified workspace is open." };
+        if (payload.root && path.resolve(payload.root) !== path.resolve(root)) {
+          return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        }
         const data = await graphData({ root });
         return data.ok ? { ok: true, data } : data;
       }
@@ -900,7 +982,10 @@ async function onPanelInvoke(channel, payload = {}) {
           return { ok: false, error: "This build cannot reveal files." };
         }
         const root=await resolveRoot();
-        if(!root||payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
+        // Same two states, same two messages as `graph.data`: a closed workspace
+        // and a stale request are not the same mistake.
+        if(!root)return {ok:false,error:"No verified workspace is open."};
+        if(payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
         const absolute=path.resolve(root,target),relative=path.relative(root,absolute);
         if(!relative||relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative))return {ok:false,error:"File is outside the current workspace."};
         const realRoot = fs.realpathSync(root);
@@ -997,6 +1082,7 @@ module.exports = {
     chunker,
     pathcite,
     contextPack,
+    readContextFile,
     registerContextTool,
     CONTEXT_TOOL,
   },

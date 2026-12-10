@@ -213,6 +213,39 @@ test("markdown links resolve relative paths and ignore external ones", () => {
   }
 });
 
+test("an angle-bracket link destination resolves like a plain one and is counted", () => {
+  // CommonMark allows `[t](<path>)`. The brackets are syntax: leaving them on the
+  // target put the path at offset 1, the `index === 0` guard rejected it, and the
+  // reference was lost without even being counted — the one thing this scanner
+  // promises never to do.
+  const line = "See [the app](<../ts/app.ts>), [gone](<../ts/missing.ts>) and [plain](../ts/app.ts).";
+  const root = fixture({ "docs/GUIDE.md": line + "\n", "ts/app.ts": "export const x = 1;\n" });
+  try {
+    const graph = buildGraph(root);
+    const edges = citationEdges(graph, "docs/GUIDE.md");
+    assert.equal(edges.length, 1, "the bracketed destination reached the same file as the plain one");
+    assert.equal(edges[0].to, "ts/app.ts");
+    assert.equal(edges[0].via, "link");
+    assert.equal(graph.citations.angleBracketed, 2, "both bracketed destinations are counted");
+    assert.equal(graph.citations.references, 3, "two resolved forms plus the one that names nothing");
+    assert.equal(graph.citations.link, 3);
+    assert.equal(graph.citations.unresolved, 1, "a bracketed path that names no file is counted, not dropped");
+
+    const scan = pathcite.citations(line, { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "ts/app.ts"]) });
+    assert.equal(scan.counters.angleBracketed, 2);
+    assert.equal(scan.references[0].path, "ts/app.ts", "the brackets are not part of the path");
+    assert.equal(scan.references[0].offset, 15, "the offset names where the path starts, past the stripped `<`");
+    assert.equal(line.slice(scan.references[0].offset).startsWith("../ts/app.ts"), true);
+
+    // A destination that is not wrapped is untouched, so the count means stripped pairs.
+    const plain = pathcite.citations("[a](../ts/app.ts)", { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "ts/app.ts"]) });
+    assert.equal(plain.counters.angleBracketed, 0);
+    assert.equal(plain.edges.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("documentation edges stay out of cycles, godNodes, communities, levels and impact", () => {
   const root = fixture({
     "README.md": "See [notes](docs/notes.md) and `src/app.ts`.\n",

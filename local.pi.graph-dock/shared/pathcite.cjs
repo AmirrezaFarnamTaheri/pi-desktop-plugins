@@ -280,7 +280,7 @@ function isRelativeTarget(target) {
  * @returns {{
  *   references: Array<{ path: string, kind: string, inFence: boolean, strength: number, line: number|null, endLine: number|null, status: string, target: string|null, offset: number }>,
  *   edges: Array<{ from: string|null, to: string, kind: string, via: string, confidence: string, strength: number, inFence: boolean, line: number|null, endLine: number|null, resolution: string }>,
- *   counters: { references: number, resolved: number, unresolved: number, ambiguous: number, selfCitations: number, fenced: number, backticked: number, link: number, bare: number },
+ *   counters: { references: number, resolved: number, unresolved: number, ambiguous: number, selfCitations: number, fenced: number, backticked: number, link: number, bare: number, angleBracketed: number },
  * }}
  */
 function citations(source, options) {
@@ -294,6 +294,7 @@ function citations(source, options) {
     backticked: 0,
     link: 0,
     bare: 0,
+    angleBracketed: 0,
     longLines: 0,
   };
   const references = [];
@@ -407,14 +408,26 @@ function citations(source, options) {
       const inner = line.slice(close + 2, paren);
       claimed.push([open, paren + 1]);
       // `[t](url "title")`: the target is the first whitespace-delimited word.
-      const target = inner.trim().split(/[ \t]+/)[0] || "";
+      const written = inner.trim().split(/[ \t]+/)[0] || "";
+      // CommonMark also allows the destination in angle brackets —
+      // `[t](<../ts/app.ts>)` — where the brackets are syntax, not part of the
+      // path. Strip one wrapping pair before anything reads a path out of it, and
+      // count the strip: a destination this scan had to unwrap is reported even
+      // when the path inside it then fails to resolve. Without the strip the
+      // path starts at offset 1 of the target, the `index === 0` guard below
+      // rejects it, and a real doc → code edge is lost in silence.
+      const bracketed = written.length > 2 && written.startsWith("<") && written.endsWith(">");
+      const target = bracketed ? written.slice(1, -1) : written;
+      if (bracketed) counters.angleBracketed += 1;
       if (isRelativeTarget(target)) {
         const lead = scanTokens(target)[0];
         // The path must *start* the target: `[t](a.md#x)` resolves, `[t](x a.md)`
         // has no leading path to read.
         if (lead && lead.index === 0) {
-          const urlAt = inner.indexOf(target);
-          const offset = close + 2 + (urlAt < 0 ? 0 : urlAt);
+          const urlAt = inner.indexOf(written);
+          // The offset is the path's position in the line, so a stripped `<` moves
+          // it one character to the right.
+          const offset = close + 2 + (urlAt < 0 ? 0 : urlAt) + (bracketed ? 1 : 0);
           record("link", lead.token, offset, inFence, target.slice(lead.token.length));
         }
       }
@@ -458,7 +471,7 @@ function citations(source, options) {
  * carries the edges plus the totals a caller must report rather than drop.
  *
  * @param {Array<{ id: string, source: string }>} docs
- * @returns {{ edges: Array<object>, counters: { docs: number, references: number, resolved: number, unresolved: number, ambiguous: number, selfCitations: number, fenced: number, backticked: number, link: number, bare: number } }}
+ * @returns {{ edges: Array<object>, counters: { docs: number, references: number, resolved: number, unresolved: number, ambiguous: number, selfCitations: number, fenced: number, backticked: number, link: number, bare: number, angleBracketed: number } }}
  */
 function scanDocuments(docs) {
   const list = Array.isArray(docs) ? docs : [];
@@ -474,6 +487,7 @@ function scanDocuments(docs) {
     backticked: 0,
     link: 0,
     bare: 0,
+    angleBracketed: 0,
     longLines: 0,
   };
   const edges = [];

@@ -114,6 +114,22 @@ test("maxNodes stops the walk and says so without claiming a depth frontier", ()
   assert.equal(bounded.maxNodesHit.dependents, false);
 });
 
+test("the caps that were applied are echoed on the result", () => {
+  assert.deepEqual(impact.impactOf(chain, "a.js").caps, { maxDepth: null, maxNodes: null }, "no caps is stated, not implied");
+  assert.deepEqual(impact.impactOf(chain, "a.js", { maxDepth: 2 }).caps, { maxDepth: 2, maxNodes: null });
+  assert.deepEqual(impact.impactOf(chain, "a.js", { maxDepth: 2, maxNodes: 5 }).caps, { maxDepth: 2, maxNodes: 5 });
+  assert.deepEqual(
+    impact.impactOf(chain, "a.js", { maxNodes: -1 }).caps,
+    { maxDepth: null, maxNodes: 0 },
+    "a negative node cap clamps to seed-only instead of unlimited",
+  );
+  assert.equal(
+    JSON.stringify(impact.impactOf(chain, "a.js").caps).includes("Infinity"),
+    false,
+    "Infinity must never reach the panel bridge",
+  );
+});
+
 test("partial still reports the scan, not the walk", () => {
   assert.equal(impact.impactOf(chain, "a.js").partial, false);
   assert.equal(impact.impactOf({ ...chain, truncated: true }, "a.js").partial, true);
@@ -143,10 +159,16 @@ test("hostile input does not throw", () => {
   };
   assert.deepEqual(impact.impactOf(junk, "a.js").dependencies, [], "malformed edges are skipped");
 
-  const nonsense = { maxDepth: -3, maxNodes: "nope" };
+  // A cap that is not a number is absent (unlimited); a cap that is a negative
+  // number is a caller mistake and clamps to 0 rather than granting the full walk.
+  const unnumbered = { maxDepth: "nope", maxNodes: "nope" };
   assert.deepEqual(
-    impact.impactOf(graphOf(["a.js", "b.js"], [link("a.js", "b.js")]), "a.js", nonsense).dependencies,
+    impact.impactOf(graphOf(["a.js", "b.js"], [link("a.js", "b.js")]), "a.js", unnumbered).dependencies,
     ["b.js"],
     "unusable caps fall back to unlimited",
   );
+  const negative = impact.impactOf(graphOf(["a.js", "b.js"], [link("a.js", "b.js")]), "a.js", { maxDepth: -3 });
+  assert.deepEqual(negative.dependencies, [], "a negative depth is not a request for the whole component");
+  assert.equal(negative.frontierTruncated.dependencies, true, "and the frontier says so");
+  assert.deepEqual(negative.caps, { maxDepth: 0, maxNodes: null }, "the applied cap is echoed back");
 });
