@@ -300,3 +300,89 @@ test('the plugin mints the token at load, reports only its path, and keeps it ac
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+/** A minimal host mock: only what onLoad and the panel channels touch. */
+function mockHost(dataDir, currentSettings) {
+  return {
+    plugin: {
+      getDataPath: () => dataDir,
+      getManifest: () => ({ id: 'local.pi-desktop-workbuddy', version: '1.0.7' }),
+      getSettings: async () => ({ ...currentSettings }),
+      setSettings: async (next) => Object.assign(currentSettings, next),
+    },
+    commands: { register: async () => {}, unregister: async () => {} },
+    services: { register: async () => {}, unregister: async () => {} },
+    events: { on() {}, off() {}, emit() {} },
+    ui: { showToast: async () => {}, openPanel: async () => {} },
+  };
+}
+
+test('a token file that holds no usable value fails the connection check', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-plugin-blank-token-'));
+  const file = path.join(dataDir, 'shim-token.txt');
+  // Whitespace only: the file exists and is readable, so an existence check
+  // calls it present - but its trimmed value is "", which is the token the shim
+  // refuses outright. That combination used to report PASS while every request
+  // was answered with a bare 401.
+  const blank = '   \n\t\n';
+  fs.writeFileSync(file, blank, 'utf8');
+  const prevPi = globalThis.pi;
+  globalThis.pi = mockHost(dataDir, { enabled: false, distribution: 'priority' });
+
+  let shim;
+  try {
+    await wb.onLoad();
+    assert.equal(fs.readFileSync(file, 'utf8'), blank, 'reporting the file must not rewrite it');
+
+    const status = await wb.onPanelInvoke('xd.status');
+    assert.equal(status.hostToken.state, 'unusable', 'the panel must be told the file is unusable');
+    assert.equal(status.hostToken.present, false, 'a blank token is not a present credential');
+
+    const doc = await wb.onPanelInvoke('xd.doctor');
+    const finding = doc.findings.find((entry) => entry.id === 'host-credential');
+    assert.ok(finding, 'the connection check must have a host-credential row');
+    assert.equal(finding.ok, false, 'the check must not PASS on a file the shim refuses');
+    assert.equal(doc.ok, false);
+    assert.equal(doc.report.includes('FAIL  host-credential'), true);
+    assert.ok(finding.detail.includes(file), 'the row must name the exact file');
+    assert.ok(/delete/iu.test(finding.detail), 'the row must say how to replace the file');
+    assert.ok(/off and on/iu.test(finding.detail), 'the row must say what mints a fresh token');
+    assert.ok(finding.detail.includes('API key'), 'the row must still say where the token goes');
+
+    // Fail-closed is kept: the shim reads "" from that file and refuses every
+    // bearer, including the blank value the file itself would send.
+    shim = createWorkBuddyShim({ ...fakes(), port: 0, tokenPath: file });
+    await shim.ready;
+    assert.equal(shim.hostToken(), '', 'the shim has no expectation to match');
+    // The blank value the file would send, once an HTTP header can carry it.
+    for (const bearer of ['', '   ', blank.replace(/\s+/gu, ' ')]) {
+      const res = await request(shim.port(), '/v1/models', { headers: { authorization: 'Bearer ' + bearer } });
+      assert.equal(res.status, 401, 'a blank expectation must never authenticate');
+      assert.equal(res.body, '', 'a 401 carries no body');
+    }
+  } finally {
+    if (shim) await shim.close();
+    await wb.onUnload();
+    globalThis.pi = prevPi;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('the API-key hint names the provider that was published', () => {
+  const cn = wb.descriptorFor('cn').name;
+  const global = wb.descriptorFor('global').name;
+  assert.notEqual(cn, global, 'the two gateways are published under different names');
+
+  // The reported case: only global accounts, so only the international provider
+  // is declared - the domestic API-key field does not exist and must not be named.
+  const onlyGlobal = wb.apiKeyProviderName(['global']);
+  assert.equal(onlyGlobal, global);
+  assert.equal(onlyGlobal.includes(cn), false);
+
+  assert.equal(wb.apiKeyProviderName(['cn']), cn);
+  assert.equal(wb.apiKeyProviderName(['cn', 'global']), cn + ' / ' + global);
+
+  // Nothing published yet (first load): never name nothing.
+  assert.equal(wb.apiKeyProviderName([]), cn);
+  assert.equal(wb.hostTokenInfo().apiKeyOf, wb.apiKeyProviderName([]), 'the token report uses the same rule');
+});

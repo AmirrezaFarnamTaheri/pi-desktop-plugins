@@ -46,6 +46,7 @@ const PLUGIN_DATA_BEFORE = fs.existsSync(PLUGIN_DATA_CONFIG)
   : null;
 
 const extension = require('../src/extension.js');
+const store = require('../src/skill-store.js');
 const main = require('../main.js');
 
 after(() => {
@@ -238,6 +239,92 @@ test('skills.organize reports every change and writes nothing without { apply: t
     writeSkill(SKILL_SOURCE);
     delete globalThis.pi;
   }
+});
+
+test('the description preview is the text the writer actually writes', async () => {
+  resetConfig();
+  const quoted = [
+    '---',
+    'name: demo',
+    'description: use when the tool says "done" and stops.',
+    '---',
+    '',
+    '# Demo',
+    '',
+    'Body text so the file parses.',
+    '',
+  ].join('\n');
+  writeSkill(quoted);
+  globalThis.pi = hostFacade({ path: WS });
+  try {
+    const preview = await main.onPanelInvoke('skills.organize', {});
+    const proposal = preview.changes.find((entry) => entry.id === 'demo');
+    assert.ok(proposal, 'the demo skill was not reported');
+    assert.doesNotMatch(
+      proposal.after,
+      /"/,
+      'the preview promised an internal double quote the writer rewrites to an apostrophe',
+    );
+    assert.equal(proposal.applied, false, 'the preview must not write');
+
+    const applied = await main.onPanelInvoke('skills.organize', { apply: true });
+    const written = applied.changes.find((entry) => entry.id === 'demo');
+    assert.equal(written.applied, true, 'the change was not written');
+    const parsed = store.parseSkillFile(SKILL_FILE, 'demo', 'project');
+    assert.equal(written.after, parsed.desc, 'the preview text and the text on disk disagree');
+    assert.equal(written.after, proposal.after, 'preview and apply disagree');
+  } finally {
+    writeSkill(SKILL_SOURCE);
+    delete globalThis.pi;
+  }
+});
+
+test('the agent facade calls skill_manage as execute(args, context)', async () => {
+  resetConfig();
+  const { pi, tools } = extensionFacade();
+  extension(pi);
+  const tool = tools.find((entry) => entry.name === 'skill_manage');
+  assert.ok(tool, 'skill_manage was not registered on the agent facade');
+
+  const body = [
+    '---',
+    'name: args-first',
+    'description: Verify production deployment checks cleanly.',
+    '---',
+    '',
+    '# Args First',
+    'Runs repeatable verification steps before and after deploying services to production environments.',
+    '',
+    '## When to Use',
+    'Use when deploying a service, checking rollout status, or verifying health endpoints. Do not use for local unit tests.',
+    '',
+    '## Procedure',
+    '1. Run `npm run build` and verify exit code 0.',
+    '2. Inspect `/healthz` for HTTP 200 JSON `{ "ok": true }`.',
+    '3. Run `npm test` and archive test artifacts cleanly.',
+    '4. Repeat smoke checks across all active endpoints with deterministic headers and payloads.',
+    '5. Confirm database migrations applied and server logs report zero unhandled rejections during startup and warmup.',
+    '',
+    '## Pitfalls',
+    '- HTTP 200 HTML error pages masquerading as JSON responses; always validate Content-Type.',
+    '- A green build with a stale deployment artifact: check the published revision, not just the exit code.',
+    '',
+    '## Verification',
+    'Confirm `npm test` exits 0 and `/healthz` returns JSON.',
+    '',
+  ].join('\n');
+
+  const result = await tool.execute(
+    { action: 'create', name: 'args-first', content: body },
+    { cwd: WS, sessionId: 'session-1' },
+  );
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.ok, true, `skill_manage read its action from the context object: ${payload.error}`);
+
+  const bad = await tool.execute({ action: 'nonsense', name: 'args-first' }, { cwd: WS });
+  const badPayload = JSON.parse(bad.content[0].text);
+  assert.equal(badPayload.ok, false);
+  assert.match(badPayload.error, /unknown action "nonsense"/);
 });
 
 test('panel RPC failures come back as { ok: false, error } instead of rejecting', async () => {

@@ -426,7 +426,10 @@ async function handlePanelInvoke(channel, payload) {
           if (!clean.endsWith(".")) clean += ".";
         }
 
-        clean = clean.replace(/\\+"/g, "").replace(/^["']|["']$/g, "").trim();
+        // Report exactly what the writer below will store: it normalises the
+        // description once more (internal double quotes become apostrophes), so
+        // the preview must run that same normalisation instead of its own copy.
+        clean = store.normalizeDescription(clean);
 
         if (clean && clean !== s.desc && s.path) {
           changes.push({

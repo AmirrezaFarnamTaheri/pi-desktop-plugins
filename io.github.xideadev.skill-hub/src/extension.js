@@ -107,10 +107,28 @@ function rotateDebugLog() {
 function toolRegistrar(pi) {
   if (!pi) return null;
   if (pi.agent && typeof pi.agent.registerTool === "function") {
-    return (tool) => pi.agent.registerTool(tool);
+    return (tool) => pi.agent.registerTool(agentFirstTool(tool));
   }
   if (typeof pi.registerTool === "function") return (tool) => pi.registerTool(tool);
   return null;
+}
+
+/**
+ * The agent facade calls `execute(args, context)`; the tool bodies below are
+ * written against the legacy `execute(_id, params)` signature (the tool-call id
+ * first, parameters second). Forward args-first so a handler never reads its
+ * parameters off the context object — `skill_manage` with no `action` fails every
+ * call. The legacy `pi.registerTool` path keeps the unwrapped tool.
+ */
+function agentFirstTool(tool) {
+  if (!tool || typeof tool.execute !== "function") return tool;
+  const execute = tool.execute;
+  return {
+    ...tool,
+    execute(args, context) {
+      return execute.call(tool, undefined, args, context);
+    },
+  };
 }
 
 /** A failed registration is logged, not thrown: the rest of the extension still matters. */

@@ -290,6 +290,23 @@ function deleteSkill(id, scope, currentWorkspace) {
 
   return false;
 }
+
+/**
+ * The one normalisation for a skill description.
+ *
+ * Anything that reports the text a rewrite will write — the panel preview and
+ * the writer itself — must go through this, or the preview promises text that
+ * never reaches the file (the writer used to turn every internal double quote
+ * into an apostrophe after the preview had already reported the quotes).
+ */
+function normalizeDescription(value) {
+  return String(value || "")
+    .replace(/\\+"/g, '"')
+    .replace(/^["\s\\]+|["\s\\]+$/g, "")
+    .replace(/"/g, "'")
+    .trim();
+}
+
 /**
  * Update the description of a skill file and write it back to disk
  */
@@ -297,11 +314,7 @@ function updateSkillDescription(filePath, newDesc) {
   if (!fs.existsSync(filePath)) return false;
   try {
     const raw = fs.readFileSync(filePath, "utf8");
-    const cleanDesc = (newDesc || "")
-      .replace(/\\+"/g, '"')
-      .replace(/^["\s\\]+|["\s\\]+$/g, "")
-      .replace(/"/g, "'")
-      .trim();
+    const cleanDesc = normalizeDescription(newDesc);
 
     // A description written as a YAML block scalar spans indented lines below the
     // key. Replacing only the key line would leave the folded text behind as stray
@@ -345,6 +358,7 @@ module.exports = {
   deleteSkill,
   parseSkillFile,
   updateSkillDescription,
+  normalizeDescription,
   atomicWrite,
   ensureDir
 };

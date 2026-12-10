@@ -133,20 +133,43 @@ function hostTokenPath() {
 }
 
 /**
- * Describe the host credential for the panel, without ever printing it.
+ * Describe the host credential for the panel and the connection check.
  *
- * The status document is read by the panel renderer, which shows the path and
- * the instruction; the token itself stays in the file so it cannot end up in a
- * screenshot, a log line or a copy-pasteable report by accident.
+ * The token value itself is never returned: the status document is read by the
+ * panel renderer, and a screenshot, a log line or a copied report must not carry
+ * it. Only the path and the instruction travel.
+ *
+ * Existence is NOT the success condition. The shim compares the bearer the host
+ * sends against this file's trimmed contents and refuses an empty expectation
+ * outright (`secretMatches`), so a whitespace-only or unreadable file rejects
+ * every request while a bare `existsSync` check reports everything is fine: the
+ * operator is told the connection is healthy and nothing works. Only a readable,
+ * non-empty token counts as `present`; anything else is reported as unusable so
+ * the doctor can name the file and the steps that mint a fresh one. This does
+ * not loosen authentication - a token the shim cannot match is still a bare 401.
  */
 function hostTokenInfo() {
   const file = hostTokenPath();
-  return {
+  const info = {
     path: file,
-    present: file !== "" && fs.existsSync(file),
-    // Where the operator has to put it, in the host's own words.
-    apiKeyOf: PROVIDER_NAME_BY_REGION.cn,
+    present: false,
+    // Why, for the panel and the doctor: "ok", "missing" (minted at the next
+    // load), "unusable" (holds nothing usable, or cannot be read) or "no-path".
+    state: "no-path",
+    // Where the operator has to put it, naming the provider that was published.
+    apiKeyOf: apiKeyProviderName(declaredRegions()),
   };
+  if (file === "") return info;
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    info.state = error && error.code === "ENOENT" ? "missing" : "unusable";
+    return info;
+  }
+  info.present = raw.trim() !== "";
+  info.state = info.present ? "ok" : "unusable";
+  return info;
 }
 /** The package root, so the declaration can rewrite this plugin's manifest. */
 let packageRoot = "";
@@ -678,6 +701,9 @@ async function createRuntime(region) {
     connecting: null,
     timer: null,
     catalogFetchedAtMs: 0,
+    // Set once a stop has taken this gateway down. Every late callback checks
+    // it before it touches the runtime again (see startRefreshTimer).
+    retired: false,
   };
   applyEffectiveSelection(region, runtime);
   // The preferred port is reserved before the listener is created, so a run
@@ -727,6 +753,11 @@ async function createRuntime(region) {
  * start fell back to an ephemeral one and republished a wrong address.
  */
 async function stopRuntime(runtime) {
+  // Retired first, before anything is awaited: a timer refresh can already be
+  // sitting inside its model fetch, and when that fetch lands this runtime is
+  // no longer in the map - so the re-arm it would attempt has to be refused, or
+  // the interval runs on with nothing able to clear it.
+  runtime.retired = true;
   if (runtime.timer) {
     clearInterval(runtime.timer);
     runtime.timer = null;
@@ -814,12 +845,28 @@ async function connect(runtime, force) {
   // have retired ids it names, and a failure leaves the previous roster up.
   applyEffectiveSelection(runtime.region, runtime);
   runtime.connectedAtMs = Date.now();
-  if (runtime.timer === null) {
-    runtime.timer = setInterval(() => {
-      refreshRuntime(runtime, "timer", true).catch((error) => log("warn", "scheduled refresh failed: " + messageOf(error)));
-    }, refreshMinutes() * 60 * 1000);
-  }
+  startRefreshTimer(runtime);
   return true;
+}
+
+/**
+ * Arm one gateway's refresh interval, unless that gateway is already gone.
+ *
+ * `connect` is reached from a timer tick, and a tick can spend the whole of a
+ * model-fetch inside `await fetchModels` - long enough for a stop to clear the
+ * interval, close the shim and drop the runtime from the map. When that fetch
+ * lands, arming here would install a second interval on a runtime nothing
+ * tracks any more: no later stop and no unload can clear it, so it keeps waking
+ * up every refresh window for the life of the process. `retired` is set before
+ * the shutdown starts, so a late arm is refused.
+ */
+function startRefreshTimer(runtime) {
+  if (runtime.retired === true) return null;
+  if (runtime.timer !== null) return runtime.timer;
+  runtime.timer = setInterval(() => {
+    refreshRuntime(runtime, "timer", true).catch((error) => log("warn", "scheduled refresh failed: " + messageOf(error)));
+  }, refreshMinutes() * 60 * 1000);
+  return runtime.timer;
 }
 
 /** True while one gateway's model roster is still inside its refresh window. */
@@ -1157,27 +1204,57 @@ function shimInfo(region) {
   }
 }
 
-/** True when this plugin's manifest still declares that gateway's provider. */
-/** The baseUrl this plugin's manifest currently publishes for one gateway. */
-function declaredBaseUrl(region) {
+/** The provider declarations this plugin's manifest carries right now. */
+function manifestProviders() {
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "manifest.json"), "utf8"));
-    const providers = (manifest.contributes && manifest.contributes.providers) || [];
-    const entry = providers.find((provider) => provider.id === PROVIDER_ID_BY_REGION[region]);
-    return entry === undefined || typeof entry.baseUrl !== "string" ? undefined : entry.baseUrl;
+    const providers = manifest.contributes && manifest.contributes.providers;
+    return Array.isArray(providers) ? providers : [];
   } catch {
-    return undefined;
+    return [];
   }
 }
 
+/** True when this plugin's manifest still declares that gateway's provider. */
 function manifestDeclares(region) {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "manifest.json"), "utf8"));
-    const providers = (manifest.contributes && manifest.contributes.providers) || [];
-    return providers.some((provider) => provider.id === PROVIDER_ID_BY_REGION[region]);
-  } catch {
-    return false;
-  }
+  return manifestProviders().some((provider) => provider && provider.id === PROVIDER_ID_BY_REGION[region]);
+}
+
+/** The baseUrl this plugin's manifest currently publishes for one gateway. */
+function declaredBaseUrl(region) {
+  const entry = manifestProviders().find((provider) => provider && provider.id === PROVIDER_ID_BY_REGION[region]);
+  return entry === undefined || typeof entry.baseUrl !== "string" ? undefined : entry.baseUrl;
+}
+
+/**
+ * The gateways this plugin's manifest currently publishes, in REGIONS order.
+ *
+ * Read from the manifest rather than from `runtimeState.write`, because the
+ * manifest is what the host read: a gateway that connected during this run but
+ * has not been published yet is not a provider row the operator can see.
+ */
+function declaredRegions() {
+  const ids = new Set(manifestProviders().map((provider) => provider && provider.id));
+  return REGIONS.filter((region) => ids.has(PROVIDER_ID_BY_REGION[region]));
+}
+
+/**
+ * Name the provider whose API-key field the host token has to be pasted into.
+ *
+ * Both gateways accept the same token, but the operator can only paste it where
+ * the host shows an API-key field - and that is the provider this plugin
+ * actually published. With only global accounts the declaration carries just
+ * the international provider, so naming the domestic one here would send the
+ * operator to a field that does not exist. Before the first declaration is
+ * written nothing is published yet, so the gateways that are signed in stand in
+ * - the next declaration will carry exactly those - and the first gateway is
+ * the last resort, so the message never names nothing.
+ */
+function apiKeyProviderName(declared) {
+  const published = Array.isArray(declared) ? declared : [];
+  const signedIn = REGIONS.filter((region) => runtimes.get(region)?.signedIn === true);
+  const regions = published.length > 0 ? published : signedIn.length > 0 ? signedIn : [REGIONS[0]];
+  return regions.map((region) => PROVIDER_NAME_BY_REGION[region]).join(" / ");
 }
 
 /**
@@ -1205,6 +1282,34 @@ function addressDrift() {
   return false;
 }
 
+/**
+ * The detail for the one row that connects the host at all.
+ *
+ * `apiKeyOf` names the provider this plugin actually published, not a fixed
+ * gateway: only a published provider has a row in the host's model list, and
+ * only a row has an API-key field to paste into. The failure states are kept
+ * apart because the fix differs - an absent file is minted at the next load,
+ * while a file that holds nothing usable has to be replaced.
+ */
+function hostCredentialDetail(credential) {
+  if (credential.path === "") {
+    return "no plugin data path, so the persistent host token could not be created; every host request will get a bare " +
+      "401 - check that PI-Desktop gives this plugin a data directory, then reload it";
+  }
+  const where = "the API key of " + credential.apiKeyOf +
+    " (PI-Desktop: Settings > Models > that provider > API key)";
+  if (credential.present === true) {
+    return "the host must send the contents of " + credential.path + " as " + where +
+      "; until it is pasted there the host sends no credential and every request gets a bare 401";
+  }
+  if (credential.state === "missing") {
+    return credential.path + " does not exist yet, so the host has no credential to send and every request gets a bare " +
+      "401 - it is minted at the next load: turn this plugin off and on again, then paste its contents as " + where;
+  }
+  return credential.path + " exists but holds no usable token (it is empty, whitespace-only or unreadable), so the shim " +
+    "refuses every request with a bare 401 - delete that file, turn this plugin off and on again so a fresh token is " +
+    "minted, then paste its contents as " + where;
+}
 
 /** A readable report of everything that has to hold for a chat to reach upstream. */
 async function doctor() {
@@ -1283,16 +1388,13 @@ async function doctor() {
   // API key, so PI-Desktop sends whatever the user pasted into that field. The
   // token itself is never printed here - only the file it lives in and the field
   // it belongs in, which is what makes it a one-time setup instead of a hunt.
+  //
+  // A file that exists but holds nothing usable is the failure that looks like
+  // success: the shim refuses every request while a bare existence check passes.
+  // So this row is only PASS for a readable, non-empty token, and otherwise says
+  // which state the file is in and what mints a working one.
   const credential = hostTokenInfo();
-  push(
-    "host-credential",
-    credential.present,
-    credential.path === ""
-      ? "no plugin data path, so the persistent host token could not be created; every host request will get a bare 401"
-      : "the host must send the contents of " + credential.path + " as the API key of " +
-        credential.apiKeyOf + " (PI-Desktop: Settings > Models > that provider > API key); " +
-        "until it is pasted there the host sends no credential and every request gets a bare 401",
-  );
+  push("host-credential", credential.present, hostCredentialDetail(credential));
 
   const ok = findings.every((finding) => finding.ok);
   const report = [
@@ -1730,6 +1832,10 @@ module.exports = {
   shimInfo,
   hostTokenPath,
   hostTokenInfo,
+  // Exported for the tests that pin the token report and the refresh guard.
+  apiKeyProviderName,
+  startRefreshTimer,
+  stopRuntime,
   selectionFor,
   probeCache,
 };

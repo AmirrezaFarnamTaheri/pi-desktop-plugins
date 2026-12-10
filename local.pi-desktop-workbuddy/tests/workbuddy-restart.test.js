@@ -158,3 +158,29 @@ test('a service stop then start leaves a listening socket both times', async () 
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('a refresh that lands after a stop cannot re-arm the retired interval', async () => {
+  // A gateway that is still live arms one interval, and arming again reuses it
+  // instead of stacking a second one.
+  const live = { region: 'global', retired: false, timer: null, shim: null };
+  const armed = wb.startRefreshTimer(live);
+  assert.notEqual(armed, null, 'a live gateway gets a refresh interval');
+  assert.equal(live.timer, armed);
+  assert.equal(wb.startRefreshTimer(live), armed, 'arming twice must not stack intervals');
+
+  try {
+    // stopRuntime is what a service stop and an unload run. It has to retire the
+    // runtime before anything it awaits, so a fetch that is already in flight
+    // cannot arm an interval afterwards - the runtime is gone from the map by
+    // then, and no later stop or unload could ever clear it.
+    await wb.stopRuntime(live);
+    assert.equal(live.retired, true, 'a stopped gateway is retired');
+    assert.equal(live.timer, null, 'the stop clears the interval it held');
+
+    const late = wb.startRefreshTimer(live);
+    assert.equal(late, null, 'a late refresh must not arm an interval on a retired gateway');
+    assert.equal(live.timer, null);
+  } finally {
+    if (live.timer !== null) clearInterval(live.timer);
+  }
+});

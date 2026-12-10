@@ -69,8 +69,43 @@ function installHost({ dataDir, workspacePath, manifestSync = true, workspaceSha
   return host;
 }
 
+// The compiler is bundled, so a test cannot hook it directly. It is observable
+// instead: compiling a canvas hashes the ~790 KB bundle it just produced on the
+// shared node:crypto module object, while every other hash in the plugin covers
+// a short string (canvas source, request fingerprint). Counting the large
+// updates therefore counts real compiler invocations without timing anything.
+function spyCompilerInvocations() {
+  const nodeCrypto = require("node:crypto");
+  const realCreateHash = nodeCrypto.createHash;
+  const seen = { count: 0 };
+  nodeCrypto.createHash = function spyCreateHash(...args) {
+    const hash = realCreateHash.apply(this, args);
+    const realUpdate = hash.update;
+    let counted = false;
+    hash.update = function spyUpdate(data, ...rest) {
+      // One compilation hashes the bundle and then the stylesheet, so count
+      // each hash at most once.
+      if (!counted && typeof data === "string" && data.length > 20000) {
+        counted = true;
+        seen.count += 1;
+      }
+      return realUpdate.call(this, data, ...rest);
+    };
+    return hash;
+  };
+  restores.push(() => {
+    nodeCrypto.createHash = realCreateHash;
+  });
+  return seen;
+}
+
+const restores = [];
+
 afterEach(async () => {
   await plugin.onUnload().catch(() => {});
+  for (const restore of restores.splice(0)) {
+    restore();
+  }
   globalThis.pi = undefined;
   while (tempDirs.length) {
     fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
@@ -184,38 +219,42 @@ describe("local.pi-canvas library resilience", () => {
     const { tools } = installHost({ dataDir, workspacePath: makeTempDir("pi-canvas-c5-ws-") });
     await plugin.onLoad();
 
-    const firstStart = Date.now();
+    // Compiler invocations are counted instead of timed: a wall-clock budget
+    // fails a correct cache hit whenever the machine is under load.
+    const compiles = spyCompilerInvocations();
+
     const first = await tools.get("canvas_publish").execute({ title: "Cached", source: SOURCE });
-    const firstMs = Date.now() - firstStart;
     assert.equal(first.isError, undefined);
+    assert.equal(compiles.count, 1, "the first publish invokes the compiler once");
     const buildPath = path.join(dataDir, "canvases", first.manifest.canvasId, "builds", `${first.manifest.buildHash}.json`);
     assert.ok(fs.existsSync(buildPath), "the first publish writes the build");
     const buildMtime = fs.statSync(buildPath).mtimeMs;
+    const compilesBeforeCacheHit = compiles.count;
 
-    const cachedStart = Date.now();
     const cached = await tools.get("canvas_update").execute({
       canvasId: first.manifest.canvasId,
       baseRevision: first.manifest.sourceRevision,
       title: "Cached",
       source: SOURCE,
     });
-    const cachedMs = Date.now() - cachedStart;
 
     assert.equal(cached.isError, undefined, JSON.stringify(cached));
     assert.equal(cached.manifest.buildHash, first.manifest.buildHash, "identical source keeps the same build");
     assert.equal(cached.manifest.sourceRevision, first.manifest.sourceRevision + 1, "the revision still advances");
     assert.deepEqual(cached.diagnostics, [], "the stored diagnostics are reused");
     assert.equal(
+      compiles.count,
+      compilesBeforeCacheHit,
+      "identical source must not invoke the compiler again",
+    );
+    assert.equal(
       fs.statSync(buildPath).mtimeMs,
       buildMtime,
       "the 1 MB build artifact must not be rewritten when the hash is unchanged",
     );
-    assert.ok(
-      cachedMs * 2 < firstMs || cachedMs < 300,
-      `unchanged source must skip the typecheck: first ${firstMs}ms, cached ${cachedMs}ms`,
-    );
 
     // A genuinely changed source must still compile.
+    const compilesBeforeChange = compiles.count;
     const changed = await tools.get("canvas_update").execute({
       canvasId: cached.manifest.canvasId,
       baseRevision: cached.manifest.sourceRevision,
@@ -223,6 +262,7 @@ describe("local.pi-canvas library resilience", () => {
       source: SOURCE.replace("Canvas OK", "Canvas changed"),
     });
     assert.equal(changed.isError, undefined, JSON.stringify(changed));
+    assert.equal(compiles.count, compilesBeforeChange + 1, "changed source invokes the compiler once");
     assert.notEqual(changed.manifest.buildHash, first.manifest.buildHash, "changed source produces a new build");
   });
 
@@ -253,19 +293,103 @@ describe("local.pi-canvas library resilience", () => {
     assert.deepEqual(manifest.permissions.filter((p) => p === "desktop.control"), []);
   });
 
+  it("does not cache a failed compilation as a published build", async () => {
+    // A failed compile used to keep the previous buildHash while storing the new
+    // source hash. Re-submitting the identical invalid source then reused that
+    // hash, advanced publishedRevision and let saveFeedback accept a revision
+    // whose source never compiled.
+    const dataDir = makeTempDir("pi-canvas-c8-");
+    const { tools } = installHost({ dataDir, workspacePath: makeTempDir("pi-canvas-c8-ws-") });
+    await plugin.onLoad();
+
+    const good = await tools.get("canvas_publish").execute({ title: "Stable", source: SOURCE });
+    assert.equal(good.isError, undefined, JSON.stringify(good).slice(0, 300));
+    const canvasId = good.manifest.canvasId;
+    assert.equal(good.manifest.sourceRevision, 1);
+    assert.equal(good.manifest.publishedRevision, 1, "the valid source is the published revision");
+    assert.ok(good.manifest.buildHash, "the valid source produces a build");
+    assert.deepEqual(good.manifest.diagnostics, []);
+
+    // Rejected by the SDK import policy, so the diagnostics are deterministic.
+    const invalid = SOURCE.replace("from '@codex-canvas/sdk'", "from 'react'");
+
+    const failed = await tools.get("canvas_update").execute({
+      canvasId,
+      baseRevision: 1,
+      title: "Stable",
+      source: invalid,
+    });
+    assert.equal(failed.isError, undefined, JSON.stringify(failed).slice(0, 300));
+    assert.equal(failed.manifest.sourceRevision, 2, "the invalid source gets its own revision");
+    assert.ok(failed.manifest.diagnostics.length > 0, "the invalid source reports diagnostics");
+    assert.equal(failed.manifest.buildHash, null, "a failed compile must not keep the previous build");
+    assert.equal(failed.manifest.publishedRevision, 1, "a failed compile does not publish its revision");
+
+    const again = await tools.get("canvas_update").execute({
+      canvasId,
+      baseRevision: 2,
+      title: "Stable",
+      source: invalid,
+    });
+    assert.equal(again.isError, undefined, JSON.stringify(again).slice(0, 300));
+    assert.equal(again.manifest.sourceRevision, 3, "the identical invalid source still advances the source revision");
+    assert.deepEqual(again.manifest.diagnostics, failed.manifest.diagnostics, "the failed diagnostics are reused");
+    assert.equal(again.manifest.buildHash, null, "reusing failed diagnostics leaves buildHash unset");
+    assert.equal(again.manifest.publishedRevision, 1, "reusing failed diagnostics must not publish a revision");
+
+    // The panel is bound to this canvas, and feedback for the revision that
+    // never compiled must be refused.
+    const connection = await plugin.onPanelInvoke("canvas.connect", {
+      instanceId: crypto.randomUUID(),
+      surface: "panel",
+    });
+    assert.equal(connection.ok, true, JSON.stringify(connection));
+    const session = connection.data.session;
+    const bound = await plugin.onPanelInvoke("canvas.operation", { session, op: "read", args: { canvasId } });
+    assert.equal(bound.ok, true, JSON.stringify(bound).slice(0, 400));
+    const feedback = await plugin.onPanelInvoke("canvas.operation", {
+      session,
+      op: "feedback",
+      args: {
+        canvasId,
+        sourceRevision: 3,
+        publishedRevision: 3,
+        selection: { domPath: "#root", tag: "div", text: "Canvas", label: "Root" },
+        request: "this revision never compiled",
+      },
+    });
+    assert.equal(feedback.ok, false, `the invalid revision must not accept feedback: ${JSON.stringify(feedback).slice(0, 400)}`);
+    assert.equal(feedback.error.code, "STALE_SELECTION");
+  });
+
   it("keeps canvas.send unavailable without desktop.control", async () => {
     const dataDir = makeTempDir("pi-canvas-c7-");
     const { tools } = installHost({ dataDir, workspacePath: makeTempDir("pi-canvas-c7-ws-"), settings: { enableSending: true } });
     await plugin.onLoad();
     const published = await tools.get("canvas_publish").execute({ title: "Send", source: SOURCE });
     assert.equal(published.isError, undefined);
+    const canvasId = published.manifest.canvasId;
+
+    // Bind a chat first: with no chat binding `canSend` is already false, so the
+    // permission assertion below could not fail even without the check.
+    const sessionId = crypto.randomUUID();
+    const opened = await tools.get("canvas_open").execute({ canvasId }, { sessionId });
+    assert.equal(opened.isError, undefined, JSON.stringify(opened).slice(0, 400));
 
     const connection = await plugin.onPanelInvoke("canvas.connect", {
       instanceId: crypto.randomUUID(),
       surface: "panel",
     });
     assert.equal(connection.ok, true, JSON.stringify(connection));
+    assert.ok(
+      String(connection.data.sessionLabel).includes(sessionId.slice(-8)),
+      `the panel must be bound to the chat session: ${connection.data.sessionLabel}`,
+    );
     assert.equal(connection.data.canSend, false, "without desktop.control sending stays impossible");
-    assert.ok(String(connection.data.sendReason).length > 0);
+    assert.match(
+      String(connection.data.sendReason),
+      /desktop\.control/,
+      `the refusal must name the missing permission: ${connection.data.sendReason}`,
+    );
   });
 });
