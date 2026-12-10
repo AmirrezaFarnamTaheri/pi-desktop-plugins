@@ -230,14 +230,6 @@
         "title": "PI Canvas: Show in right panel"
       }
     ],
-    "settings": [
-      {
-        "default": false,
-        "key": "enableSending",
-        "title": "Allow explicit edit requests (also requires desktop.control)",
-        "type": "boolean"
-      }
-    ],
     "skills": [
       "skills/pi-canvas.md"
     ],
@@ -286,7 +278,6 @@
   "permissions": [
     "ui.view",
     "agent.tool.register",
-    "agent.prompt.inject",
     "fs.read",
     "clipboard.write"
   ],
