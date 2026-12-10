@@ -647,7 +647,12 @@ function tn(key, n, vars) {
             node("span", { class: "lane-label", text: lane.label }),
             track,
           ]);
-          const blocks = state.filtered.filter(lane.match).map((record) => {
+          // A record without a usable timestamp cannot be placed on the axis:
+          // keep it in the ledger, leave it off the timeline instead of drawing
+          // it at NaN%.
+          const blocks = state.filtered
+            .filter((record) => lane.match(record) && Number.isFinite(record.timestamp) && record.timestamp > 0)
+            .map((record) => {
             const offset = ((record.timestamp - start) / span) * 100;
             const block = node("button", {
               type: "button",

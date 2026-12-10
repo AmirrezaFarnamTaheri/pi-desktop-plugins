@@ -17,17 +17,21 @@
  * is attributed to the turn whose [startedAt, endedAt] window contains it.
  *
  * Channels (view -> onPanelInvoke):
- *   traj.snapshot { sessionId }            -> one conversation, projected
- *   traj.stamp    { sessionId }            -> { size, mtimeMs } for the 800ms probe
+ *   traj.snapshot { sessionId } -> one conversation, projected
+ *   traj.stamp    { sessionId } -> { sessionId, stamp: { size, mtimeMs } | null }
+ *                                  (the view's 800ms probe reads `result.stamp`)
  *
  * There is no session-list channel: this plugin only ever projects the session
  * the user is looking at.
  */
 
-const { readSessionDetails, parseSessionDetails, readStamp } = require("./lib/jsonl.js");
+const { readSessionDetails, readStamp } = require("./lib/jsonl.js");
 const DEFAULT_MAX_MESSAGES = 5000;
 const DEFAULT_PAGE_SIZE = 250;
 const MAX_USAGE_TURNS = 500;
+// Hard cap on `listMessages` pages, on top of the empty-page / repeated-cursor
+// guard: the 10 000-message budget needs at most 20 pages at 500 per page.
+const MAX_LIST_PAGES = 200;
 
 // The host localizes manifest strings (name / description / safetyNotes, view
 // titles) but a command title is a required plain string, so the locale has to
@@ -163,7 +167,9 @@ async function dispatch(channel, payload) {
   if (channel === "traj.stamp") {
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
     if (sessionId === "") throw new Error("traj.stamp requires a non-empty sessionId");
-    return { sessionId, stamp: typeof pi.session?.getLogStamp === 'function' ? await pi.session.getLogStamp({ sessionId }) : readStamp(sessionId) };
+    // Only the file on disk: `pi.session.getLogStamp` is not part of the
+    // installed host, so the typeof branch never ran in production.
+    return { sessionId, stamp: readStamp(sessionId) };
   }
   throw new Error(`unknown channel: ${String(channel)}`);
 }
@@ -190,14 +196,33 @@ async function loadSnapshot(payload) {
 
   const meta = await pi.session.get({ sessionId });
 
+  // A deleted or unknown session resolves to null. Handing that to project()
+  // threw `Cannot read properties of null (reading 'sessionId')` out of
+  // onPanelInvoke, i.e. a crashed channel instead of a clean error result.
+  if (meta === null || typeof meta !== "object") {
+    throw Object.assign(new Error(`session not found: ${sessionId}`), { code: "NOT_FOUND" });
+  }
+
+  const notes = [];
+
   // The host caps one page at 500 messages, so a long conversation needs several
   // pages. `maxMessages` bounds the total: read until the budget is spent, then
   // report that it was truncated instead of silently dropping the tail.
+  //
+  // The loop is bounded by progress as well (a host echoing the same cursor, or
+  // answering with empty pages, used to spin forever: 20 000 pages in 38 ms
+  // until the plugin process died at 4 GB) and by an absolute page count.
   const PAGE_LIMIT = 500;
   const messages = [];
   let cursor;
   let truncated = false;
+  let pages = 0;
   while (messages.length < maxMessages) {
+    if (pages >= MAX_LIST_PAGES) {
+      notes.push({ code: "pageLimit", params: { pages, max: MAX_LIST_PAGES, kept: messages.length } });
+      truncated = true;
+      break;
+    }
     const want = Math.min(PAGE_LIMIT, maxMessages - messages.length);
     const result = await pi.session.listMessages({
       sessionId,
@@ -205,16 +230,23 @@ async function loadSnapshot(payload) {
       order: "asc",
       ...(cursor === undefined ? {} : { cursor }),
     });
-    for (const item of result.items) messages.push(item);
-    cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
-    if (cursor === undefined) break;
+    pages += 1;
+    const page = Array.isArray(result?.items) ? result.items : [];
+    for (const item of page) messages.push(item);
+    const next = typeof result?.nextCursor === "string" ? result.nextCursor : undefined;
+    if (next === undefined) break;
+    if (page.length === 0 || next === cursor) {
+      notes.push({ code: "pagingStalled", params: { pages, cursor: next } });
+      truncated = true;
+      break;
+    }
+    cursor = next;
     if (messages.length >= maxMessages) {
       truncated = true;
       break;
     }
   }
 
-  const notes = [];
   let turns = [];
   try {
     const usage = await pi.usage.listTurns({ sessionId, limit: MAX_USAGE_TURNS });
@@ -229,16 +261,14 @@ async function loadSnapshot(payload) {
   // Per-message duration, per-message usage, per-tool duration, compaction rows
   // and prompt anatomy only exist in the session JSONL. Missing file is not an
   // error: the view simply falls back to the per-turn host numbers.
+  //
+  // The file is also the only source: the installed host's `session` facade
+  // exposes neither `getLog` nor `getLogStamp`, so the branches that called them
+  // were dead code (the report measured what they would have covered).
   let details, stamp;
   try {
-    if (typeof pi.session?.getLog === 'function') {
-      const log = await pi.session.getLog({ sessionId });
-      details = parseSessionDetails(log.entries);
-      stamp = log.stamp;
-    } else {
-      details = readSessionDetails(sessionId);
-      stamp = readStamp(sessionId);
-    }
+    details = readSessionDetails(sessionId);
+    stamp = readStamp(sessionId);
   } catch (error) {
     notes.push({ code: "fileUnreadable", params: { message: messageOf(error) } });
     details = undefined;
@@ -269,6 +299,10 @@ async function loadSnapshot(payload) {
  * @param extra    { notes, moreMessages, details } from the JSONL reader
  */
 function project(meta, messages, turns, extra = {}) {
+  // `session.get` returns `{ sessionId, ... }` on the facade this plugin talks
+  // to, but the app's internal one returns `{ id, ... }`; String(undefined) then
+  // rendered as the literal "undefined" in the header.
+  const sessionKey = String(meta?.sessionId ?? meta?.id ?? "");
   const sortedTurns = [...turns].sort((left, right) => left.startedAt - right.startedAt);
   const details = extra.details;
   const byId = details !== undefined && details.available === true ? details.byId : new Map();
@@ -276,8 +310,9 @@ function project(meta, messages, turns, extra = {}) {
   const records = messages.map((message, index) => {
     const messageId = String(message.id ?? `${index}`);
     const detail = byId.get(messageId);
-    const createdAt = detail === undefined ? message.createdAt : message.createdAt ?? undefined;
-    const timestamp = typeof createdAt === 'number' ? createdAt : Date.parse(createdAt);
+    // Host row first, then the JSONL: the old ternary read `message.createdAt`
+    // in both arms, so the per-record JSONL time was never considered.
+    const timestamp = hostTimestamp(message.createdAt) ?? detail?.timestamp ?? null;
     const role = String(message.role ?? detail?.role ?? "unknown");
     const tool = message.tool;
     const turn = findTurn(sortedTurns, timestamp);
@@ -305,7 +340,7 @@ function project(meta, messages, turns, extra = {}) {
       recordId: messageId,
       kind: role === "tool" ? "tool" : role,
       role,
-      timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+      timestamp: Number.isFinite(timestamp) ? timestamp : null,
       summary: summarize(role, content, toolInfo),
       content,
       contentTruncated: message.contentTruncated === true,
@@ -345,7 +380,7 @@ function project(meta, messages, turns, extra = {}) {
         agentName: null,
       });
     }
-    records.sort((left, right) => left.timestamp - right.timestamp);
+    records.sort(compareTimestamps);
     records.forEach((record, index) => {
       record.index = index + 1;
     });
@@ -392,7 +427,7 @@ function project(meta, messages, turns, extra = {}) {
 
   return {
     header: {
-      sessionId: String(meta.sessionId),
+      sessionId: sessionKey,
       title: String(meta.title ?? ""),
       source: String(meta.source ?? ""),
       originKind: String(meta.originKind ?? ""),
@@ -440,7 +475,7 @@ function project(meta, messages, turns, extra = {}) {
     truncated: extra.moreMessages === true,
     pageSize: Number(extra.pageSize) > 0 ? Number(extra.pageSize) : 250,
     source: details !== undefined && details.available === true ? "jsonl" : "host",
-    stamp: extra.stamp ?? readStamp(String(meta.sessionId)),
+    stamp: extra.stamp ?? readStamp(sessionKey),
   };
 }
 
@@ -512,6 +547,23 @@ function findTurn(turns, timestamp) {
   return undefined;
 }
 
+/** Milliseconds for a host timestamp field, or null when it has none. */
+function hostTimestamp(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string" && value !== "") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+/** Chronological order, with records that have no usable timestamp last. */
+function compareTimestamps(left, right) {
+  const a = Number.isFinite(left.timestamp) ? left.timestamp : Number.POSITIVE_INFINITY;
+  const b = Number.isFinite(right.timestamp) ? right.timestamp : Number.POSITIVE_INFINITY;
+  return a - b;
+}
+
 function num(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
@@ -543,4 +595,4 @@ function formatDuration(ms) {
   return `${minutes}m${String(seconds).padStart(2, "0")}s`;
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke, project };
+module.exports = { onLoad, onUnload, onPanelInvoke, project, MAX_LIST_PAGES };

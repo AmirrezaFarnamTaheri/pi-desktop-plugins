@@ -21,10 +21,22 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-/** Sessions directory, resolved once. */
+/**
+ * Sessions directory.
+ *
+ * `pi.plugin.getDataPath()` is async in the real facade, so the workbench branch
+ * only applies when it hands back a plain string: joining a Promise into a path
+ * used to throw `The "path" argument must be of type string`. Anything else (a
+ * Promise, a throw) falls back to the default location.
+ */
 function sessionsDir() {
   if (globalThis.pi?.app?.runtime === "workbench") {
-    return path.join(globalThis.pi.plugin.getDataPath(), "sessions");
+    try {
+      const base = globalThis.pi.plugin?.getDataPath?.();
+      if (typeof base === "string" && base !== "") return path.join(base, "sessions");
+    } catch {
+      // fall through to the default location
+    }
   }
   return path.join(os.homedir(), ".pi-desktop", "sessions");
 }
@@ -43,22 +55,93 @@ function sessionFile(sessionId) {
   return fs.existsSync(candidate) ? candidate : undefined;
 }
 
-/** Parse one JSONL file into raw pi session entries. */
+/**
+ * Per-file read state, so a snapshot only reads what was appended since the
+ * previous one.
+ *
+ * pi appends one JSONL line per message and per tool call, never rewrites, so
+ * parsed entries can be kept and extended. Without this, every snapshot re-read
+ * and re-parsed the whole file (323 ms at 34 MB, 855 ms at 76 MB, measured on a
+ * Windows host), blocking the plugin process on each `session:turnEnded` and on
+ * each 800 ms stamp poll.
+ *
+ * `offset` stops just after the last newline consumed, so an unfinished trailing
+ * line is simply re-read (and skipped) until its newline arrives. Insertion order
+ * doubles as LRU: only the session in view (plus the previous one) is kept, so a
+ * very long conversation cannot pin several copies of its parsed entries.
+ */
+const MAX_CACHED_FILES = 2;
+const fileStates = new Map();
+
+function freshState() {
+  return { offset: 0, entries: [], size: 0, mtimeMs: 0, version: 0, details: undefined, detailsVersion: -1 };
+}
+
+/** Read state for one session file, extended in place with new bytes. */
+function stateFor(file) {
+  const stat = fs.statSync(file);
+  const size = stat.size;
+  const mtimeMs = Math.floor(stat.mtimeMs);
+  let state = fileStates.get(file);
+  if (state !== undefined && size === state.size && mtimeMs === state.mtimeMs) return state;
+  if (
+    state === undefined ||
+    size < state.offset ||
+    // Rewritten in place: same length, different content.
+    (size === state.offset && mtimeMs !== state.mtimeMs)
+  ) {
+    state = freshState();
+  }
+  if (fileStates.has(file)) fileStates.delete(file);
+  fileStates.set(file, state);
+  while (fileStates.size > MAX_CACHED_FILES) {
+    const oldest = fileStates.keys().next();
+    if (oldest.done === true) break;
+    fileStates.delete(oldest.value);
+  }
+
+  if (size > state.offset) {
+    const length = size - state.offset;
+    const buffer = Buffer.allocUnsafe(length);
+    const fd = fs.openSync(file, "r");
+    let read = 0;
+    try {
+      while (read < length) {
+        const chunk = fs.readSync(fd, buffer, read, length - read, state.offset + read);
+        if (chunk <= 0) break;
+        read += chunk;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Decode from the start of the *unfinished* line: `offset` stops after the
+    // last newline consumed, so nothing is parsed twice and no partial line has
+    // to be carried between reads.
+    const text = buffer.toString("utf8", 0, read);
+    const lines = text.split("\n");
+    const pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed === "") continue;
+      try {
+        state.entries.push(JSON.parse(trimmed));
+      } catch {
+        // A torn last line while a turn is streaming: skip it rather than fail.
+      }
+    }
+    state.offset += read - Buffer.byteLength(pending, "utf8");
+    state.version += 1;
+  }
+  state.size = size;
+  state.mtimeMs = mtimeMs;
+  return state;
+}
+
+/** Parse one JSONL file into raw pi session entries (incrementally). */
 function readEntries(sessionId) {
   const file = sessionFile(sessionId);
   if (file === undefined) return { file: undefined, entries: [] };
-  const text = fs.readFileSync(file, "utf8");
-  const entries = [];
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-    try {
-      entries.push(JSON.parse(trimmed));
-    } catch {
-      // A torn last line while a turn is streaming: skip it rather than fail.
-    }
-  }
-  return { file, entries };
+  return { file, entries: stateFor(file).entries };
 }
 
 /** True when the JSONL is available for this session. */
@@ -68,6 +151,19 @@ function hasSource(sessionId) {
 
 function numberOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * `createdAt` in milliseconds, or null when the entry has none.
+ *
+ * Null (not 0) on purpose: an unusable timestamp used to sort to epoch 0, which
+ * pushed a dateless compaction row to the start of the ledger. The view filters
+ * `> 0`, so null simply means "unknown" and the row sorts last.
+ */
+function dateOrNull(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  const parsed = Date.parse(typeof value === "string" ? value : "");
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 /** Normalize a pi usage object into the ledger shape. */
@@ -156,8 +252,13 @@ function readBlocks(blocks) {
  * }}
  */
 function readSessionDetails(sessionId) {
-  const { file, entries } = readEntries(sessionId);
-  return parseSessionDetails(entries, file ?? null);
+  const file = sessionFile(sessionId);
+  if (file === undefined) return parseSessionDetails([], null);
+  const state = stateFor(file);
+  if (state.details !== undefined && state.detailsVersion === state.version) return state.details;
+  state.details = parseSessionDetails(state.entries, file);
+  state.detailsVersion = state.version;
+  return state.details;
 }
 
 function parseSessionDetails(entries, file = 'host-log') {
@@ -179,7 +280,7 @@ function parseSessionDetails(entries, file = 'host-log') {
       extra.push({
         recordId: id,
         kind: "compacted",
-        timestamp: Date.parse(entry.createdAt ?? "") || 0,
+        timestamp: dateOrNull(entry.createdAt),
         summary: String(entry.summary ?? entry.text ?? "").slice(0, 400),
         content: String(entry.summary ?? entry.text ?? ""),
       });
@@ -208,6 +309,9 @@ function parseSessionDetails(entries, file = 'host-log') {
       role: entry.role,
       text: blocks.text,
       thinking: blocks.thinking,
+      // The host projection may omit createdAt; keep the JSONL one so a record
+      // never silently loses its time.
+      timestamp: dateOrNull(entry.createdAt),
       toolName: entry.toolName ?? null,
       durationMs: numberOrNull(meta.responseDurationMs),
       modelId: meta.modelId ?? null,
