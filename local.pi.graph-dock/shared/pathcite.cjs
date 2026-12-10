@@ -46,6 +46,13 @@
  *      unambiguous. When more than one file shares the name the reference is
  *      refused and counted ambiguous.
  *
+ * A link destination is one path, not a place to look for one: its path must be
+ * the whole destination, followed only by nothing or a `:12` / `#L12` span, a
+ * `#heading` fragment or a `?query`. `[t](<src/a.ts+backup.ts>)` is a list
+ * written as one target, so it is resolved as the single path
+ * `src/a.ts+backup.ts` and counted unresolved — never as `src/a.ts` with
+ * `+backup.ts` dropped in silence.
+ *
  * A path that names nothing is a dangling citation and is counted unresolved —
  * but only when it carries a directory. A bare token that matches nothing is
  * prose (`Node.js`, `e.g`, `1.2.3`), not a citation, and is never counted; the
@@ -124,6 +131,15 @@ function scanTokens(text) {
 }
 /** `:42`, `:42-58`, `#L42`, `#L42-L58`, with optional `C3` column parts. */
 const SUFFIX = /^(?::(\d+)(?:-(\d+))?|#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?)/;
+/**
+ * What may follow the path inside a link destination: nothing, a `:12` /
+ * `:12-18` line span, a `#L12` span, a `#heading` fragment (`docs/guide.md#install`
+ * names a heading of the same file, not another file) or a `?query`. Anything
+ * else means the destination is not one path — `[t](<src/a.ts+backup.ts>)` names
+ * two files in a single destination — and resolving only its prefix would cite a
+ * file the author never named while dropping the rest in silence.
+ */
+const LINK_REMAINDER = /^(?::\d+(?:-\d+)?|#\S*|\?\S*)?$/;
 const INLINE_CODE = /`([^`\n]+)`/g;
 const FENCE_LINE = /^[ \t]{0,3}(`{3,}|~{3,})/;
 
@@ -428,7 +444,14 @@ function citations(source, options) {
           // The offset is the path's position in the line, so a stripped `<` moves
           // it one character to the right.
           const offset = close + 2 + (urlAt < 0 ? 0 : urlAt) + (bracketed ? 1 : 0);
-          record("link", lead.token, offset, inFence, target.slice(lead.token.length));
+          const rest = target.slice(lead.token.length);
+          // One destination, one path: a remainder that is neither empty nor a
+          // line span / fragment / query is not the path's tail. Resolve the
+          // *whole* destination instead of its prefix — it names no file the
+          // graph holds, so the reference is counted unresolved rather than
+          // pointing at `src/a.ts` with `+backup.ts` dropped without a word.
+          if (LINK_REMAINDER.test(rest)) record("link", lead.token, offset, inFence, rest);
+          else record("link", target, offset, inFence, "");
         }
       }
       cursor = paren + 1;

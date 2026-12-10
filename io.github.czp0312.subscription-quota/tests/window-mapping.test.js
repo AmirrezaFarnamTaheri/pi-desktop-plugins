@@ -151,12 +151,77 @@ test('mapped window keys are semantic, so an earlier spec cannot rename a later 
     specs,
   );
   const keyOf = (windows, name) => windows.find((w) => w.key.startsWith(`${name}#`))?.key;
-  assert.equal(keyOf(before, 'primary'), 'primary#0|used_percent');
+  assert.equal(keyOf(before, 'primary'), 'primary#0|used=used_percent;period=other');
   assert.equal(keyOf(before, 'secondary'), keyOf(after, 'secondary'));
-  assert.equal(keyOf(after, 'primary'), 'primary#0|used_percent');
+  assert.equal(keyOf(after, 'primary'), 'primary#0|used=used_percent;period=other');
 
   // Two identical specs are still deduped, as before.
   assert.equal(quota.mappedWindows({ primary: [{ used_percent: 10 }] }, [specs[0], { ...specs[0] }]).length, 1);
+});
+
+test('two selector roles on the same field stay two windows', () => {
+  // Both specs read `pct` at the same path and position. Keying a window on the
+  // field names alone gave both `limits#0|pct`, so dedupe kept whichever came
+  // first and the panel reported the other mapping's percentage as the truth.
+  const windows = quota.mappedWindows({ limits: [{ pct: 20 }] }, [
+    { path: 'limits', usedField: 'pct' },
+    { path: 'limits', remainingField: 'pct', remainingScale: 100 },
+  ]);
+  assert.equal(windows.length, 2, 'a used and a remaining mapping must not share one window key');
+  assert.notEqual(windows[0].key, windows[1].key);
+  assert.equal(windows[0].usedPercent, 20);
+  assert.equal(windows[0].remainingPercent, 80);
+  assert.equal(windows[1].usedPercent, 80, '20 % remaining is 80 % used');
+  assert.equal(windows[1].remainingPercent, 20);
+
+  // The scale and the period are part of the identity too: the same field read
+  // at two scales, or placed in two periods, is two different windows.
+  const scaled = quota.mappedWindows({ limits: [{ fraction: 0.25 }] }, [
+    { path: 'limits', remainingField: 'fraction', remainingScale: 1 },
+    { path: 'limits', remainingField: 'fraction', remainingScale: 100 },
+  ]);
+  assert.equal(scaled.length, 2, 'the same field at two scales is two windows');
+  assert.equal(scaled[0].usedPercent, 75);
+  assert.ok(scaled[1].usedPercent > 99, `scale 100 should be ~99.8 % used, got ${scaled[1].usedPercent}`);
+
+  const periods = quota.mappedWindows({ limits: [{ used_percent: 10 }] }, [
+    { path: 'limits', usedField: 'used_percent', period: 'session' },
+    { path: 'limits', usedField: 'used_percent', period: 'week' },
+  ]);
+  assert.equal(periods.length, 2, 'the period is part of the identity');
+  assert.deepEqual(
+    periods.map((window) => window.period),
+    ['session', 'week'],
+  );
+});
+
+test('reset units are classified from the last path segment only', () => {
+  const now = Date.now();
+  // 2030-01-01T00:00:00Z, an absolute reset. A parent named `quota_seconds`
+  // used to make the classifier read `reset_at` as a relative duration and
+  // publish the deadline decades into the future.
+  const [absolute] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, quota_seconds: { reset_at: 1_893_456_000 } }] },
+    [{ path: 'limits', usedField: 'used_percent', resetField: 'quota_seconds.reset_at' }],
+  );
+  assert.equal(absolute.resetsAt, '2030-01-01T00:00:00.000Z');
+
+  // The relative field keeps its relative meaning through the same dotted path.
+  const [relative] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, quota: { reset_in_seconds: 600 } }] },
+    [{ path: 'limits', usedField: 'used_percent', resetField: 'quota.reset_in_seconds' }],
+  );
+  const at = Date.parse(relative.resetsAt);
+  assert.ok(at >= now + 599_000 && at <= now + 601_000, `expected ~10 minutes out, got ${relative.resetsAt}`);
+
+  // The reverse trap: a parent that looks absolute must not turn a relative
+  // leaf absolute.
+  const [afterSeconds] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, reset_at: { resets_in_seconds: 600 } }] },
+    [{ path: 'limits', usedField: 'used_percent', resetField: 'reset_at.resets_in_seconds' }],
+  );
+  const afterAt = Date.parse(afterSeconds.resetsAt);
+  assert.ok(afterAt >= now + 599_000 && afterAt <= now + 601_000, `expected ~10 minutes out, got ${afterSeconds.resetsAt}`);
 });
 
 test('documented period values land on the label they promise', () => {

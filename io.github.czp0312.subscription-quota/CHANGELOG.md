@@ -26,7 +26,9 @@
 - 没有用量值的窗口不再被发布成「已用 0% / 剩余 100%」：`used_percent` 为 `null`、或只有 `used` 没有 `limit` 时该窗口不进入快照，账号按「没有可识别的额度窗口」提示；`null` 与空字符串也不会再被 `Number()` 变成 0。
 - 时长未知时 `windowMinutes` 是 `null`，不再是 `0`。
 - 自定义来源的 `usedField` / `minutesField` / `resetField` / `usedCountField` / `limitField` 现在和 `path`、`remainingField` 一样支持点号路径（如 `quota.used_percent`）；此前这种写法会静默丢掉整个窗口。
-- 映射窗口的 `key` 改为「路径 + 该路径下的序号（+ 字段选择器）」，在更靠前的 spec 里增删窗口不再重命名后面所有窗口，去重也只对真正相同的窗口生效。
+- 映射窗口的 `key` 是「路径 + 该路径下的序号 + 结构化身份（每个选择器的角色与字段、`remainingScale`、`period`）」，在更靠前的 spec 里增删窗口不再重命名后面所有窗口，去重也只对真正相同的窗口生效。
+- 同一字段被两个角色映射时不再塌成一个窗口：`usedField: "pct"` 与 `remainingField: "pct", remainingScale: 100` 此前共用一个 key，去重会丢掉其中一个，面板于是把 20% 的剩余显示成 80%。
+- 重置时间的单位只看字段路径的**最后一段**：`quota_seconds.reset_at` 是绝对时间戳（此前被父级名字里的 `seconds` 误判为相对时长，重置时间被发布到几十年后），`quota.reset_in_seconds` 仍按相对秒数处理。
 - 目标域名不在 `manifest.json` 的 `net.domains` 白名单内时，错误会明确指出是白名单问题（`DOMAIN_NOT_ALLOWED` 并给出域名），不再笼统报成网络故障。
 - 手动窗口的 `period` 除 `session` / `day` / `week` / `month` / `credit` / `other` 外，还接受 `weekly` / `monthly`（以及 `7d`、`30d` 等）作为别名，不再落到 `other`；`manifest.json` 里的说明同步更正。
 - `usedPercent` 与 `remainingPercent` 先四舍五入再取补数，两者之和不会超过 100%（此前 `0.05` 会变成 `0.1 + 100`）。

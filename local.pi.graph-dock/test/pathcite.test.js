@@ -246,6 +246,54 @@ test("an angle-bracket link destination resolves like a plain one and is counted
   }
 });
 
+test("a destination that is not one path does not resolve to its prefix", () => {
+  // `[t](<src/a.ts+backup.ts>)` names two files in one destination. Stripping
+  // the brackets made the *prefix* resolvable, so the scan cited `src/a.ts` —
+  // a real file — and dropped `+backup.ts` without a word. A link destination is
+  // one path or nothing: the whole thing is resolved, and the reference is
+  // counted when it names no file.
+  const line = "See [t](<src/a.ts+backup.ts>), [p](src/a.ts+backup.ts) and [ok](<src/a.ts#L12>).";
+  const root = fixture({ "docs/GUIDE.md": line + "\n", "src/a.ts": "export const a = 1;\n" });
+  try {
+    const graph = buildGraph(root);
+    const edges = citationEdges(graph, "docs/GUIDE.md");
+    assert.deepEqual(edges.map((edge) => edge.to), ["src/a.ts"], "only the destination that is one path resolves");
+    assert.equal(edges[0].line, 12, "a `#L12` suffix still names a line in the same file");
+    assert.equal(graph.citations.unresolved, 2, "both unsupported destinations are counted, not dropped");
+
+    // The prefix is in the index either way; the reference must not become an
+    // edge to it.
+    const scan = pathcite.citations("[t](<src/a.ts+backup.ts>)", {
+      from: "docs/GUIDE.md",
+      index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts"]),
+    });
+    assert.equal(scan.references.length, 1, "the destination is reported rather than dropped");
+    assert.equal(scan.references[0].path, "src/a.ts+backup.ts", "the whole destination is the path");
+    assert.equal(scan.references[0].status, "miss");
+    assert.equal(scan.counters.unresolved, 1);
+    assert.equal(scan.edges.length, 0, "no edge is invented from the prefix");
+
+    // Resolving the whole destination is not the same as rejecting every
+    // destination that carries a `+`: one that really is a file still resolves.
+    const whole = pathcite.citations("[t](<src/a.ts+backup.ts>)", {
+      from: "docs/GUIDE.md",
+      index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts", "src/a.ts+backup.ts"]),
+    });
+    assert.equal(whole.edges.length, 1);
+    assert.equal(whole.edges[0].to, "src/a.ts+backup.ts");
+
+    // The supported suffixes keep working, bracketed and plain.
+    for (const form of ["[t](src/a.ts#L12)", "[t](<src/a.ts#L12>)", "[t](src/a.ts:12)", "[t](<src/a.ts:12-14>)"]) {
+      const one = pathcite.citations(form, { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts"]) });
+      assert.equal(one.edges.length, 1, `${form} resolves`);
+      assert.equal(one.edges[0].to, "src/a.ts");
+      assert.equal(one.counters.unresolved, 0, `${form} is not counted unresolved`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("documentation edges stay out of cycles, godNodes, communities, levels and impact", () => {
   const root = fixture({
     "README.md": "See [notes](docs/notes.md) and `src/app.ts`.\n",

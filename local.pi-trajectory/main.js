@@ -4,9 +4,14 @@
  * What changed versus the pi CLI package (ktappdev/pi-Trajectory):
  *   - No HTTP server on 127.0.0.1:8787. The projection runs in this plugin
  *     process and answers the view over plugin-owned bridge channels.
- *   - No JSONL parsing. Data comes from the host session API instead:
- *     `pi.session.list` / `.get` / `.listMessages` (session.read.all) and
- *     `pi.usage.listTurns` (usage.read).
+ *   - No JSONL parsing for the message rows: those come from the host session
+ *     API (`pi.session.list` / `.get` / `.listMessages`, session.read.all) and
+ *     timing from `pi.usage.listTurns` (usage.read).
+ *   - Per-record usage, per-tool duration, compaction rows and prompt anatomy
+ *     come from the session *log*, which exists in two shapes: the in-memory
+ *     log on the workbench host (`pi.session.getLog` / `.getLogStamp`) and the
+ *     JSONL file on the native host (`lib/jsonl.js`). See the runtime adapters
+ *     below — a file-only lookup silently disabled both in one runtime.
  *   - No separate browser. The same HTML is a docked work-panel view and a
  *     floating panel window.
  *
@@ -25,7 +30,7 @@
  * the user is looking at.
  */
 
-const { readSessionDetails, readStamp } = require("./lib/jsonl.js");
+const { readSessionDetails, parseSessionDetails, readStamp } = require("./lib/jsonl.js");
 const DEFAULT_MAX_MESSAGES = 5000;
 const DEFAULT_PAGE_SIZE = 250;
 const MAX_USAGE_TURNS = 500;
@@ -148,6 +153,85 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.trunc(numeric)));
 }
 
+// ---------------------------------------------------------------------------
+// Session-log adapters: workbench (in memory) vs native (JSONL file)
+// ---------------------------------------------------------------------------
+// The two hosts expose the same session *rows* but keep the log differently:
+// the workbench store answers `pi.session.getLog` / `getLogStamp` from memory
+// (`shared/workbench-sessions.cjs`), the native app only writes
+// `<userData>/sessions/<id>.jsonl` and has neither method. Hard-wiring the file
+// made workbench sessions look unchanged forever (a `null` stamp) and dropped
+// their response durations, tool durations and prompt anatomy, so each caller
+// picks the adapter for the runtime it is in and the file stays the fallback.
+
+/** True only on the workbench host, the one with an in-memory session log. */
+function isWorkbenchRuntime() {
+  return globalThis.pi?.app?.runtime === "workbench";
+}
+
+/** The workbench log APIs, or null when this runtime does not have them. */
+function workbenchLogApi() {
+  if (!isWorkbenchRuntime()) return null;
+  const session = pi.session;
+  if (session === null || typeof session !== "object") return null;
+  const stamp = typeof session.getLogStamp === "function" ? session.getLogStamp.bind(session) : null;
+  const log = typeof session.getLog === "function" ? session.getLog.bind(session) : null;
+  if (stamp === null && log === null) return null;
+  return { stamp, log };
+}
+
+/**
+ * The view compares `{ size, mtimeMs }`, so an in-memory stamp is reported in
+ * the same shape: the store's `size` is the log length and its `mtimeMs` is the
+ * per-session revision counter.
+ */
+function normalizeStamp(value) {
+  if (value === null || typeof value !== "object") return null;
+  const size = typeof value.size === "number" && Number.isFinite(value.size) ? value.size : null;
+  const mtimeMs =
+    typeof value.mtimeMs === "number" && Number.isFinite(value.mtimeMs) ? value.mtimeMs : null;
+  if (size === null && mtimeMs === null) return null;
+  return { size: size ?? 0, mtimeMs: mtimeMs ?? 0 };
+}
+
+/**
+ * Cheap change probe: the workbench stamp when this runtime has one, the file
+ * stat otherwise. Never throws — a missing session is `null`, which the view
+ * already treats as "nothing to compare".
+ */
+async function readSessionStamp(sessionId) {
+  const api = workbenchLogApi();
+  if (api?.stamp !== null && api?.stamp !== undefined) {
+    let stamp;
+    try {
+      stamp = normalizeStamp(await api.stamp({ sessionId }));
+    } catch {
+      stamp = null;
+    }
+    // A workbench session has no file behind it, so falling through to
+    // `readStamp` here would report null again and stop the poll for good.
+    return stamp;
+  }
+  return readStamp(sessionId);
+}
+
+/**
+ * Per-record details: the workbench in-memory log when this runtime has one,
+ * the session JSONL otherwise. Both hold the same entry shapes, so the same
+ * projection parses them and the tag in `parseSessionDetails` records which
+ * one answered.
+ */
+async function readSessionLogDetails(sessionId) {
+  const api = workbenchLogApi();
+  if (api?.log !== null && api?.log !== undefined) {
+    const log = await api.log({ sessionId });
+    if (log !== null && typeof log === "object" && Array.isArray(log.entries)) {
+      return parseSessionDetails(log.entries, "workbench-log");
+    }
+  }
+  return readSessionDetails(sessionId);
+}
+
 async function onPanelInvoke(channel, payload) {
   const startedAt = Date.now();
   log(`invoke ${String(channel)} start`);
@@ -163,13 +247,12 @@ async function onPanelInvoke(channel, payload) {
 
 async function dispatch(channel, payload) {
   if (channel === "traj.snapshot") return loadSnapshot(payload);
-  // Cheap change probe for the view's fallback refresh: a stat, never a parse.
+  // Cheap change probe for the view's fallback refresh: a stamp, never a parse.
   if (channel === "traj.stamp") {
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
     if (sessionId === "") throw new Error("traj.stamp requires a non-empty sessionId");
-    // Only the file on disk: `pi.session.getLogStamp` is not part of the
-    // installed host, so the typeof branch never ran in production.
-    return { sessionId, stamp: readStamp(sessionId) };
+    // Workbench sessions answer from memory, native sessions from the file.
+    return { sessionId, stamp: await readSessionStamp(sessionId) };
   }
   throw new Error(`unknown channel: ${String(channel)}`);
 }
@@ -219,7 +302,12 @@ async function loadSnapshot(payload) {
   let pages = 0;
   while (messages.length < maxMessages) {
     if (pages >= MAX_LIST_PAGES) {
-      notes.push({ code: "pageLimit", params: { pages, max: MAX_LIST_PAGES, kept: messages.length } });
+      // `MAX_LIST_PAGES` bounds *pages*, not messages: a configured 500-message
+      // budget must not be reported as a 200-message limit.
+      notes.push({
+        code: "pageLimit",
+        params: { pages, maxPages: MAX_LIST_PAGES, maxMessages, kept: messages.length },
+      });
       truncated = true;
       break;
     }
@@ -259,16 +347,17 @@ async function loadSnapshot(payload) {
   }
 
   // Per-message duration, per-message usage, per-tool duration, compaction rows
-  // and prompt anatomy only exist in the session JSONL. Missing file is not an
+  // and prompt anatomy only exist in the session *log*. Missing log is not an
   // error: the view simply falls back to the per-turn host numbers.
   //
-  // The file is also the only source: the installed host's `session` facade
-  // exposes neither `getLog` nor `getLogStamp`, so the branches that called them
-  // were dead code (the report measured what they would have covered).
+  // The log has two shapes and the adapter above picks the one this runtime
+  // has: the workbench host serves it from memory, the native host only writes
+  // the JSONL file. Reading only the file left workbench sessions with no
+  // durations and no prompt anatomy at all.
   let details, stamp;
   try {
-    details = readSessionDetails(sessionId);
-    stamp = readStamp(sessionId);
+    details = await readSessionLogDetails(sessionId);
+    stamp = await readSessionStamp(sessionId);
   } catch (error) {
     notes.push({ code: "fileUnreadable", params: { message: messageOf(error) } });
     details = undefined;
@@ -357,8 +446,7 @@ function project(meta, messages, turns, extra = {}) {
     };
   });
 
-  // Compaction rows live only in the JSONL; splice them into the ledger in
-  // timestamp order so the sequence stays chronological.
+  // Compaction rows live only in the log; splice them into the ledger.
   if (details !== undefined && details.available === true) {
     for (const row of details.extra) {
       records.push({
@@ -380,11 +468,18 @@ function project(meta, messages, turns, extra = {}) {
         agentName: null,
       });
     }
-    records.sort(compareTimestamps);
-    records.forEach((record, index) => {
-      record.index = index + 1;
-    });
   }
+
+  // Chronological order and the 1-based index are not a detail of the log
+  // adapter: a host-only snapshot has to come out in the same order, with the
+  // undated rows last (README: "undated rows come last"). Sorting only when
+  // details were available left host-only ledgers with undated rows first and
+  // an index that no longer matched the order on screen.
+  // `Array.prototype.sort` is stable, so equal timestamps keep host order.
+  records.sort(compareTimestamps);
+  records.forEach((record, index) => {
+    record.index = index + 1;
+  });
 
   const turnRows = sortedTurns.map((turn, index) => ({
     index: index + 1,
@@ -474,8 +569,15 @@ function project(meta, messages, turns, extra = {}) {
     notes: Array.isArray(extra.notes) ? extra.notes : [],
     truncated: extra.moreMessages === true,
     pageSize: Number(extra.pageSize) > 0 ? Number(extra.pageSize) : 250,
-    source: details !== undefined && details.available === true ? "jsonl" : "host",
-    stamp: extra.stamp ?? readStamp(sessionKey),
+    // Which log answered: the workbench keeps it in memory, the native host on
+    // disk. Reporting "jsonl" for the in-memory log made diagnostics lie.
+    source:
+      details === undefined || details.available !== true
+        ? "host"
+        : details.file === "workbench-log"
+          ? "workbench"
+          : "jsonl",
+    stamp: extra.stamp !== undefined ? extra.stamp : readStamp(sessionKey),
   };
 }
 

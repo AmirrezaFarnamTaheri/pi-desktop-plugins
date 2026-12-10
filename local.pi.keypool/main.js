@@ -293,16 +293,24 @@ function assignKeyLocked(providerId, options) {
 
   // A degraded preview is not permission to issue a throttled credential.
   if (selection.degraded || !eligible.has(selection.key.id)) {
-    // "In cooldown" is the wrong diagnosis when the gate is an exhausted request
-    // budget: the key is not waiting out a penalty, it is out of quota until the
-    // provider's reset time, and no amount of waiting on this side changes that.
-    const quota = selection.key.quota || {};
-    const exhausted = pool.quotaExhausted(selection.key, now);
+    // The message has to describe the *pool*, not the one key `selectKey` happened to
+    // hand back. For a fully benched pool that key is the one with the shortest
+    // cooldown, so quoting it claimed "every enabled key is out of request budget"
+    // while another key still had budget and recovered in minutes — and the deadline
+    // it printed was the wrong one. Counts and the next recovery come from every
+    // enabled key, and the timestamp is validated before it is formatted (`1e20`
+    // passes normalisation and used to throw a RangeError out of this hook).
+    const outlook = pool.recoveryOutlook(providerPool, now);
+    const nextAt = pool.formatTimestamp(outlook.nextAt);
     throw new Error(
-      exhausted
-        ? `${preset.name}: every enabled key is out of request budget. The next reset is at ` +
-          `${new Date(Number(quota.resetAt)).toISOString()}. Wait for it, or add a key in the Key Pool panel.`
-        : `${preset.name}: all enabled keys are unavailable or in cooldown. Wait for recovery or inspect the Key Pool panel.`,
+      outlook.allExhausted
+        ? `${preset.name}: every enabled key is out of request budget. ` +
+          (nextAt
+            ? `The next reset is at ${nextAt}. Wait for it, or add a key in the Key Pool panel.`
+            : `No usable reset time was reported, so wait or add a key in the Key Pool panel.`)
+        : `${preset.name}: all enabled keys are unavailable or in cooldown. ` +
+          (nextAt ? `The next key recovers at ${nextAt}. ` : "") +
+          `Wait for recovery or inspect the Key Pool panel.`,
     );
   }
   pool.noteAssign(providerPool, selection.key.id, now);
@@ -604,6 +612,22 @@ function declarationText(declarations) {
 }
 
 /**
+ * The registration counters as they stand *now*.
+ *
+ * `lastRegistration` is the live record: `declareToHost` hands promise-answering
+ * hosts callbacks that increment it later, so a copy taken when the declaration was
+ * made goes stale and `overview().sync` reports the load-time snapshot forever. Read
+ * through this everywhere the panel looks.
+ */
+function registrationCounters() {
+  return {
+    registered: lastRegistration.registered,
+    registerPending: lastRegistration.pending || 0,
+    registerErrors: lastRegistration.errors.slice(),
+  };
+}
+
+/**
  * Tell the running host which pools this plugin provides.
  *
  * The host API is positional — `pi.provider.register(name, config, extensionPath?)`
@@ -673,10 +697,12 @@ function declareAtLoad() {
   lastRegistration = result;
   if (result.available && result.errors.length === 0) hostDeclarations = text;
   if (lastSync) {
-    lastSync.registered = result.registered;
-    lastSync.registerErrors = result.errors;
-    // A host that answers with promises has not decided yet when this returns.
-    lastSync.registerPending = result.pending;
+    // A host that answers with promises has not decided when this returns, and its
+    // answers land in `result` (the live record) afterwards. Copying the numbers here
+    // froze `pending` at N in the stored result while the callbacks updated a
+    // different object, so `overview().sync` reported "pending" forever — hence
+    // `registrationCounters()` below, read live wherever the panel looks.
+    Object.assign(lastSync, registrationCounters());
     lastSync.needsReload = text !== hostDeclarations;
   }
   if (!result.available) {
@@ -713,8 +739,7 @@ function syncProviders(options = {}) {
       error: "sync disabled",
       fingerprint: lastSyncFingerprint,
       modelsMerged: 0,
-      registered: lastRegistration.registered,
-      registerErrors: lastRegistration.errors.slice(),
+      ...registrationCounters(),
       needsReload: Boolean(lastSync && lastSync.needsReload),
     };
     return lastSync;
@@ -780,8 +805,7 @@ function syncProviders(options = {}) {
     // Model ids the app's rows added to a card that already existed: the live case
     // is six curated NVIDIA models plus three bound in Settings, on one card.
     modelsMerged: syncLib.countAppOnlyModels(presets.CURATED, entries),
-    registered: lastRegistration.registered,
-    registerErrors: lastRegistration.errors.slice(),
+    ...registrationCounters(),
     // The running host cannot be handed a new list, so a change here is only
     // visible to its Settings list after a reload.
     needsReload: declarationText(declarations) !== hostDeclarations,
@@ -992,7 +1016,10 @@ function overview() {
       hostPi() && hostPi().net && typeof hostPi().net.fetch === "function",
     ),
     dataDir: store ? store.dir : null,
-    sync: lastSync,
+    // The stored result is a snapshot; the registration counters are read from the
+    // live record, so a host that answers asynchronously settles here instead of
+    // leaving "pending" on the panel forever.
+    sync: lastSync ? { ...lastSync, ...registrationCounters() } : lastSync,
     limits: {
       maxKeysPerProvider: pool.MAX_KEYS_PER_PROVIDER,
       minSecretLength: pool.MIN_SECRET_LENGTH,

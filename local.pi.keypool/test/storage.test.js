@@ -148,17 +148,12 @@ test("a lock left by a writer that died is cleared instead of disabling the pool
     "the removal is reported, not silent",
   );
 
-  // A lock held by a live process is still an error: the age check must not turn a
-  // real concurrent writer into a lost update.
+  // A lock held by a live process is still an error, however long it has been held:
+  // age is not evidence that a writer stopped (test/lock.test.js drives the
+  // paused-writer case with an injected clock).
   fs.writeFileSync(`${file}.lock`, String(process.pid), "utf8");
   assert.throws(() => store.read("anthropic"), /Store locked by another writer/);
   assert.ok(fs.existsSync(`${file}.lock`), "a live lock is left alone");
-
-  // A pid number can be reused, so age alone is enough to call a lock abandoned.
-  const longAgo = new Date(Date.now() - storage.STALE_LOCK_MS - 60_000);
-  fs.utimesSync(`${file}.lock`, longAgo, longAgo);
-  assert.equal(store.read("anthropic").keys.length, 1, "a lock past the age bound is cleared too");
-  assert.equal(fs.existsSync(`${file}.lock`), false);
 });
 
 /* ------------------------------------------------------------ retrying replace */

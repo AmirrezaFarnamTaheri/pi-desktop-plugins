@@ -9,7 +9,7 @@
 | | 上游（pi CLI 包） | 本插件（piplug） |
 | --- | --- | --- |
 | 服务端 | 独立 HTTP 服务，`127.0.0.1:8787`（Vite + API） | 无服务，投影在插件进程内完成 |
-| 数据来源 | 直接解析 `~/.pi/agent/sessions/*.jsonl` | 宿主会话 API + 会话 JSONL 双读 |
+| 数据来源 | 直接解析 `~/.pi/agent/sessions/*.jsonl` | 宿主会话 API + 会话日志（workbench 内存日志 / 原生 JSONL）双读 |
 | 打开方式 | `/trajectory` 斜杠命令开浏览器 | 右侧工作面板页签 / 侧边栏页签 / `trajectory.openView` 命令 |
 | UI | 浏览器全宽页面（React + Vite） | 同一份 HTML，停靠与侧边栏页签共用（原生 DOM，无构建步骤） |
 
@@ -18,9 +18,9 @@
 两条路并用，互相补足：
 
 1. **宿主 API**（`pi.session.list/get/listMessages`、`pi.usage.listTurns`）——权威的消息序列、归属关系与逐轮 token 计数。
-2. **会话 JSONL**（`lib/jsonl.js`，只读）——宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`。
+2. **会话日志**（宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`）。日志有两种形态，按运行时选：workbench 宿主把它放在内存里（`pi.session.getLog` / `.getLogStamp`），原生宿主只写 `~/.pi-desktop/sessions/*.jsonl`（`lib/jsonl.js`，只读，增量读取）。
 
-任一侧缺失都能工作：JSONL 读不到时自动退回宿主 API，并在面板上说明。
+任一侧缺失都能工作：日志读不到时自动退回宿主 API，并在面板上说明。
 
 ## 功能
 
@@ -50,9 +50,9 @@
 | `session:turnEnded` | 主信号。一轮结束立即重投影，`reason` 区分 completed/cancelled/error |
 | `session:modelChanged` | 模型切换会影响后续记录，重投影 |
 | `session:activated` | 切换会话时重投影 |
-| 可见性兜底 | 页签可见且空闲 ≥1.5s 时，每 **800ms** 用 `traj.stamp` 探一次 JSONL 的 size/mtime；真变了才重投影 |
+| 可见性兜底 | 页签可见且空闲 ≥1.5s 时，每 **800ms** 用 `traj.stamp` 探一次会话日志的 size/mtime（workbench 走 `getLogStamp`，原生走文件 `stat`）；真变了才重投影 |
 
-探测本身只做一次 `stat`；只有文件真的增长才重新投影，所以 800ms 的频率不会造成无谓重绘。页签不可见时完全暂停。
+探测本身不做解析：workbench 读一次内存里的修订号，原生只做一次 `stat`；只有日志真的增长才重新投影，所以 800ms 的频率不会造成无谓重绘。页签不可见时完全暂停。
 
 ### 通道 / Channels
 

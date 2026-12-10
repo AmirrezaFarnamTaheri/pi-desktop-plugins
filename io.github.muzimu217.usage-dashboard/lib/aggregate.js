@@ -54,6 +54,16 @@
     return parsed > MAX_COUNT ? MAX_COUNT : parsed;
   }
 
+  /**
+   * Saturating sum for accumulated totals. Clamping each turn is not enough:
+   * three turns at the per-field ceiling add up past 2^53, where a double can
+   * no longer count by one (`total + 1 - total` was 2), so the published
+   * headline stopped being an exact count of the turns behind it.
+   */
+  function addCount(total, value) {
+    return count(total + value);
+  }
+
   /** Epoch-ms timestamp from a source field; 0 when it cannot be a real date. */
   function timestamp(value) {
     const parsed = Number(value);
@@ -64,6 +74,38 @@
   function text(value, limit = MAX_TEXT) {
     const trimmed = String(value ?? "").trim();
     return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
+  }
+
+  /** Generated-id prefix; the budget below reserves room for it. */
+  const TURN_ID_PREFIX = "turn:";
+
+  /** Deterministic 32-bit FNV-1a digest, base36 — a short session fingerprint. */
+  function digest(value) {
+    let hash = 0x811c9dc5;
+    const source = String(value ?? "");
+    for (let index = 0; index < source.length; index += 1) {
+      hash ^= source.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(36);
+  }
+
+  /**
+   * Identity for a turn the host did not identify, built from source fields
+   * only: a page or window index shifts whenever a host re-serves a turn at a
+   * seam, which is exactly what this id has to survive.
+   *
+   * The result is bounded by MAX_TEXT because `aggregateCube` normalises the
+   * turn once more. An id longer than the text ceiling lost its timestamps in
+   * that second pass, so two turns of a long-named session collapsed onto one
+   * id and the duplicate was dropped. The session part is budgeted instead, and
+   * a digest of the full id keeps two sessions that share a prefix apart.
+   */
+  function fallbackTurnId(sessionId, startedAt, endedAt) {
+    const suffix = `:${startedAt}:${endedAt}:${digest(sessionId)}`;
+    const budget = MAX_TEXT - TURN_ID_PREFIX.length - suffix.length;
+    const head = budget > 0 ? sessionId.slice(0, budget) : "";
+    return `${TURN_ID_PREFIX}${head}${suffix}`;
   }
 
   /**
@@ -178,10 +220,10 @@
     const endedAt = timestamp(source.endedAt) || startedAt;
     const turnId = text(source.turnId);
     return {
-      // The fallback identity comes from source fields only. A page or window
-      // index shifts whenever a host re-serves a turn at a window seam, which
-      // is exactly the case this id has to survive.
-      turnId: turnId || `turn:${sessionId}:${startedAt}:${endedAt}`,
+      // The fallback identity is generated from source fields and already
+      // fits the text ceiling, so the second normalisation pass leaves it
+      // untouched; see `fallbackTurnId`.
+      turnId: turnId || fallbackTurnId(sessionId, startedAt, endedAt),
       sessionId,
       sessionTitle: text(source.sessionTitle),
       projectId: text(source.projectId),
@@ -255,10 +297,10 @@
 
       const headline = headlineOf(turn);
       cube.cards.turnCount += 1;
-      cube.cards.totalTokens += headline;
-      cube.diagnostics.cacheReadTokens += turn.cacheReadTokens;
-      cube.diagnostics.cacheWriteTokens += turn.cacheWriteTokens;
-      cube.diagnostics.reasoningTokens += turn.reasoningTokens;
+      cube.cards.totalTokens = addCount(cube.cards.totalTokens, headline);
+      cube.diagnostics.cacheReadTokens = addCount(cube.diagnostics.cacheReadTokens, turn.cacheReadTokens);
+      cube.diagnostics.cacheWriteTokens = addCount(cube.diagnostics.cacheWriteTokens, turn.cacheWriteTokens);
+      cube.diagnostics.reasoningTokens = addCount(cube.diagnostics.reasoningTokens, turn.reasoningTokens);
       if (cube.depth.firstEndedAt === 0 || turn.endedAt < cube.depth.firstEndedAt) {
         cube.depth.firstEndedAt = turn.endedAt;
       }
@@ -266,14 +308,14 @@
 
       const date = dayKeyFromTimestamp(turn.endedAt);
       const day = dailyMap.get(date) || { tokens: 0, turns: 0 };
-      day.tokens += headline;
+      day.tokens = addCount(day.tokens, headline);
       day.turns += 1;
       dailyMap.set(date, day);
 
       const modelId = turn.modelId || UNKNOWN_MODEL;
-      modelMap.set(modelId, (modelMap.get(modelId) || 0) + headline);
+      modelMap.set(modelId, addCount(modelMap.get(modelId) || 0, headline));
       const byModel = dailyModelMap.get(date) || new Map();
-      byModel.set(modelId, (byModel.get(modelId) || 0) + headline);
+      byModel.set(modelId, addCount(byModel.get(modelId) || 0, headline));
       dailyModelMap.set(date, byModel);
 
       const sessionKey = turn.sessionId || `turn:${turn.turnId}`;
@@ -284,7 +326,7 @@
         turnCount: 0,
         lastEndedAt: 0,
       };
-      session.tokens += headline;
+      session.tokens = addCount(session.tokens, headline);
       session.turnCount += 1;
       if (!session.sessionTitle && turn.sessionTitle) session.sessionTitle = turn.sessionTitle;
       if (turn.endedAt > session.lastEndedAt) session.lastEndedAt = turn.endedAt;

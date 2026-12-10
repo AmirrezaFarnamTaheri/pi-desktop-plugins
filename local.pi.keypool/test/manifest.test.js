@@ -348,3 +348,23 @@ test("titles are plain strings, not partial locale objects", () => {
     assert.equal(typeof provider.description, "string");
   }
 });
+
+/* ------------------------------------------------------ a shipping manifest */
+
+test("the committed manifest declares the curated catalogue only", () => {
+  // The provider block is rewritten from the live catalogue at every sync, so it is
+  // easy to commit the list one machine's provider table produced. A provider that
+  // exists only in *that* table is not in this install's runtime catalogue, and
+  // connecting it fails with "Unknown key pool provider" — so a synced provider
+  // stays runtime-only and the committed file describes the curated starters.
+  const curated = require("../lib/catalogue.json");
+  const syncLib = require("../lib/sync");
+  const expected = syncLib.providerDeclarations(curated).map((provider) => provider.id);
+  const declared = manifest.contributes.providers.map((provider) => provider.id);
+  assert.deepEqual(declared, expected, "the committed providers are exactly the curated catalogue");
+  assert.deepEqual(
+    declared.filter((id) => /^p_[0-9a-f]{32}$/.test(id)),
+    [],
+    "no installation-specific provider id is committed",
+  );
+});

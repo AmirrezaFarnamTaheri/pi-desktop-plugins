@@ -459,6 +459,17 @@ function resetRelativeToNow(seconds) {
   return n === null ? null : Date.now() + n * 1000;
 }
 
+/**
+ * Reset units belong to the leaf field, never to its parents. `quota.reset_in_seconds`
+ * is a relative duration, but `quota_seconds.reset_at` is an absolute epoch and
+ * used to be published decades into the future because the *parent* name matched
+ * the relative heuristic. Only the final path segment decides.
+ */
+function isRelativeResetField(field) {
+  const leaf = String(field ?? "").split(".").pop();
+  return /seconds|_in_|_after_/.test(leaf);
+}
+
 function dedupeWindows(windows) {
   const seen = new Set();
   return windows.filter((w) => (seen.has(w.key) ? false : (seen.add(w.key), true)));
@@ -610,9 +621,8 @@ function autoWindows(data, options = {}) {
         "other";
       const resetRaw = firstValue(node, RESET_FIELDS);
       const resetsAt =
-        typeof resetRaw === "number" && /seconds|_in_|_after_/.test(
-          RESET_FIELDS.find((f) => node[f] === resetRaw) ?? "",
-        )
+        typeof resetRaw === "number" &&
+        isRelativeResetField(RESET_FIELDS.find((f) => node[f] === resetRaw))
           ? resetRelativeToNow(resetRaw)
           : resetRaw;
       const built = windowFrom({
@@ -639,6 +649,36 @@ function autoWindows(data, options = {}) {
   return dedupeWindows(out);
 }
 
+/**
+ * Identity of a mapped window: the selector role and field that produced it,
+ * the scale a `remainingField` is read at, and the period it lands in.
+ *
+ * Keying on the field names alone collided: `usedField: "pct"` and
+ * `remainingField: "pct", remainingScale: 100` both became `limits#0|pct`, so
+ * dedupe dropped one of them and the panel published the survivor's figure —
+ * 80 % remaining for a window that had 20 % left. Nothing here reads another
+ * spec, so a key stays stable when an unrelated mapping is added or removed.
+ */
+function windowIdentity(spec, period) {
+  const parts = [];
+  const add = (role, field) => {
+    if (typeof field !== "string" || !field.trim()) return;
+    parts.push(`${role}=${field.trim()}`);
+  };
+  add("used", spec.usedField);
+  add("remaining", spec.remainingField);
+  add("usedCount", spec.usedCountField);
+  add("limit", spec.limitField);
+  add("minutes", spec.minutesField);
+  add("reset", spec.resetField);
+  // The scale only means something with a remaining field; 1 is the default.
+  if (typeof spec.remainingField === "string" && spec.remainingField.trim()) {
+    parts.push(`remainingScale=${num(spec.remainingScale) ?? 1}`);
+  }
+  parts.push(`period=${period}`);
+  return parts.join(";");
+}
+
 function mappedWindows(data, specs) {
   const out = [];
   for (const spec of specs) {
@@ -646,20 +686,9 @@ function mappedWindows(data, specs) {
     const node = pickPath(data, spec.path);
     if (node == null) continue;
     const items = Array.isArray(node) ? node : [node];
-    // The window key is semantic — the mapped path plus the item's position
-    // inside that path — instead of a global running count, so adding or
-    // removing a window in an earlier spec no longer renames every later one.
-    const fieldSelector = [
-      spec.usedField,
-      spec.remainingField,
-      spec.usedCountField,
-      spec.limitField,
-      spec.minutesField,
-      spec.resetField,
-    ]
-      .filter((field) => typeof field === "string" && field.trim())
-      .map((field) => field.trim())
-      .join(",");
+    // The window key is the mapping that produced it, not a global running
+    // count, so adding or removing a window in an earlier spec no longer renames
+    // every later one.
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       if (!item || typeof item !== "object") continue;
@@ -670,7 +699,7 @@ function mappedWindows(data, specs) {
       // `resetRelativeToNow` returns null for a missing value, so an absent reset
       // stays absent instead of being published as "resets now".
       const resetRaw = pickPath(item, resetField);
-      const resetsAt = /seconds|_in_|_after_/.test(resetField) ? resetRelativeToNow(resetRaw) : resetRaw;
+      const resetsAt = isRelativeResetField(resetField) ? resetRelativeToNow(resetRaw) : resetRaw;
       // A quota may be published as what is *left* rather than what was used.
       // Antigravity's language server reports remainingFraction, so reading it as
       // "used" would render the card exactly backwards.
@@ -694,7 +723,7 @@ function mappedWindows(data, specs) {
         unit: spec.unit ?? null,
       });
       if (built) {
-        built.key = `${spec.path || "root"}#${index}${fieldSelector ? `|${fieldSelector}` : ""}`;
+        built.key = `${spec.path || "root"}#${index}|${windowIdentity(spec, period)}`;
         if (typeof spec.label === "string" && spec.label.trim()) built.customLabel = spec.label.trim();
         out.push(built);
       }

@@ -18,10 +18,12 @@ const T0 = 1770000000000;
 const iso = (ms) => new Date(ms).toISOString();
 
 /** Install a fake host facade, run the callback, always restore the old one. */
-async function withPi(session, run) {
+async function withPi(session, run, options = {}) {
   const prev = globalThis.pi;
   globalThis.pi = {
-    app: { getLocale: async () => "en" },
+    // `options.app` selects the runtime under test: only the workbench host
+    // reports `runtime: "workbench"` and keeps session logs in memory.
+    app: { getLocale: async () => "en", ...(options.app ?? {}) },
     plugin: { getSettings: async () => ({ maxMessages: 500, pageSize: 100 }) },
     commands: { register: async () => {}, unregister: async () => {} },
     events: { on() {}, off() {} },
@@ -80,6 +82,48 @@ function entry(id, createdAt, extra = {}) {
   };
 }
 
+
+/**
+ * The in-memory session log as the workbench store serves it
+ * (`shared/workbench-sessions.cjs`): entries plus the `{ size, mtimeMs }` stamp
+ * where `size` is the log length and `mtimeMs` the per-session revision.
+ */
+function workbenchSession() {
+  const stamp = { size: 3, mtimeMs: 41 };
+  return {
+    stamp,
+    log: {
+      entries: [
+        {
+          type: "message",
+          id: "w1",
+          role: "assistant",
+          createdAt: iso(T0),
+          blocks: [{ type: "text", text: "hello from the workbench" }],
+          meta: {
+            responseDurationMs: 1200,
+            modelId: "gpt-x",
+            providerId: "openai",
+            modelSystem: {
+              version: 1,
+              messageJson: JSON.stringify({ content: "system prompt", sections: { base: "system prompt" } }),
+            },
+          },
+        },
+        {
+          type: "message",
+          id: "w2",
+          role: "tool",
+          createdAt: iso(T0 + 400),
+          blocks: [{ type: "tool_call", callId: "c-1", name: "bash", durationMs: 350, result: "ok" }],
+          meta: {},
+        },
+        { type: "compaction", createdAt: iso(T0 + 800), summary: "compacted 12 messages" },
+      ],
+      stamp,
+    },
+  };
+}
 /** Count whole-file reads (`fs.readFileSync`) performed by `run`. */
 function countFullReads(run) {
   const original = fs.readFileSync;
@@ -143,6 +187,42 @@ describe("local.pi-trajectory hardening", () => {
           `expected a pageLimit note, got ${JSON.stringify(snapshot.notes)}`,
         );
         assert.equal(snapshot.truncated, true);
+      },
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 26: MAX_LIST_PAGES is a page limit, not a message limit
+  // -------------------------------------------------------------------------
+  it("reports the page limit as a page limit and the message limit separately", { timeout: 10000 }, async () => {
+    const state = { calls: 0 };
+    await withPi(
+      {
+        listMessages: async () => {
+          state.calls += 1;
+          return {
+            items: [{ id: `m${state.calls}`, role: "user", content: "x", createdAt: iso(T0 + state.calls) }],
+            nextCursor: `cursor-${state.calls}`,
+          };
+        },
+      },
+      async () => {
+        const snapshot = await plugin.onPanelInvoke("traj.snapshot", { sessionId: "sess-1" });
+        const note = snapshot.notes.find((entry) => entry.code === "pageLimit");
+        assert.ok(note, `expected a pageLimit note, got ${JSON.stringify(snapshot.notes)}`);
+        // The two limits are different numbers and both have to be reported.
+        assert.equal(note.params.maxPages, plugin.MAX_LIST_PAGES);
+        assert.equal(note.params.maxMessages, 500, "the settings fixture configures 500 messages");
+
+        // The wording belongs to the view, so render it the way the view does.
+        require("../views/messages.js");
+        const template = globalThis.TrajectoryMessages.en["note.pageLimit"];
+        const rendered = template.replace(/\{(\w+)\}/g, (match, key) => (
+          key in note.params ? String(note.params[key]) : match
+        ));
+        assert.match(rendered, /page/, "the page limit has to be named as a page limit");
+        assert.match(rendered, /message limit \(500\)/);
+        assert.doesNotMatch(rendered, /message limit \(200\)/, "200 pages is not a 200-message limit");
       },
     );
   });
@@ -213,6 +293,35 @@ describe("local.pi-trajectory hardening", () => {
     });
   });
 
+  // -------------------------------------------------------------------------
+  // 30: the incremental offset was derived by re-encoding decoded text
+  // -------------------------------------------------------------------------
+  it("keeps a valid offset when a read splits a multibyte character", () => {
+    const home = makeHome();
+    const file = path.join(home.sessions, "s-split.jsonl");
+    const line = Buffer.from(jsonlLine(entry("m-中", T0)), "utf8");
+    // Cut one byte into the 中 of the id: the read ends mid-character, so the
+    // decoded text carries a U+FFFD for the two bytes that never arrived.
+    const cut = line.indexOf(Buffer.from("中", "utf8")) + 1;
+    fs.writeFileSync(file, line.subarray(0, cut));
+    withHome(home, () => {
+      // Nothing complete yet. Re-encoding the decoded tail used to report
+      // offset = read - (read + 2) = -2 here, and every later readSync threw
+      // ERR_OUT_OF_RANGE, so the session never gained any details again.
+      assert.equal(jsonl.readSessionDetails("s-split").order.length, 0);
+
+      fs.appendFileSync(file, line.subarray(cut));
+      const details = jsonl.readSessionDetails("s-split");
+      assert.deepEqual(details.order, ["m-中"]);
+      assert.equal(details.byId.get("m-中").text, "text m-中", "the split character must survive");
+
+      // And the stream keeps working afterwards.
+      fs.appendFileSync(file, jsonlLine(entry("m2", T0 + 10)));
+      const grown = jsonl.readSessionDetails("s-split");
+      assert.deepEqual(grown.order, ["m-中", "m2"]);
+    });
+  });
+
   it("starts over when the session file shrinks", () => {
     const home = makeHome();
     const file = path.join(home.sessions, "s-shrink.jsonl");
@@ -267,9 +376,9 @@ describe("local.pi-trajectory hardening", () => {
   });
 
   // -------------------------------------------------------------------------
-  // P3: dead getLog / getLogStamp branches
+  // 28/29: the log lives in memory on one runtime and in a file on the other
   // -------------------------------------------------------------------------
-  it("ignores host getLog/getLogStamp even when the facade exposes them", async () => {
+  it("ignores host getLog/getLogStamp outside the workbench runtime", async () => {
     const calls = { getLog: 0, getLogStamp: 0 };
     await withPi(
       {
@@ -287,13 +396,91 @@ describe("local.pi-trajectory hardening", () => {
         // machine's real session store.
         const snapshot = await plugin.onPanelInvoke("traj.snapshot", { sessionId: "sess-no-file-4f2a" });
         const stamped = await plugin.onPanelInvoke("traj.stamp", { sessionId: "sess-no-file-4f2a" });
-        assert.equal(calls.getLog, 0, "pi.session.getLog is not part of the installed host");
-        assert.equal(calls.getLogStamp, 0, "pi.session.getLogStamp is not part of the installed host");
+        // The native host has neither method: the file reader is the only
+        // source, so a same-shaped facade must not be mistaken for the
+        // workbench one (which is what the next test exercises).
+        assert.equal(calls.getLog, 0, "the native runtime has no in-memory session log");
+        assert.equal(calls.getLogStamp, 0, "the native runtime has no in-memory stamp");
         assert.equal(snapshot.source, "host");
+        assert.equal(stamped.stamp, null, "no file, no stamp");
         // Documented traj.stamp payload: { sessionId, stamp }.
         assert.deepEqual(Object.keys(stamped).sort(), ["sessionId", "stamp"]);
       },
     );
+  });
+
+  it("uses the workbench stamp and log when the runtime keeps them in memory", async () => {
+    const workbench = workbenchSession();
+    const calls = { getLog: 0, getLogStamp: 0 };
+    await withPi(
+      {
+        listMessages: async () => ({
+          items: [
+            { id: "w1", role: "assistant", content: "hello" },
+            { id: "w2", role: "tool", content: "" },
+          ],
+          nextCursor: null,
+        }),
+        getLog: async () => {
+          calls.getLog += 1;
+          return workbench.log;
+        },
+        getLogStamp: async () => {
+          calls.getLogStamp += 1;
+          return workbench.stamp;
+        },
+      },
+      async () => {
+        const snapshot = await plugin.onPanelInvoke("traj.snapshot", { sessionId: "wb-1" });
+        assert.ok(calls.getLog >= 1, "the workbench log is the only source of per-record details");
+        assert.ok(calls.getLogStamp >= 1);
+        assert.equal(snapshot.source, "workbench");
+
+        // The three things the view lost when only the file was read.
+        assert.equal(snapshot.records[0].durationMs, 1200, "response duration");
+        assert.equal(snapshot.records[1].tool.durationMs, 350, "tool duration");
+        assert.equal(snapshot.totals.toolDurationMs, 350);
+        assert.equal(snapshot.prompts.length, 1, "prompt anatomy");
+        assert.equal(snapshot.totals.compactions, 1);
+        assert.deepEqual(snapshot.stamp, { size: 3, mtimeMs: 41 });
+
+        // Polling needs a stamp that actually moves when a turn settles.
+        const before = await plugin.onPanelInvoke("traj.stamp", { sessionId: "wb-1" });
+        assert.deepEqual(before.stamp, { size: 3, mtimeMs: 41 });
+        workbench.stamp.mtimeMs = 42;
+        const after = await plugin.onPanelInvoke("traj.stamp", { sessionId: "wb-1" });
+        assert.deepEqual(after.stamp, { size: 3, mtimeMs: 42 });
+        assert.notDeepEqual(after.stamp, before.stamp);
+      },
+      { app: { runtime: "workbench" } },
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 27: sorting must not depend on whether details were available
+  // -------------------------------------------------------------------------
+  it("sorts and reindexes host-only records when no log is available", () => {
+    const hostRows = [
+      { id: "no-time", role: "user", content: "undated" },
+      { id: "late", role: "user", content: "later", createdAt: iso(T0 + 10) },
+      { id: "early", role: "user", content: "earlier", createdAt: iso(T0) },
+    ];
+    const unavailable = { available: false, byId: new Map(), extra: [], prompts: [], order: [] };
+    // Both shapes of "no log": no details at all, and details that reported
+    // themselves unavailable. Both must come out in the same order.
+    for (const extra of [{}, { details: unavailable }]) {
+      const snapshot = plugin.project({ sessionId: "s" }, hostRows, [], extra);
+      assert.deepEqual(
+        snapshot.records.map((record) => record.recordId),
+        ["early", "late", "no-time"],
+        `undated rows must sort last (${JSON.stringify(extra)})`,
+      );
+      assert.deepEqual(
+        snapshot.records.map((record) => record.index),
+        [1, 2, 3],
+        "index has to match the order on screen",
+      );
+    }
   });
 
   // -------------------------------------------------------------------------

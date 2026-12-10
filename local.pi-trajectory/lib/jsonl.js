@@ -114,23 +114,33 @@ function stateFor(file) {
     } finally {
       fs.closeSync(fd);
     }
-    // Decode from the start of the *unfinished* line: `offset` stops after the
-    // last newline consumed, so nothing is parsed twice and no partial line has
-    // to be carried between reads.
-    const text = buffer.toString("utf8", 0, read);
-    const lines = text.split("\n");
-    const pending = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed === "") continue;
-      try {
-        state.entries.push(JSON.parse(trimmed));
-      } catch {
-        // A torn last line while a turn is streaming: skip it rather than fail.
+    // Advance to the last newline in the *raw* bytes. Deriving the offset from
+    // the decoded text (`read - Buffer.byteLength(pending)`) re-encodes a lossy
+    // round-trip: a read that stops inside a multibyte character decodes one
+    // U+FFFD (3 bytes) for the bytes it saw, so the recomputed offset is too
+    // small — 2 bytes per split character — and once a file holds nothing but
+    // such a partial line the offset goes negative and every later `readSync`
+    // throws ERR_OUT_OF_RANGE, losing the details for good.
+    //
+    // The newline boundary is exact in bytes, so the completed region always
+    // ends on a character boundary and the unfinished tail is simply re-read
+    // (and skipped) until its newline arrives.
+    const lastNewline = read > 0 ? buffer.lastIndexOf(0x0a, read - 1) : -1;
+    const completeEnd = lastNewline < 0 ? 0 : lastNewline + 1;
+    if (completeEnd > 0) {
+      const text = buffer.toString("utf8", 0, completeEnd);
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed === "") continue;
+        try {
+          state.entries.push(JSON.parse(trimmed));
+        } catch {
+          // A torn last line while a turn is streaming: skip it rather than fail.
+        }
       }
+      state.offset += completeEnd;
+      state.version += 1;
     }
-    state.offset += read - Buffer.byteLength(pending, "utf8");
-    state.version += 1;
   }
   state.size = size;
   state.mtimeMs = mtimeMs;

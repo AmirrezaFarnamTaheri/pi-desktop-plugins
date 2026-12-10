@@ -36,16 +36,25 @@
  *     beforehand, which is what makes the recovery path above reachable.
  *   - **Break an abandoned lock.** `<name>.json.lock` is created exclusively, so a
  *     writer that dies inside the critical section leaves the provider locked
- *     forever. The lock names its owner's pid; a lock whose owner is gone — or
- *     that is older than `STALE_LOCK_MS` — is removed before the next attempt, and
- *     the removal is reported. A lock held by a live process is still an error.
+ *     forever. The lock records its owner — a token minted per acquisition, plus the
+ *     pid and the host — and a lock is reclaimed only when the pid it names is not
+ *     running on this host. Elapsed time is not evidence: a writer paused for an
+ *     hour inside a slow `fsync` still owns its lock, and dispossessing it is how
+ *     one pool file ends up with two writers. See `lib/owner-lock.cjs` for the
+ *     rename-and-verify protocol that makes the removal and the release safe
+ *     against a lock that was replaced in between.
  *
  * No dependency, no child process, and no file handle is held open across calls.
  */
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const durable = require("./durable-file.cjs");
+// The lock is plugin-local: `durable-file.cjs` is a byte-synced copy of a module
+// three plugins share, and the ownership-aware protocol below cannot live there
+// without rewriting every copy of it.
+const locks = require("./owner-lock.cjs");
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
@@ -61,13 +70,6 @@ const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const BACKUP_SUFFIX = ".bak";
 const CORRUPT_SUFFIX = ".corrupt-";
 const LOCK_SUFFIX = ".lock";
-/**
- * How long a `<file>.lock` may sit before it is treated as abandoned, even when
- * the pid it names still exists somewhere on the machine. A pid is only an
- * identity until the process exits and the number is handed to something else,
- * so an age bound is the only check that cannot be fooled by pid reuse.
- */
-const STALE_LOCK_MS = 10 * 60_000;
 
 /** Observable counters: "the write succeeded" is not enough to diagnose Windows. */
 const stats = {
@@ -167,39 +169,30 @@ function processIsRunning(pid) {
 }
 
 /**
- * Why a `<file>.lock` should be considered abandoned, or null when it is live.
+ * Why a `<file>.lock` may be broken, or null when it must be left alone.
  *
  * A writer records its pid in the lock, so a lock whose owner is gone is a lock
  * nobody will ever release: before this check, one crashed write disabled that
  * provider for good — `onProviderOAuth` refused every request with "Store locked by
- * another writer" and no code path could clear it. A pid is not proof of anything
- * on its own (numbers are reused), so an age bound applies as well: past
- * `STALE_LOCK_MS` the lock is abandoned whatever the pid says.
+ * another writer" and no code path could clear it.
+ *
+ * Only a dead owner is evidence. Age is not: this used to hand a lock over after
+ * ten minutes, which dispossessed a writer that was merely paused inside a slow
+ * `fsync`, let a second writer in, and left the first overwriting the pool and
+ * deleting the replacement lock on its way out. A pid is not proof either — numbers
+ * are reused — and a reused number can only make a dead writer's lock look live,
+ * which costs a refusal and a manual removal instead of a lost save. A lock from
+ * another host on a shared data directory is not judged at all, and a record that
+ * names no owner is left for the operator.
  */
-function staleLockReason(file, now) {
-  const lock = `${file}${LOCK_SUFFIX}`;
-  let stat;
-  try {
-    stat = fs.statSync(lock);
-  } catch {
-    return null;
-  }
-  let owner = null;
-  try {
-    owner = fs.readFileSync(lock, "utf8").trim();
-  } catch (error) {
-    if (error && error.code === "ENOENT") return null;
-    // An unreadable lock is not something to guess about: leave it, and let the
-    // explicit "verify the writer is stopped" message stand.
-    return null;
-  }
-  const age = Math.max(0, wallClock(now) - Number(stat.mtimeMs || 0));
-  const pid = Number.parseInt(owner, 10);
+function staleLockReason(file, now, observation) {
+  const seen = observation || locks.observeLock(`${file}${LOCK_SUFFIX}`);
+  if (!seen) return null;
+  const age = Math.max(0, wallClock(now) - Number(seen.mtimeMs || 0));
+  const pid = Number(seen.pid);
+  if (seen.host && seen.host !== os.hostname()) return null;
   if (Number.isInteger(pid) && pid > 0 && !processIsRunning(pid)) {
     return `its owner (pid ${pid}) is not running; the lock is ${Math.round(age / 1000)}s old`;
-  }
-  if (age > STALE_LOCK_MS) {
-    return `it is ${Math.round(age / 1000)}s old, past the ${STALE_LOCK_MS / 1000}s abandonment bound`;
   }
   return null;
 }
@@ -207,20 +200,15 @@ function staleLockReason(file, now) {
 /**
  * Remove an abandoned lock. Returns the reason when it removed one, else null.
  *
- * The lock is deleted before the caller tries to take it, so a stale lock from a
- * crashed writer costs one `stat` and one `unlink` instead of failing forever.
+ * The reclamation is ownership-aware: `locks.reclaimLock` renames the lock to a
+ * private claim path first and only deletes the record it verified, so a lock that
+ * a faster writer acquired in the meantime is put back instead of removed.
  */
 function breakStaleLock(file, now) {
-  const reason = staleLockReason(file, now);
-  if (!reason) return null;
-  try {
-    fs.unlinkSync(`${file}${LOCK_SUFFIX}`);
-  } catch (error) {
-    if (error && error.code === "ENOENT") return null;
-    throw error;
-  }
+  const result = locks.reclaimLock(`${file}${LOCK_SUFFIX}`, (observation) => staleLockReason(file, now, observation));
+  if (!result.removed) return null;
   stats.staleLocksCleared += 1;
-  return reason;
+  return result.reason;
 }
 
 /** The wall clock, with an injectable override so a test can age a lock. */
@@ -438,6 +426,9 @@ function createStore(dir, options) {
   ensureDir(dir);
   const settings = options && typeof options === "object" ? options : {};
   const onReport = typeof settings.onReport === "function" ? settings.onReport : null;
+  // An injectable clock, so a test can age a lock instead of sleeping on one. It is
+  // only used for the age quoted in a report: abandonment is decided by the owner.
+  const clock = () => wallClock(settings.now);
   const validPool = (providerId) => (value) => Boolean(value && typeof value === "object" &&
     value.version === 1 && Array.isArray(value.keys) &&
     (value.providerId === undefined || value.providerId === providerId) &&
@@ -464,17 +455,27 @@ function createStore(dir, options) {
   function withLock(providerId, fn) {
     const file = poolFile(dir, providerId);
     if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
-    // A lock left behind by a process that died inside the critical section used
-    // to disable this provider for good: every later read and every credential
-    // request failed with "Store locked by another writer" and nothing could clear
-    // it. Clear a lock whose owner is gone, or that is past the age bound.
-    const cleared = breakStaleLock(file);
-    if (cleared) notify({ source: "lock", file, reason: cleared });
-    return durable.withLock(file, () => {
-      held.add(file);
-      try { return fn(); }
-      finally { held.delete(file); }
-    });
+    // A lock left behind by a process that died inside the critical section used to
+    // disable this provider for good: every later read and every credential request
+    // failed with "Store locked by another writer" and nothing could clear it. The
+    // reclaim happens inside `locks.withLock`, under this policy, so taking the
+    // lock and reclaiming an abandoned one is a single ownership-aware step instead
+    // of a "clear, then take" pair that a second writer can slip into.
+    return locks.withLock(
+      file,
+      () => {
+        held.add(file);
+        try { return fn(); }
+        finally { held.delete(file); }
+      },
+      {
+        isAbandoned: (observation) => staleLockReason(file, clock(), observation),
+        onReclaim: (reason) => {
+          stats.staleLocksCleared += 1;
+          notify({ source: "lock", file, reason });
+        },
+      },
+    );
   }
   // Internal calls made by an existing synchronous transaction reuse its lock.
   const access = (providerId, fn) => held.has(poolFile(dir, providerId)) ? fn() : withLock(providerId, fn);
@@ -547,7 +548,6 @@ module.exports = {
   BACKUP_SUFFIX,
   CORRUPT_SUFFIX,
   LOCK_SUFFIX,
-  STALE_LOCK_MS,
   staleLockReason,
   breakStaleLock,
 };

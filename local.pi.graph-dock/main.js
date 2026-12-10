@@ -514,7 +514,12 @@ async function graphData(payload) {
     },
     scannedAt: now,
   };
-  cache = { root, at: now, data };
+  // Two overlapping scans can finish out of order: the graph is built before this
+  // line but the git read is awaited after it, so an older, slower scan reaches
+  // here last. Writing its entry would serve stale data for `CACHE_MS`, so the
+  // newer entry — one whose scan started at or after this one, for this root —
+  // stays.
+  if (cache.root !== root || now >= cache.at) cache = { root, at: now, data };
   return data;
 }
 

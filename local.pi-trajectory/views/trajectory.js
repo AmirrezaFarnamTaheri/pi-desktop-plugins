@@ -240,7 +240,7 @@ function tn(key, n, vars) {
           ...list.map((note) => {
             if (typeof note === "string") return node("div", { class: "note", text: note });
             const params = { ...(note.params ?? {}) };
-            for (const key of ["max", "kept", "turns", "n"]) {
+            for (const key of ["max", "maxPages", "maxMessages", "kept", "turns", "n"]) {
               if (typeof params[key] === "number") params[key] = fmtNumber(params[key]);
             }
             return node("div", { class: "note", text: t("note." + note.code, params) });

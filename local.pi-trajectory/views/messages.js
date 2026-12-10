@@ -133,7 +133,7 @@ globalThis.TrajectoryMessages = {  en: {
     "note.truncated": "The session exceeds the configured limit ({max}); only the oldest {kept} messages were projected.",
     "note.detailUnavailable": "The session file is unreadable: per-message timing and prompt anatomy are unavailable; only per-turn counters are shown.",
     "note.pagingStalled": "The host stopped returning new messages (cursor {cursor} repeated after {pages} page(s)); only what was read is projected.",
-    "note.pageLimit": "Stopped after {pages} page(s) without reaching the message limit ({max}); {kept} messages projected.",
+    "note.pageLimit": "Stopped after {pages} page(s) — the {maxPages}-page limit — without reaching the message limit ({maxMessages}); {kept} messages projected.",
   },
 };
 globalThis.TrajectoryMessages["zh-CN"] = globalThis.TrajectoryMessages.en;

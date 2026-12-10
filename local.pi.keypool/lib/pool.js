@@ -49,6 +49,9 @@ const BASE_COOLDOWN_MS = {
 
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 
+/** The largest timestamp an ECMAScript `Date` can represent (ECMA-262 20.4.1.1). */
+const MAX_DATE_MS = 8.64e15;
+
 /**
  * How often a key that has never been probed, or whose probe is older than
  * `staleAfterMs`, is re-probed. Probes cost one cheap GET per key.
@@ -687,6 +690,58 @@ function poolView(pool, now) {
   };
 }
 
+/**
+ * A timestamp an operator can act on, or null when the header was not a time.
+ *
+ * A provider reset header is not trusted input. `1e20` is finite and positive, so
+ * `normalizeQuota` keeps it, and `new Date(1e20).toISOString()` throws a RangeError —
+ * which turned a quota refusal into a crash inside the credential hook. A value
+ * outside the range a `Date` can represent is a header this plugin cannot use, so it
+ * is reported as unusable instead of formatted.
+ */
+function formatTimestamp(value) {
+  const stamp = Number(value);
+  if (!Number.isFinite(stamp) || stamp <= 0 || stamp > MAX_DATE_MS) return null;
+  return new Date(stamp).toISOString();
+}
+
+/**
+ * What the pool can promise about recovery, across every enabled key.
+ *
+ * `selectKey` hands back one degraded key — for a pool whose keys are all benched
+ * that is the key with the shortest distance to its own deadline, which says nothing
+ * about the rest. A refusal that quoted only that key claimed "every enabled key is
+ * out of request budget" while another key still had budget and recovered within
+ * minutes. So the counts and the deadline are computed over the whole enabled set: a
+ * key is benched while either gate holds, and it only becomes usable when both have
+ * cleared, which makes its recovery the later of the two.
+ *
+ * @returns {{enabled: number, exhausted: number, cooling: number, allExhausted: boolean, nextAt: number|null}}
+ */
+function recoveryOutlook(pool, now) {
+  const at = nowOr(now);
+  const enabled = pool.keys.filter((key) => key.enabled);
+  let exhausted = 0;
+  let cooling = 0;
+  let nextAt = null;
+  for (const key of enabled) {
+    const overBudget = quotaExhausted(key, at);
+    const benched = isCoolingDown(key, at);
+    if (!overBudget && !benched) continue;
+    if (overBudget) exhausted += 1;
+    if (benched) cooling += 1;
+    const candidate = Math.max(benched ? key.cooldownUntil : 0, overBudget ? Number(key.quota.resetAt) || 0 : 0);
+    if (candidate > at) nextAt = nextAt === null ? candidate : Math.min(nextAt, candidate);
+  }
+  return {
+    enabled: enabled.length,
+    exhausted,
+    cooling,
+    allExhausted: enabled.length > 0 && exhausted === enabled.length,
+    nextAt,
+  };
+}
+
 function isStrategy(value) {
   return STRATEGIES.includes(value);
 }
@@ -726,6 +781,9 @@ module.exports = {
   classifyStatus,
   keyHealth,
   poolView,
+  recoveryOutlook,
+  formatTimestamp,
+  MAX_DATE_MS,
   isStrategy,
   clamp,
 };

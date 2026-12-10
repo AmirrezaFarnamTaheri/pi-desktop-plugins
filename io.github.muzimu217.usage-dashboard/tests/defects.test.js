@@ -271,6 +271,8 @@ describe("usage-dashboard cube bounds", () => {
     const turns = [
       { turnId: "big-1", sessionId: "s-big", endedAt: nowMs - 1000, inputTokens: 1e308, outputTokens: 1e308 },
       { turnId: "big-2", sessionId: "s-big", endedAt: nowMs - 500, inputTokens: 1e308, outputTokens: 1e308 },
+      // A third capped turn: two of them still fit under 2^53, three do not.
+      { turnId: "big-3", sessionId: "s-big", endedAt: nowMs - 400, inputTokens: 1e308, outputTokens: 1e308 },
       { turnId: "far", sessionId: "s-far", endedAt: Number.MAX_SAFE_INTEGER, inputTokens: 5 },
     ];
 
@@ -288,8 +290,92 @@ describe("usage-dashboard cube bounds", () => {
     for (const day of cube.daily) {
       assert.match(day.date, /^\d{4}-\d{2}-\d{2}$/, `day key ${day.date} is not a calendar day`);
     }
-    assert.equal(cube.cards.turnCount, 2, "a turn with an impossible endedAt must be dropped");
+    assert.equal(cube.cards.turnCount, 3, "a turn with an impossible endedAt must be dropped");
     assert.ok(cube.depth.lastEndedAt <= nowMs, "depth must not record an impossible timestamp");
+  });
+
+  it("saturates accumulated totals, not only each field", () => {
+    const nowMs = new Date(2026, 4, 11, 20, 0, 0).getTime();
+    const turns = [0, 1, 2].map((index) => ({
+      turnId: `saturate-${index}`,
+      sessionId: "s-saturate",
+      endedAt: nowMs - (index + 1) * 1000,
+      inputTokens: 1e308,
+      outputTokens: 1e308,
+    }));
+
+    const cube = agg.aggregateCube(turns, nowMs);
+    assert.equal(cube.cards.turnCount, 3);
+    // Past 2^53 a double cannot count by one any more, so `total + 1` moves the
+    // total by two and the headline stops being a count of the turns behind it.
+    assert.equal(
+      cube.cards.totalTokens + 1 - cube.cards.totalTokens,
+      1,
+      `totalTokens ${cube.cards.totalTokens} is not exactly stepwise`,
+    );
+    assert.ok(
+      cube.cards.totalTokens <= agg.MAX_COUNT,
+      `totalTokens ${cube.cards.totalTokens} exceeded the ceiling`,
+    );
+    assert.equal(cube.cards.peakDay.tokens + 1 - cube.cards.peakDay.tokens, 1);
+    for (const day of cube.daily) {
+      assert.equal(day.tokens + 1 - day.tokens, 1, `day ${day.date} is not exactly stepwise`);
+    }
+    for (const model of cube.models) {
+      assert.equal(model.tokens + 1 - model.tokens, 1, `model ${model.modelId} is not exactly stepwise`);
+    }
+    for (const session of cube.topSessions) {
+      assert.equal(session.tokens + 1 - session.tokens, 1, "a session total is not exactly stepwise");
+    }
+
+    // A fourth capped turn cannot move a saturated total any further, and the
+    // cube still survives the settings round-trip.
+    const more = agg.aggregateCube(
+      [
+        ...turns,
+        {
+          turnId: "saturate-3",
+          sessionId: "s-saturate",
+          endedAt: nowMs - 4000,
+          inputTokens: 1e308,
+          outputTokens: 1e308,
+        },
+      ],
+      nowMs,
+    );
+    assert.equal(more.cards.turnCount, 4);
+    assert.equal(more.cards.totalTokens, cube.cards.totalTokens);
+    assert.equal(agg.isCube(JSON.parse(JSON.stringify(more))), true);
+  });
+
+  it("keeps generated turn ids distinct after normalisation", () => {
+    const nowMs = new Date(2026, 4, 11, 20, 0, 0).getTime();
+    // main.js normalises a raw turn, then aggregateCube normalises it again and
+    // clips every text field to 120 characters. A session id of 115 characters
+    // used to leave no room for the timestamps, so both turns of the session
+    // collapsed onto one id and one of them was dropped.
+    const sessionId = "s".repeat(115);
+    const once = [0, 1, 2].map((index) =>
+      agg.normalizeTurn({ sessionId, endedAt: nowMs - index * 1000, inputTokens: 10 }),
+    );
+    const twice = once.map((turn) => agg.normalizeTurn(turn));
+
+    assert.equal(new Set(once.map((turn) => turn.turnId)).size, 3, "generated ids collided");
+    assert.deepEqual(
+      twice.map((turn) => turn.turnId),
+      once.map((turn) => turn.turnId),
+      "a generated id must survive the second normalisation pass unchanged",
+    );
+
+    // Two long session ids that differ only at the end must not collide either.
+    const siblings = ["a", "b"].map((suffix) =>
+      agg.normalizeTurn({ sessionId: `${sessionId}${suffix}`, endedAt: nowMs, inputTokens: 5 }),
+    );
+    assert.notEqual(siblings[0].turnId, siblings[1].turnId);
+
+    const cube = agg.aggregateCube(once, nowMs);
+    assert.equal(cube.cards.turnCount, 3, "a turn was dropped as a duplicate id");
+    assert.equal(cube.cards.totalTokens, 30);
   });
 
   it("keeps top-session labels distinguishable when ids share a prefix", () => {

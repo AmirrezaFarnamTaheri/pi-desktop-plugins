@@ -13,8 +13,12 @@
  *     `overview().sync` reported a missing database as healthy;
  *   - a 50-key paste did 50 read-modify-write cycles (1207 ms measured);
  *   - a probe of an unknown key answered `{ok: true, probed: 0}`;
- *   - `registered` counted declarations the host then rejected;
- *   - two refusal messages named a cause that had not happened;
+ *   - `registered` counted declarations the host then rejected, and `registerPending`
+ *     stayed at its load-time value because the promise callbacks updated another
+ *     object;
+ *   - two refusal messages named a cause that had not happened: a reset header of
+ *     `1e20` crashed `toISOString()` instead of refusing, and one key's deadline was
+ *     reported as every key's;
  *   - a caller-supplied `providerId` was echoed unbounded.
  */
 
@@ -303,4 +307,87 @@ test("a 100 kB providerId is not echoed back in the error", async () => {
       return true;
     },
   );
+});
+
+/* ------------------------------------------------------ refusal across a pool */
+
+test("an unusable reset header is a refusal, not a RangeError", () => {
+  // `1e20` is finite and positive, so normalisation keeps it; `new Date(1e20)` is
+  // outside the range a Date can represent and `.toISOString()` threw a RangeError
+  // out of the credential hook — a crash where a quota refusal belonged.
+  const deepseek = pool.emptyPool("deepseek");
+  pool.addKey(deepseek, { secret: "fixture-deepseek-budget-1" }, Date.now() - 1_000);
+  deepseek.keys[0].quota = { ...deepseek.keys[0].quota, limitRequests: 100, remainingRequests: 0, resetAt: 1e20 };
+  fs.writeFileSync(path.join(dataDir, "deepseek.json"), JSON.stringify(deepseek), "utf8");
+
+  assert.throws(
+    () => plugin.__internals.assignKey("deepseek", {}),
+    (error) => {
+      assert.ok(!(error instanceof RangeError), "a header the pool cannot trust must not throw a RangeError");
+      assert.match(error.message, /out of request budget/, "the gate is still the request budget");
+      assert.ok(!/Invalid time value/i.test(error.message + String(error.cause || "")), "and no date leaked into it");
+      return true;
+    },
+  );
+});
+
+test("the refusal names the soonest recovery, not the key with the later deadline", () => {
+  const now = Date.now();
+  const soon = now + 5 * 60_000;
+  const later = now + 3 * 60 * 60_000;
+  const groq = pool.emptyPool("groq");
+  pool.addKey(groq, { secret: "fixture-groq-budget-aaa" }, now - 1_000);
+  pool.addKey(groq, { secret: "fixture-groq-budget-bbb" }, now - 1_000);
+  // k1 is out of budget until `later` and is the key `selectKey` hands back (its
+  // cooldown is zero). k2 is only cooling down and recovers in five minutes, so
+  // "every enabled key is out of request budget, next reset in three hours" was
+  // wrong twice over.
+  groq.keys[0].quota = { ...groq.keys[0].quota, limitRequests: 100, remainingRequests: 0, resetAt: later };
+  groq.keys[1].cooldownUntil = soon;
+  fs.writeFileSync(path.join(dataDir, "groq.json"), JSON.stringify(groq), "utf8");
+
+  assert.throws(
+    () => plugin.__internals.assignKey("groq", {}),
+    (error) => {
+      assert.ok(
+        !/every enabled key is out of request budget/.test(error.message),
+        `one key still has budget: ${error.message}`,
+      );
+      assert.ok(error.message.includes(new Date(soon).toISOString()), "the soonest recovery is the actionable part");
+      assert.ok(!error.message.includes(new Date(later).toISOString()), "the later deadline is not the answer");
+      return true;
+    },
+  );
+});
+
+/* -------------------------------------------------------- pending declarations */
+
+test("a pending declaration settles in overview().sync instead of staying pending", async () => {
+  const declarations = presets.manifestProviders();
+  const resolvers = [];
+  globalThis.pi.provider = {
+    register() {
+      return new Promise((resolve) => resolvers.push(resolve));
+    },
+  };
+  try {
+    plugin.__internals.declareAtLoad();
+    let sync = plugin.__internals.overview().sync;
+    assert.equal(sync.registerPending, declarations.length, "the host has not answered yet");
+    assert.equal(sync.registered, 0);
+
+    // The host takes every declaration.
+    for (const resolve of resolvers) resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    sync = plugin.__internals.overview().sync;
+    assert.equal(
+      sync.registerPending,
+      0,
+      "the counters have to come from the live record, not from a copy taken at load",
+    );
+    assert.equal(sync.registered, declarations.length, "and the answers are counted");
+  } finally {
+    delete globalThis.pi.provider;
+  }
 });

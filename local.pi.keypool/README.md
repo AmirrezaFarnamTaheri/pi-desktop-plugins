@@ -188,15 +188,42 @@ situation instead:
 Which of the three paths was taken is reported in the plugin log, with both file
 names, and kept for the panel: a card whose pool was recovered carries a
 `recovery` note (`source`, `reason`, the quarantined file) for ten minutes.
-A `.bak` is always one save behind, so recovering from it loses the most recent
-one — that save is not gone (it is the quarantined file), and the recovery result
-names it in `droppedSave` so nobody has to guess which file holds the newest keys.
+A `.bak` is **not** always exactly one save behind. The primary is replaced first
+and the previous bytes are saved as the backup afterwards, so a backup write that
+fails leaves an older `.bak` in place while later primary saves still succeed.
+Recovering from it can therefore lose one or more saves, and how many cannot be
+known from the files. Two different things can be left behind, and they are not
+equally good:
 
-A pool file is written under `<provider>.json.lock`. If a writer crashes inside
-that critical section the lock stays behind; the next reader removes it when the
-pid it names is no longer running, or when the lock is older than ten minutes,
-and reports that it did. A lock held by a live process is still an error: two
-writers must never interleave.
+- the quarantined `<provider>.json.corrupt-<timestamp>` file holds the newest bytes
+  exactly as they were on disk — but they are the bytes that failed to parse, so it
+  is a copy to inspect and repair by hand, not a guaranteed intact save;
+- when the primary was missing rather than corrupt there is no quarantined copy at
+  all, and the saves the backup does not carry are simply gone.
+
+The recovery result names the quarantined file in `droppedSave`, so nobody has to
+guess which file holds the newest bytes.
+
+A pool file is written under `<provider>.json.lock`. The lock names its owner: a
+random token minted for that acquisition, the writing pid, and the host. If a writer
+crashes inside that critical section the lock stays behind, and the next reader
+reclaims it — but only when the pid it names is not running, and that removal is
+reported. **Elapsed time is never the reason**: a writer paused for an hour inside a
+slow `fsync` still owns its lock, and dispossessing it is how one pool file gets two
+writers and one lost save. If a crashed writer's pid was reused by an unrelated
+process the lock looks live and the plugin refuses rather than guessing: check that
+the writer is stopped and remove the file by hand.
+
+Reclaiming and releasing are both ownership-aware. Neither deletes a lock at a path
+it merely checked — an identity check followed by `unlink` is racy, because the path
+can be swapped between the two calls. Instead the lock is first **renamed** to a
+private claim path named after a fresh uuid (`rename` is atomic, so exactly one
+caller can win), the moved record is then compared with the identity that was
+observed, and only a matching record is deleted. A record that does not match is put
+back with a hard link, which fails rather than overwrite a newer lock. Two writers
+that both decide the same lock is abandoned therefore cannot delete each other's
+locks: the loser puts the winner's lock back. A lock held by a live process is still
+an error — two writers must never interleave.
 
 The atomic replace itself retries. A rename onto a pool file can fail with
 `EPERM`, `EACCES` or `EBUSY` — access denied, **sharing violation, lock
@@ -265,6 +292,14 @@ no longer relies on a fixed list:
    and it gets a pool card without touching this source tree — see [When your
    provider list changes](#when-your-provider-list-changes) for what takes effect
    without a reload.
+
+**The committed `manifest.json` declares the curated starters only.** A provider
+that came from the app's provider table exists on *your* machine and nowhere else:
+shipping its id would leave every other install with a card the running host cannot
+resolve, and connecting it fails with "Unknown key pool provider". So a synced
+provider is runtime-only — declared to the host at load, written to the local
+`manifest.json` so a restart still reads it, and never part of the file in this
+repository. `test/manifest.test.js` fails if a `p_…` id is committed.
 
 **The card id never moves.** For an endpoint the catalogue knows, the card keeps
 the endpoint-derived id (`openrouter`, `openai`, …) whichever side of the app the
@@ -369,6 +404,8 @@ node --test test/accounts.test.js      # session affinity and the commit rule
 node --test test/storage.test.js       # quarantine/recover, retrying atomic replace
 node --test test/probe-race.test.js    # a probe that lands after its key changed
 node --test test/defects.test.js      # the regressions a real-host pass found
+node --test test/lock.test.js          # the lock: live owners keep it, reclaim is owner-aware
+node --test test/docs.test.js          # the claims this README makes about loss and locks
 ```
 
 All of them are offline: no network, no clock dependence, no real key files.
@@ -378,6 +415,8 @@ lib/pool.js        rotation engine — pure functions over a JSON pool
 lib/ratelimit.js   rate-limit header normalisation
 lib/probe.js       probe request building + result classification
 lib/storage.js     synchronous, atomic pool persistence
+lib/owner-lock.cjs the pool-file lock: owner identity, rename-and-verify reclaim
+lib/durable-file.cjs  byte-synced copy of shared/durable-file.cjs (reads, atomic replace)
 lib/presets.js     upstream catalogue (drives the manifest and the probes)
 main.js            host integration: credentials, panel bridge, tools
 renderer/          the full panel
