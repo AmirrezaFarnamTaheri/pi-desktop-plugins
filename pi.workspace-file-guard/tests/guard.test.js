@@ -183,6 +183,39 @@ describe("pi.workspace-file-guard refusals", () => {
     assert.equal(guard.resolveToolRoot({ explicit: projectRoot }).ok, true);
     assert.equal(guard.resolveToolRoot({ explicit: "\\\\server\\share\\proj" }).ok, false);
   });
+  it("refuses a credential store that is itself the project root or the scratch root", () => {
+    // The credential tier must run before *both* containment approvals. Checked
+    // after them, a project opened at ~/.ssh or PI_SCRATCH_DIR=~/.ssh returned
+    // allowed:true for a private-key store, because containment won.
+    const fakeHome = makeTempDir("wfg-cred-home-");
+    const ssh = path.join(fakeHome, ".ssh");
+    const secrets = path.join(fakeHome, ".pi-desktop", "secrets");
+    fs.mkdirSync(ssh, { recursive: true });
+    fs.mkdirSync(secrets, { recursive: true });
+    fs.writeFileSync(path.join(ssh, "id_rsa"), "x");
+    const projectRoot = makeTempDir("wfg-cred-own-");
+    const originalHome = os.homedir;
+    os.homedir = () => fakeHome;
+    try {
+      const cases = [
+        { label: "~/.ssh as the project root", target: "id_rsa", root: ssh, options: { scratch: projectRoot } },
+        { label: "~/.ssh as the scratch root", target: path.join(ssh, "id_rsa"), root: projectRoot, options: { scratch: ssh } },
+        { label: "secrets as the project root", target: "x.txt", root: secrets, options: { scratch: projectRoot } },
+        { label: "secrets as the scratch root", target: path.join(secrets, "x.txt"), root: projectRoot, options: { scratch: secrets } },
+      ];
+      for (const { label, target, root, options } of cases) {
+        const result = guard.classify(target, root, options);
+        assert.equal(result.allowed, false, label);
+        assert.match(result.reasons.join("; "), /credential store/, label);
+      }
+      // Sanity: ordinary containment still allows ordinary files, so the refusal
+      // is specific to the credential store rather than a broken feature.
+      assert.equal(guard.classify("notes.txt", projectRoot, { scratch: projectRoot }).allowed, true);
+    } finally {
+      os.homedir = originalHome;
+    }
+  });
+
 });
 
 describe("pi.workspace-file-guard tool argument contract", () => {
@@ -233,8 +266,22 @@ describe("pi.workspace-file-guard tool argument contract", () => {
       const viaTilde = await tools.get("check_path").execute({ path: "~/.pi-desktop/secrets/x.txt", explicit: true });
       assert.equal(viaTilde.allowed, false);
       assert.match(viaTilde.reasons.join("; "), /credential store/);
-      const windowsStyle = await tools.get("check_path").execute({ path: "~\\.pi-desktop\\secrets\\x.txt", explicit: true });
-      assert.equal(windowsStyle.allowed, false);
+      // The backslash form is a credential path only on Windows; on POSIX
+      // `~\.pi-desktop\secrets\x.txt` is an ordinary filename with backslashes in
+      // it, so asserting it refused was meaningless there and failed on Linux.
+      // Native separators exercise the same rule on every platform, and the slash
+      // form above stays unconditional.
+      const nativeStyle = await tools.get("check_path").execute({
+        path: ["~", ".pi-desktop", "secrets", "x.txt"].join(path.sep),
+        explicit: true,
+      });
+      assert.equal(nativeStyle.allowed, false);
+      assert.match(nativeStyle.reasons.join("; "), /credential store/);
+      if (process.platform === "win32") {
+        const windowsStyle = await tools.get("check_path").execute({ path: "~\\.pi-desktop\\secrets\\x.txt", explicit: true });
+        assert.equal(windowsStyle.allowed, false);
+        assert.match(windowsStyle.reasons.join("; "), /credential store/);
+      }
     });
   });
 

@@ -101,12 +101,23 @@ it("denies PowerShell's native delete, the same way as rm", () => {
   }
 });
 
-it("allows a plain find pattern instead of asking about the glob", () => {
-  // `*.cs` is an ordinary argument to `-name`; treating it as unverifiable syntax
-  // made the sanctioned read-only form ask.
-  assert.equal(guard.assess("find . -name *.cs").decision, "allow");
-  assert.equal(guard.assess("find src -iname *.CS").decision, "allow");
+it("allows a quoted find pattern but never an unquoted glob", () => {
+  // `*.cs` is an ordinary argument to `-name` *when quoted*, so the sanctioned
+  // read-only form stays allowed.
+  assert.equal(guard.assess("find . -name '*.cs'").decision, "allow");
+  assert.equal(guard.assess('find src -iname "*.CS"').decision, "allow");
+  // Unquoted, bash expands the glob before `find` runs: `-name *` becomes `-name`
+  // plus a list of filenames, one of which may be `-delete`. The expansion is not
+  // in the raw text, so the deny check cannot see it and this must never be allow.
+  assert.equal(guard.assess("find . -name *.cs").decision, "ask");
+  assert.equal(guard.assess("find . -mindepth 1 -name *").decision, "ask");
+  for (const line of [
+    "find src -iname *.CS",
+    "find . -mindepth 1 -name *",
+    "cat *.log",
+    "grep TODO src/*.js",
+  ]) assert.notEqual(guard.assess(line).decision, "allow", line);
   // A glob is only accepted where an option expects a pattern.
-  assert.notEqual(guard.assess("find . -unknown *.cs").decision, "allow");
-  assert.notEqual(guard.assess("find *.cs").decision, "allow");
+  assert.notEqual(guard.assess("find . -unknown '*.cs'").decision, "allow");
+  assert.notEqual(guard.assess("find '*.cs'").decision, "allow");
 });

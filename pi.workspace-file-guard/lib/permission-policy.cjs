@@ -45,6 +45,12 @@ const CREDENTIAL_PATHS = [
   /state\.vscdb\b/i,
   /google_accounts\.json\b/i,
   /oauth_creds\.json\b/i,
+  // The write side (guard.js credentialRoots) refuses ~/.config/gh and
+  // ~/.config/gcloud as whole directories. These are the files in them that hold
+  // tokens, so a read has to be refused too or the two halves disagree about
+  // whether the store is ordinary.
+  /(?:^|[\\/\s'"])(?:\.config|config)[\\/]gh[\\/]hosts\.ya?ml\b/i,
+  /(?:^|[\\/\s'"])application_default_credentials\.json\b/i,
 ];
 
 // No read-verb table lives here on purpose: the credential tier fires on the path

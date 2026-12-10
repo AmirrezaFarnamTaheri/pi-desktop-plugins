@@ -53,10 +53,10 @@
 
 ## 永不放行的凭据位置
 
-这些位置即使 `explicit=true` 也拒绝，写和读都一样：
+这些位置即使 `explicit=true` 也拒绝。写入按目录拒绝；读取按其中的凭据文件拒绝（见括号），两侧不再互相矛盾：
 
 - `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`~/.kube/`、`~/.docker/`
-- `~/.config/gh/`、`~/.config/gcloud/`
+- `~/.config/gh/`、`~/.config/gcloud/`（写侧是整个目录；读侧只覆盖 `hosts.yml` / `hosts.yaml` 与 `application_default_credentials.json`，同一目录下的其他配置不受影响）
 - `~/.pi-desktop/secrets/`
 - `~/.netrc`、`~/.pypirc`、`~/.npmrc`、`~/.pgpass`、`~/.git-credentials`
 

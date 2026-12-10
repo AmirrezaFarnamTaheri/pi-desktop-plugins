@@ -445,7 +445,13 @@ function safeScratchCandidate(input) {
     const junkInfo = canonicalPath(junk);
     return junkInfo.ok && isRelativeTo(info.path, junkInfo.path);
   });
-  return blocked ? null : resolved;
+  if (blocked) return null;
+  // A credential store is not a scratch directory either: with `PI_SCRATCH_DIR`
+  // pointing at `~/.ssh` (or `secrets/`) every temp file the tools write would
+  // land in a private-key store. Refuse the candidate and fall back to the
+  // default scratch, so the environment variable cannot widen the write target.
+  if (credentialStoreOf(resolved)) return null;
+  return resolved;
 }
 
 function safeRelativeTo(target, root) {
@@ -672,6 +678,21 @@ function classify(inputPath, projectRoot, options = {}) {
   const canonicalTarget = targetInfo.path;
   const canonicalRoot = rootInfo.path;
   const canonicalScratch = scratchInfo.path;
+  // Both containment approvals come after this: a project root opened at ~/.ssh,
+  // or PI_SCRATCH_DIR=~/.ssh, is still a credential store, and containment is a
+  // statement about junk — not about secrets. Moving this check first is what
+  // makes `check_path({path: "id_rsa", root: "~/.ssh"})` refuse.
+  const credential = credentialStoreOf(canonicalTarget);
+  if (credential) {
+    const reasons = [
+      `credential store ${credential} is never writable through this tool, even with explicit:true`,
+    ];
+    // Only claim "outside project root" when it is actually outside; a store
+    // inside the root is refused because of the store, not because of containment.
+    if (!isRelativeTo(canonicalTarget, canonicalRoot)) reasons.push("outside project root");
+    return { path: target, projectRoot: root, scratch, allowed: false, reasons };
+  }
+
   if (isRelativeTo(canonicalTarget, canonicalRoot)) {
     return {
       path: target,
@@ -689,24 +710,6 @@ function classify(inputPath, projectRoot, options = {}) {
       scratch,
       allowed: true,
       reasons: ["inside PI scratch"],
-    };
-  }
-
-  // Checked before the `explicit` branches below, and before the tool-home
-  // exception: `explicit` is the model's own claim about the user's intent, which
-  // this tool cannot verify, so it can lift an ordinary outside-project destination
-  // but never a credential store.
-  const credential = credentialStoreOf(canonicalTarget);
-  if (credential) {
-    return {
-      path: target,
-      projectRoot: root,
-      scratch,
-      allowed: false,
-      reasons: [
-        `credential store ${credential} is never writable through this tool, even with explicit:true`,
-        "outside project root",
-      ],
     };
   }
 

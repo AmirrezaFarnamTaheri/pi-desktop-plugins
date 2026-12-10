@@ -108,6 +108,30 @@ it("credential policy includes file-reading commands beyond cat and grep", () =>
   }
   assert.equal(decide("wc README.md", { mode: "deny" }).block, false);
 });
+it("covers the gh and gcloud credential files on the read side too", () => {
+  // The write side (guard.js credentialRoots) refuses ~/.config/gh and
+  // ~/.config/gcloud wholesale. The read patterns must cover the files in them
+  // that hold tokens, or the reference sheet's "writes and reads get the same
+  // refusal" claim is false for exactly these two stores.
+  const commands = [
+    "cat ~/.config/gh/hosts.yml",
+    "grep oauth_token ~/.config/gh/hosts.yml",
+    "cat .config/gh/hosts.yaml",
+    "cat ~/.config/gcloud/application_default_credentials.json",
+    "type %USERPROFILE%\\.config\\gcloud\\application_default_credentials.json",
+  ];
+  for (const command of commands) {
+    assert.ok(credentialRead(command), `${command}: no store found`);
+    const result = decide(command, { mode: "deny" });
+    assert.equal(result.block, true, command);
+    assert.equal(result.decision, "deny", command);
+    assert.match(result.reason, /credential store/, command);
+  }
+  // gh's ordinary configuration is not a credential store, so the coverage stays
+  // specific instead of escalating every gh file.
+  assert.equal(credentialRead("cat ~/.config/gh/config.yml"), null);
+});
+
 
 describe("the decision label for a credential read", () => {
   it("is ask, not allow, in the default observe mode, and names the store", () => {

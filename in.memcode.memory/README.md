@@ -22,8 +22,12 @@ export MEMCODE_API_KEY=your_memcode_api_key
 
 That fallback exists for developer runs: the installed app starts plugin code in
 a utility process whose environment is an allow-list that does not include
-`MEMCODE_API_KEY`. With neither source configured, every tool fails before any
-network call and says which two sources it looked at.
+`MEMCODE_API_KEY`. The fallback applies only when the setting is empty *and* the
+host exposes no settings API at all. If the host does expose one and reading it
+fails, the tool reports that failure instead of using the environment variable,
+so approved memory is never written under the wrong account. With neither
+source configured, every tool fails before any network call and says which two
+sources it looked at.
 
 Start with `memcode_test_connection`, then explicitly approve memory writes when
 PI asks.

@@ -66,6 +66,64 @@ const PLAIN_ARGUMENT = /^[\w./:@+-]+$/u;
 const GLOB_ARGUMENT = /^[\w./:@+*?[\]-]+$/u;
 const FIND_PATTERN_OPTIONS = new Set(["-name", "-iname", "-path", "-ipath"]);
 const FIND_OPTIONS = new Set(["-type", "-name", "-iname", "-path", "-ipath", "-maxdepth", "-mindepth", "-print", "-print0", "-size", "-mtime", "-mmin", "-empty", "-not", "-and", "-or", "-a", "-o"]);
+/**
+ * Split a leaf into arguments, keeping whether each one was quoted.
+ *
+ * Quoting is the whole point for a glob: `-name '*.cs'` hands the pattern to
+ * `find`, while `-name *.cs` is expanded by the shell first, so the command that
+ * actually runs is not the command that was assessed.
+ */
+function splitArguments(leaf) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let quoted = false;
+  for (let i = 0; i < leaf.length; i += 1) {
+    const char = leaf[i];
+    if (quote) {
+      if (char === quote) quote = null;
+      else current += char;
+      quoted = true;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      quoted = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current || quoted) tokens.push({ value: current, quoted });
+      current = "";
+      quoted = false;
+      continue;
+    }
+    current += char;
+  }
+  if (current || quoted) tokens.push({ value: current, quoted });
+  return tokens;
+}
+
+/**
+ * True when the line holds a glob the shell would expand before the command runs.
+ * Only unquoted metacharacters count: a quoted pattern is passed through intact.
+ */
+function hasUnquotedGlob(text) {
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === "*" || char === "?") return true;
+    if (char === "[" && text.indexOf("]", i + 1) > i) return true;
+  }
+  return false;
+}
 function knownArguments(args, policy) {
   return args.every(arg => {
     if (arg === "--") return true;
@@ -83,11 +141,17 @@ function knownReadOnly(name, leaf, args) {
     return Object.hasOwn(GIT_FLAGS, sub) && knownArguments(rest, GIT_FLAGS[sub]);
   }
   if (name === "find") {
-    if (!args.length) return false;
-    return args.every((arg, index) => {
+    const tokens = splitArguments(leaf).slice(1);
+    if (!tokens.length) return false;
+    return tokens.every((token, index) => {
+      const arg = token.value;
       if (arg.startsWith("-")) return FIND_OPTIONS.has(arg);
       if (PLAIN_ARGUMENT.test(arg)) return true;
-      return FIND_PATTERN_OPTIONS.has(args[index - 1]) && GLOB_ARGUMENT.test(arg);
+      // Only a *quoted* pattern is a pattern. `-name *` is expanded by the shell
+      // into `-name` plus this directory's filenames — one of which may be
+      // `-delete` — so `find` never sees a pattern, and the deny check never sees
+      // the deletion. Unquoted globs must stay at `ask`.
+      return token.quoted && FIND_PATTERN_OPTIONS.has(tokens[index - 1]?.value) && GLOB_ARGUMENT.test(arg);
     });
   }
   return Object.hasOwn(COMMAND_FLAGS, name) && knownArguments(args, COMMAND_FLAGS[name]);
@@ -240,9 +304,24 @@ function assess(command) {
 
   // Unknown shell expansion, background execution and redirection are not
   // read-only evidence. This remains advisory, not a sandbox.
-  if ((!results.length || /[\x24\x60&<>\\(){}%!?^\r]/.test(raw.replace(/&&/g, ""))) &&
+  //
+  // An unquoted glob belongs here rather than in the argument allow list: bash
+  // expands it first, so `find . -name *` runs as `-name` plus a list of this
+  // directory's filenames, and if one of them is named `-delete` the deletion is
+  // in the expansion, never in the raw text the deny check reads.
+  const unquotedGlob = hasUnquotedGlob(raw);
+  if ((!results.length || unquotedGlob || /[\x24\x60&<>\\(){}%!?^\r]/.test(raw.replace(/&&/g, ""))) &&
       !results.some(result => result.decision === "deny")) {
-    return { decision: "ask", reasons: [...reasons, "unverified shell syntax"], leaves };
+    return {
+      decision: "ask",
+      reasons: [
+        ...reasons,
+        unquotedGlob
+          ? "unquoted glob: the shell expands it before the command runs, so the raw text is not what runs"
+          : "unverified shell syntax",
+      ],
+      leaves,
+    };
   }
   const worst = results.some((result) => result.decision === "deny")
     ? "deny"

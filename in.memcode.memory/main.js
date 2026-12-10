@@ -4,22 +4,29 @@ const SETTINGS_KEY = "memcodeApiKey";
 const ENV_KEY = "MEMCODE_API_KEY";
 const CREDENTIAL_SOURCES = `the ${SETTINGS_KEY} plugin setting or the ${ENV_KEY} environment variable`;
 const CREDENTIAL_NOTE = `Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from ${ENV_KEY}.`;
-const registeredTools = [];
+const registeredTools = new Set();
 
 /**
  * PI-Desktop runs plugin code in a utility process whose environment is an
  * allow-list that does not include MEMCODE_API_KEY, so the plugin setting is
  * the source that works in the installed app. The environment variable is kept
  * as a fallback for local development and for in-process hosts.
+ *
+ * The fallback applies only when the settings API is genuinely absent, that is
+ * when the host exposes no `getSettings` function. When a host exposes one and
+ * its read rejects, the rejection is surfaced instead: silently falling back to
+ * MEMCODE_API_KEY could send approved memory under a different account.
  */
+function hasSettingsApi() {
+  const plugin = globalThis.pi && globalThis.pi.plugin;
+  return Boolean(plugin) && typeof plugin.getSettings === "function";
+}
+
 async function resolveApiKey() {
   let configured;
-  try {
+  if (hasSettingsApi()) {
     const settings = await pi.plugin.getSettings();
     configured = settings ? settings[SETTINGS_KEY] : undefined;
-  } catch {
-    // No settings surface: fall through to the environment variable.
-    configured = undefined;
   }
   const fromSettings = typeof configured === "string" ? configured.trim() : "";
   const fromEnv = String(process.env[ENV_KEY] || "").trim();
@@ -202,22 +209,32 @@ const tools = [
   },
 ];
 
+/**
+ * Clears and unregisters every name recorded so far. The Set spans reloads on
+ * purpose: if a second onLoad fails part-way, the names registered by the
+ * first load are still known and can be rolled back. Clearing before the
+ * awaits also keeps a second call from unregistering the same name twice.
+ */
+async function unregisterRegistered() {
+  const names = [...registeredTools];
+  registeredTools.clear();
+  await Promise.allSettled(names.map((name) => pi.agent.unregisterTool(name)));
+}
+
 async function onLoad() {
-  // A second onLoad must not grow the unregister list.
-  registeredTools.length = 0;
   try {
     for (const tool of tools) {
       await pi.agent.registerTool(tool);
-      registeredTools.push(tool.name);
+      registeredTools.add(tool.name);
     }
   } catch (error) {
-    await Promise.allSettled(registeredTools.splice(0).map((name) => pi.agent.unregisterTool(name)));
+    await unregisterRegistered();
     throw error;
   }
 }
 
 async function onUnload() {
-  await Promise.allSettled(registeredTools.splice(0).map((name) => pi.agent.unregisterTool(name)));
+  await unregisterRegistered();
 }
 
 module.exports = { onLoad, onUnload, __test: { memcodeRequest, resolveApiKey, tools } };
