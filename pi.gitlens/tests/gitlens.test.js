@@ -781,11 +781,11 @@ describe("mutations revalidate the repository they write to", () => {
 
         const result = await plugin.onPanelInvoke("git.commit", { message: "nested init", stage: "project" });
         // Windows runners keep TEMP under an 8.3 short name (RUNNER~1) while git
-        // reports the long form, so compare canonical paths, not the strings we
-        // happened to hand in.
+        // reports the long form. Compare canonical paths — and use the native
+        // resolver, because the JS one leaves short names in place.
         assert.equal(
-          fsReal.realpathSync(pathReal.resolve(result.repo)).toLowerCase(),
-          fsReal.realpathSync(pathReal.resolve(workspacePath)).toLowerCase(),
+          fsReal.realpathSync.native(pathReal.resolve(result.repo)).toLowerCase(),
+          fsReal.realpathSync.native(pathReal.resolve(workspacePath)).toLowerCase(),
           "the commit used the cached parent repository",
         );
         assert.equal(result.project, null);
