@@ -53,11 +53,29 @@ describe("pi.gitlens git helpers & parsers", () => {
         "HEAD -> main",
         "feat: add parser test",
         "Details here",
-      ].join("\x1f") + "\x1e";
+    ].join("\x00") + "\x00";
     const logs = git.parseLogRecords(logOutput);
     assert.equal(logs.length, 1);
     assert.equal(logs[0].shortSha, "0123456");
     assert.equal(logs[0].subject, "feat: add parser test");
+    // The framing is NUL because a commit message may legally contain \x1f and
+    // \x1e; the old separator let such a message shift fields or inject a record.
+    const tricky = git.parseLogRecords(
+      [
+        "a".repeat(40),
+        "aaaaaaa",
+        "Ada",
+        "ada@example.com",
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Z",
+        "",
+        "subject holding \x1f and \x1e bytes",
+        "body with \x1f inside",
+      ].join("\x00") + "\x00",
+    );
+    assert.equal(tricky.length, 1);
+    assert.equal(tricky[0].subject, "subject holding \x1f and \x1e bytes");
+    assert.equal(tricky[0].body, "body with \x1f inside");
 
     const blame = git.parseBlameLinePorcelain(
       [

@@ -16,18 +16,39 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 // octal-escaped, quoted paths when core.quotepath is left at its default, and
 // the panel feeds those paths straight back into `git diff`/`git blame`.
 const GIT_GLOBAL_ARGS = ['-c', 'core.quotepath=false'];
+/**
+ * The child environment for every git invocation.
+ *
+ * Two values are pinned and five are removed:
+ *  - LC_ALL/LANG keep porcelain and error text parseable. `status.branch` reads
+ *    `## main...origin/main [ahead 1]`, and a translated message would silently
+ *    yield ahead:0, or turn a "not a repository" error into an internal one.
+ *  - GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_OBJECT_DIRECTORY /
+ *    GIT_ALTERNATE_OBJECT_DIRECTORIES are stripped, so an inherited value cannot
+ *    redirect a command away from the repository it was scoped to with -C.
+ */
+function gitChildEnv() {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_OBJECT_DIRECTORY;
+  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_PAGER = 'cat';
+  env.GIT_OPTIONAL_LOCKS = '0';
+  env.LC_ALL = 'C';
+  env.LANG = 'C';
+  return env;
+}
+
 function gitOptions(opts = {}) {
   return {
     encoding: 'utf8',
     maxBuffer: opts.maxBuffer || MAX_BUFFER,
     timeout: opts.timeoutMs || DEFAULT_TIMEOUT_MS,
     windowsHide: true,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_PAGER: 'cat',
-      GIT_OPTIONAL_LOCKS: '0',
-    },
+    env: gitChildEnv(),
   };
 }
 

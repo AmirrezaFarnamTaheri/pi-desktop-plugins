@@ -129,8 +129,12 @@ function scanTokens(text) {
   }
   return out;
 }
-/** `:42`, `:42-58`, `#L42`, `#L42-L58`, with optional `C3` column parts. */
-const SUFFIX = /^(?::(\d+)(?:-(\d+))?|#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?)/;
+/**
+ * `:42`, `:42-58`, `:42:3`, `#L42`, `#L42C3`, `#L42-L58`: the column is part of
+ * the span, not a suffix the scan may drop — `src/app.ts:12:3` cited the wrong
+ * place when only the line survived.
+ */
+const SUFFIX = /^(?::(\d+)(?:-(\d+))?(?::(\d+))?|#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C(\d+))?)?)/;
 /**
  * What may follow the path inside a link destination: nothing, a `:12` /
  * `:12-18` line span, a `#L12` span, a `#heading` fragment (`docs/guide.md#install`
@@ -139,7 +143,7 @@ const SUFFIX = /^(?::(\d+)(?:-(\d+))?|#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?)/;
  * two files in a single destination — and resolving only its prefix would cite a
  * file the author never named while dropping the rest in silence.
  */
-const LINK_REMAINDER = /^(?::\d+(?:-\d+)?|#\S*|\?\S*)?$/;
+const LINK_REMAINDER = /^(?::\d+(?:-\d+)?(?::\d+)?|#\S*|\?\S*)?$/;
 const INLINE_CODE = /`([^`\n]+)`/g;
 const FENCE_LINE = /^[ \t]{0,3}(`{3,}|~{3,})/;
 
@@ -196,11 +200,17 @@ function splitSuffix(raw, tail) {
   let path = stripPrefixes(String(raw || "").trim());
   let text = typeof tail === "string" ? tail : "";
   const match = SUFFIX.exec(text);
-  if (!match) return { path, line: null, endLine: null };
-  const line = Number(match[1] || match[3]);
-  const end = Number(match[2] || match[4] || match[1] || match[3]);
-  if (!Number.isFinite(line)) return { path, line: null, endLine: null };
-  return { path, line, endLine: Number.isFinite(end) ? end : line };
+  if (!match) return { path, line: null, endLine: null, column: null };
+  const line = Number(match[1] || match[4]);
+  const end = Number(match[2] || match[6] || match[1] || match[4]);
+  const column = Number(match[3] || match[5]);
+  if (!Number.isFinite(line)) return { path, line: null, endLine: null, column: null };
+  return {
+    path,
+    line,
+    endLine: Number.isFinite(end) ? end : line,
+    column: Number.isFinite(column) ? column : null,
+  };
 }
 
 /**
@@ -309,8 +319,10 @@ function citations(source, options) {
     fenced: 0,
     backticked: 0,
     link: 0,
-    bare: 0,
     angleBracketed: 0,
+    // Destinations a link writes but this scan cannot read as one path.
+    linkUnparsed: 0,
+    bare: 0,
     longLines: 0,
   };
   const references = [];
@@ -332,7 +344,7 @@ function citations(source, options) {
 
   /** Record one candidate reference after resolution. */
   const record = (kind, raw, offset, inFence, tail) => {
-    const { path: target, line, endLine } = splitSuffix(raw, tail);
+    const { path: target, line, endLine, column } = splitSuffix(raw, tail);
     if (!target) return;
     if (!CITE_EXTENSIONS.has(extensionOf(target))) return;
     const verdict = resolve(index, target);
@@ -351,10 +363,12 @@ function citations(source, options) {
       strength: Math.round(strength * 100) / 100,
       line,
       endLine,
+      column,
       status: verdict.status,
       target: verdict.status === "hit" ? verdict.id : null,
       offset,
     });
+
 
     if (verdict.status === "ambiguous") {
       counters.ambiguous += 1;
@@ -381,10 +395,38 @@ function citations(source, options) {
       inFence,
       line,
       endLine,
+      column,
       resolution: verdict.resolution,
     };
     const existing = seen.get(verdict.id);
     if (!existing || edge.strength > existing.strength) seen.set(verdict.id, edge);
+  };
+
+  /**
+   * A destination this scan could not read as one path — a space, a `%20`, a
+   * Windows backslash, an unclosed `<`. It is still a reference a reader
+   * follows, so it lands in `references` and `unresolved` instead of vanishing:
+   * the README promises nothing is dropped in silence, and five link classes
+   * were.
+   */
+  const recordUnparsed = (target, offset, inFence) => {
+    counters.references += 1;
+    counters.link += 1;
+    counters.linkUnparsed += 1;
+    counters.unresolved += 1;
+    if (inFence) counters.fenced += 1;
+    references.push({
+      path: target,
+      kind: "link",
+      inFence,
+      strength: Math.round(weightOf("link", inFence) * 100) / 100,
+      line: null,
+      endLine: null,
+      column: null,
+      status: "unparsed",
+      target: null,
+      offset,
+    });
   };
 
   let lines;
@@ -437,13 +479,14 @@ function citations(source, options) {
       if (bracketed) counters.angleBracketed += 1;
       if (isRelativeTarget(target)) {
         const lead = scanTokens(target)[0];
-        // The path must *start* the target: `[t](a.md#x)` resolves, `[t](x a.md)`
-        // has no leading path to read.
+        const urlAt = inner.indexOf(written);
+        // The offset is the path's position in the line, so a stripped `<` moves
+        // it one character to the right.
+        const offset = close + 2 + (urlAt < 0 ? 0 : urlAt) + (bracketed ? 1 : 0);
+        // The path must *start* the target: `[t](a.md#x)` resolves, `[t](my file.md)`
+        // does not — the `index === 0` guard is the rule, and a destination that
+        // fails it is counted as unparsed rather than dropped without a word.
         if (lead && lead.index === 0) {
-          const urlAt = inner.indexOf(written);
-          // The offset is the path's position in the line, so a stripped `<` moves
-          // it one character to the right.
-          const offset = close + 2 + (urlAt < 0 ? 0 : urlAt) + (bracketed ? 1 : 0);
           const rest = target.slice(lead.token.length);
           // One destination, one path: a remainder that is neither empty nor a
           // line span / fragment / query is not the path's tail. Resolve the
@@ -452,6 +495,8 @@ function citations(source, options) {
           // pointing at `src/a.ts` with `+backup.ts` dropped without a word.
           if (LINK_REMAINDER.test(rest)) record("link", lead.token, offset, inFence, rest);
           else record("link", target, offset, inFence, "");
+        } else {
+          recordUnparsed(target, offset, inFence);
         }
       }
       cursor = paren + 1;
@@ -489,57 +534,12 @@ function citations(source, options) {
   return { references, edges, counters };
 }
 
-/**
- * Scan many documents in one pass: `docs` is `[{ id, source }]`, and the result
- * carries the edges plus the totals a caller must report rather than drop.
- *
- * @param {Array<{ id: string, source: string }>} docs
- * @returns {{ edges: Array<object>, counters: { docs: number, references: number, resolved: number, unresolved: number, ambiguous: number, selfCitations: number, fenced: number, backticked: number, link: number, bare: number, angleBracketed: number } }}
- */
-function scanDocuments(docs) {
-  const list = Array.isArray(docs) ? docs : [];
-  const index = indexOf(list.map((doc) => (doc && doc.id) || ""));
-  const counters = {
-    docs: 0,
-    references: 0,
-    resolved: 0,
-    unresolved: 0,
-    ambiguous: 0,
-    selfCitations: 0,
-    fenced: 0,
-    backticked: 0,
-    link: 0,
-    bare: 0,
-    angleBracketed: 0,
-    longLines: 0,
-  };
-  const edges = [];
-  for (const doc of list) {
-    if (!doc || typeof doc.id !== "string" || !doc.id) continue;
-    counters.docs += 1;
-    const found = citations(doc.source, { from: doc.id, index });
-    for (const key of Object.keys(counters)) {
-      if (key === "docs") continue;
-      counters[key] += found.counters[key] || 0;
-    }
-    for (const edge of found.edges) edges.push(edge);
-  }
-  edges.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
-  return { edges, counters };
-}
-
 module.exports = {
-  EDGE_KIND,
   KIND_WEIGHT,
   FENCE_FACTOR,
-  CITE_EXTENSIONS,
   confidenceFor,
   weightOf,
-  extensionOf,
-  splitSuffix,
   indexOf,
   resolve,
   citations,
-  scanTokens,
-  scanDocuments,
 };

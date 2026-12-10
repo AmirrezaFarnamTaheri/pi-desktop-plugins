@@ -29,6 +29,8 @@
  *   it through pi.ui.revealView.
  */
 
+const fs = require("node:fs");
+const nodePath = require("node:path");
 const {
   LOG_FORMAT,
   runGit,
@@ -139,14 +141,42 @@ function viewLabel(view, locale) {
 /** Where a command asked the panel to land; consumed by the panel via git.state. */
 let panelState = null;
 
+/**
+ * Test seam: awaited between the stash guard and the mutation so a test can
+ * prove a concurrent `git stash push` is caught instead of waited out. Never
+ * set outside tests, and it cannot change what is inspected — only what the
+ * repository looks like when the guard's answer is re-checked.
+ */
+let stashRaceHook = null;
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-function fail(code, message) {
+/**
+ * An error the renderer shows as-is. `details` carries the machine-readable
+ * half (offending paths, the sha that moved) so a caller or a test never has to
+ * parse the prose.
+ */
+function fail(code, message, details) {
   const error = new Error(message);
   error.code = code;
+  if (details) error.details = details;
   return error;
+}
+
+/**
+ * `git status -b` prints the branch slot as raw porcelain text: "master",
+ * "HEAD (no branch)" when detached, and "No commits yet on master" in an empty
+ * repository (both would otherwise land in the branch chip verbatim).
+ */
+function normalizeStatusBranch(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return { branch: null, detached: false };
+  if (value === "HEAD (no branch)") return { branch: null, detached: true };
+  const unborn = value.match(/^No commits yet on (.+)$/);
+  if (unborn) return { branch: unborn[1].trim() || null, detached: false };
+  return { branch: value, detached: false };
 }
 
 function clampInt(value, min, max, fallback) {
@@ -203,7 +233,10 @@ function requireBranchName(value) {
  * Resolved root/prefix per workspace path. `git rev-parse` is one process
  * spawn, and the renderer polls git.state every second, so the answer is
  * reused for REPO_CONTEXT_TTL_MS and re-resolved after unload, after an
- * explicit invalidateRepoContext(), or when the rev-parse itself fails.
+ * explicit invalidateRepoContext(). A failed inspection is cached for the same
+ * miss window instead of being dropped: the renderer polls git.state every
+ * second, and an uncached failure would spawn one doomed `git rev-parse` per
+ * second for as long as the workspace stays broken.
  *
  * Mutations pass { fresh: true }: within the TTL a cached answer can still name
  * the parent repository after `git init` created a repository inside the project
@@ -226,15 +259,19 @@ async function resolveWorkspaceRepo(workspacePath, options = {}) {
   const cached = repoContextCache.get(key);
   if (cached && options.fresh !== true) {
     const ttl = cached.root ? REPO_CONTEXT_TTL_MS : REPO_CONTEXT_MISS_TTL_MS;
-    if (Date.now() - cached.at < ttl) return cached;
+    if (Date.now() - cached.at < ttl) {
+      if (cached.error) throw fail("INTERNAL", cached.error);
+      return cached;
+    }
   }
   let context;
   try {
     repoContextStats.resolves += 1;
     context = await resolveRepoContext(workspacePath);
   } catch (error) {
-    repoContextCache.delete(key);
-    throw fail("INTERNAL", `Failed to inspect git repository at ${workspacePath}: ${error.message}`);
+    const message = `Failed to inspect git repository at ${workspacePath}: ${error.message}`;
+    repoContextCache.set(key, { root: null, prefix: "", at: Date.now(), error: message });
+    throw fail("INTERNAL", message);
   }
   const entry = {
     root: context ? context.root : null,
@@ -336,18 +373,42 @@ async function stagedOutsideProject(root, prefix) {
 /**
  * Files a stash would write back into the worktree that sit outside the open
  * project. `--include-untracked` is NUL-delimited so names git would otherwise
- * quote survive; git older than 2.28 lacks the flag, so it is retried without.
+ * quote survive. git older than 2.32 lacks the flag; there the untracked half of
+ * the stash lives in its third parent, so the fallback unions
+ * `ls-tree -r --name-only <stash>^3` instead of silently dropping it. `run` is
+ * injectable so a test can exercise the fallback on a modern git.
  */
-async function stashPathsOutsideProject(root, ref, prefix) {
+async function stashPathsOutsideProject(root, ref, prefix, run = runGit) {
   if (!prefix) return [];
   let output;
+  let fallback = false;
   try {
-    output = await runGit(root, ["stash", "show", "--name-only", "-z", "--include-untracked", ref]);
+    output = await run(root, ["stash", "show", "--name-only", "-z", "--include-untracked", ref]);
   } catch {
-    output = await runGit(root, ["stash", "show", "--name-only", "-z", ref]);
+    fallback = true;
+    output = await run(root, ["stash", "show", "--name-only", "-z", ref]);
   }
   const paths = String(output || "").split("\0").filter(Boolean);
+  if (fallback) {
+    console.warn(
+      `[pi.gitlens] git stash show --include-untracked is unsupported; unioning the untracked tree of ${ref}`,
+    );
+    // `<ref>^3` only exists when the stash was pushed with --include-untracked.
+    const untracked = await run(root, ["ls-tree", "-r", "--name-only", "-z", `${ref}^3`]).catch(() => "");
+    paths.push(...String(untracked || "").split("\0").filter(Boolean));
+  }
   return [...new Set(paths.filter((item) => !isInsidePrefix(item, prefix)))].sort();
+}
+
+/**
+ * The sha a positional stash row points at *right now*. `stash@{n}` is a
+ * position, so this is re-read immediately before the mutation and compared
+ * with the sha the guard inspected: a `git stash push` in another terminal
+ * between the check and the action renumbers every row, and without this the
+ * pop/drop would hit a stash that was never inspected.
+ */
+async function resolveStashRefSha(root, ref) {
+  return String(await runGit(root, ["rev-parse", "--verify", `${ref}^{commit}`])).trim().toLowerCase();
 }
 
 /**
@@ -397,12 +458,14 @@ async function toolStatus(args) {
   const scope = projectPathspec(prefix, rel);
   if (scope) gitArgs.push("--", ...scope);
   const status = parseStatusPorcelain(await runGit(root, gitArgs));
+  const { branch, detached } = normalizeStatusBranch(status.branch);
   return {
     ok: true,
     repo: root,
     project: prefix || null,
     workspace: workspace.path,
-    branch: status.branch,
+    branch,
+    detached,
     upstream: status.upstream,
     ahead: status.ahead,
     behind: status.behind,
@@ -415,17 +478,32 @@ async function toolStatus(args) {
   };
 }
 
+/**
+ * In an empty repository (`git init`, no commit) every revision walk fails with
+ * "your current branch 'master' does not have any commits yet". That is an empty
+ * history, not an error: the Overview must render on the first day of a project.
+ */
+function isEmptyRepositoryError(error) {
+  return /does not have any commits yet/i.test(String(error?.message || ""));
+}
+
 async function toolLog(args) {
   const { root, prefix } = await getRepoContext();
   const count = clampInt(args?.count, 1, 100, 20);
-  const gitArgs = ["log", "--no-color", "-n", String(count)];
+  const gitArgs = ["log", "--no-color", "-z", "-n", String(count)];
   if (args?.query) gitArgs.push("--grep", String(args.query), "-i");
   if (args?.author) gitArgs.push("--author", String(args.author), "-i");
   gitArgs.push(`--format=${LOG_FORMAT}`);
   const rel = args?.path ? requireRepoPath(args.path) : null;
   const scope = projectPathspec(prefix, rel);
   if (scope) gitArgs.push("--", ...scope);
-  const records = parseLogRecords(await runGit(root, gitArgs));
+  let records;
+  try {
+    records = parseLogRecords(await runGit(root, gitArgs));
+  } catch (error) {
+    if (!isEmptyRepositoryError(error)) throw error;
+    records = [];
+  }
   return { ok: true, repo: root, project: prefix || null, count: records.length, requested: count, commits: records };
 }
 
@@ -441,7 +519,7 @@ async function toolShow(args) {
     return gitArgs;
   };
 
-  const metaArgs = ["show", "--no-color", "--no-patch", `--format=${LOG_FORMAT}`, ref];
+  const metaArgs = ["show", "--no-color", "--no-patch", "-z", `--format=${LOG_FORMAT}`, ref];
   const meta = parseLogRecords(await runGit(root, metaArgs))[0] || null;
 
   const nameStatus = parseNameStatus(
@@ -455,6 +533,8 @@ async function toolShow(args) {
     );
     files = mergeCounts(nameStatus, numstat);
   }
+  // A commit touching 50k files must not build 50k rows in the panel.
+  const capped = truncateEntries(files);
 
   let patch = null;
   if (wantPatch) {
@@ -469,8 +549,47 @@ async function toolShow(args) {
     project: prefix || null,
     ref,
     commit: meta,
-    files,
+    files: capped.entries,
+    filesTruncated: capped.truncated,
     patch,
+  };
+}
+
+/** Cap on what the sheet reads for an untracked file. */
+const MAX_UNTRACKED_BYTES = 1_000_000;
+
+/**
+ * Read the head of an untracked file so the Changes view can show it. `git diff
+ * HEAD -- <path>` returns nothing for a file git never tracked, which is why the
+ * sheet used to open on "—". The read is confined to the real path: the file is
+ * resolved through realpath and must still sit inside the open project, so a
+ * symlink in the worktree cannot read a file outside it.
+ */
+function readUntrackedFile(root, prefix, rel) {
+  const realRoot = fs.realpathSync.native(root);
+  const realFile = fs.realpathSync.native(nodePath.join(realRoot, rel));
+  const resolved = nodePath.relative(realRoot, realFile).split(nodePath.sep).join("/");
+  if (!resolved || !isSafeRelativePath(resolved) || !isInsidePrefix(resolved, prefix)) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `path must stay inside the open project (${prefix || "repository root"}); got "${rel}"`,
+      { paths: [resolved || rel] },
+    );
+  }
+  const stat = fs.statSync(realFile);
+  if (!stat.isFile()) throw fail("INVALID_ARGUMENT", `not a regular file: ${rel}`);
+  const size = Math.min(stat.size, MAX_UNTRACKED_BYTES);
+  const buffer = Buffer.alloc(size);
+  const handle = fs.openSync(realFile, "r");
+  try {
+    fs.readSync(handle, buffer, 0, size, 0);
+  } finally {
+    fs.closeSync(handle);
+  }
+  return {
+    content: truncateText(buffer.toString("utf8")),
+    binary: buffer.subarray(0, Math.min(size, 8_000)).includes(0),
+    truncated: stat.size > MAX_UNTRACKED_BYTES,
   };
 }
 
@@ -483,6 +602,27 @@ async function toolDiff(args) {
   const wantPatch = args?.patch === true;
   const wantStat = args?.stat !== false;
   const rel = args?.path ? requireRepoPath(args.path) : null;
+
+  if (args?.untracked === true) {
+    const path = resolveProjectPath(prefix, requireRepoPath(args.path));
+    const file = readUntrackedFile(root, prefix, path);
+    return {
+      ok: true,
+      repo: root,
+      project: prefix || null,
+      base,
+      target: null,
+      path,
+      untracked: true,
+      files: [{ status: "?", score: null, path, origPath: null, additions: null, deletions: null }],
+      filesTruncated: false,
+      patch: null,
+      content: file.content,
+      binary: file.binary,
+      contentTruncated: file.truncated,
+    };
+  }
+
   const scope = projectPathspec(prefix, rel);
   const range = target ? [base, target] : [base];
   const pushScope = (gitArgs) => {
@@ -493,12 +633,13 @@ async function toolDiff(args) {
   const nameStatus = parseNameStatus(
     await runGit(root, pushScope(["diff", "--no-color", "--name-status", ...range])),
   );
-  const files = wantStat
+  const all = wantStat
     ? mergeCounts(
       nameStatus,
       parseNumstat(await runGit(root, pushScope(["diff", "--no-color", "--numstat", "-z", ...range]))),
     )
     : nameStatus;
+  const capped = truncateEntries(all);
 
   let patch = null;
   if (wantPatch) {
@@ -513,7 +654,8 @@ async function toolDiff(args) {
     project: prefix || null,
     base,
     target,
-    files,
+    files: capped.entries,
+    filesTruncated: capped.truncated,
     patch,
   };
 }
@@ -551,11 +693,39 @@ async function toolBlame(args) {
   };
 }
 
+/**
+ * `--force` recreates a branch and `-D` deletes it without the merged check, so
+ * both throw commits away. The panel never sends either, which means only a
+ * caller reaching past the UI can: those have to say confirm: true.
+ */
+function requireForceConfirm(force, args, what) {
+  if (!force) return false;
+  if (args?.confirm === true) return true;
+  throw fail(
+    "INVALID_ARGUMENT",
+    `force is refused without an explicit confirm: ${what}. Resend with confirm: true if that is what you mean`,
+    { reason: "force-needs-confirm" },
+  );
+}
+
+/**
+ * Paths a branch switch would touch outside the open project. git refuses only
+ * when a local edit would be overwritten, so a switch from a subdirectory
+ * project silently rewrites clean files elsewhere in the repository; the panel
+ * warns with this list instead.
+ */
+async function switchOutsideProject(root, prefix, name) {
+  if (!prefix) return [];
+  const output = await runGit(root, ["diff", "--name-only", "-z", "--no-renames", "HEAD", name]).catch(() => "");
+  const paths = String(output || "").split("\0").filter(Boolean);
+  return [...new Set(paths.filter((item) => !isInsidePrefix(item, prefix)))].sort();
+}
+
 async function toolBranch(args) {
   const action = String(args?.action || "list");
   // A branch switch/create rewrites the checkout: revalidate the repository it
   // belongs to instead of trusting a cached root that may be a parent repo.
-  const { root } = await getRepoContext({ fresh: action !== "list" });
+  const { root, prefix } = await getRepoContext({ fresh: action !== "list" });
 
   async function branchList() {
     const currentRaw = await runGit(root, ["symbolic-ref", "--short", "HEAD"]).catch(() => "");
@@ -577,8 +747,9 @@ async function toolBranch(args) {
     case "create": {
       const name = requireBranchName(args?.name);
       const startPoint = args?.startPoint ? requireRef(args.startPoint, "startPoint") : null;
+      const force = requireForceConfirm(args?.force === true, args, `recreate branch ${name}`);
       const gitArgs = ["branch"];
-      if (args?.force === true) gitArgs.push("--force");
+      if (force) gitArgs.push("--force");
       gitArgs.push(name);
       if (startPoint) gitArgs.push(startPoint);
       await runGit(root, gitArgs);
@@ -587,13 +758,26 @@ async function toolBranch(args) {
     }
     case "switch": {
       const name = requireBranchName(args?.name);
+      // Reported before the switch happens: after it, the paths git rewrote
+      // outside the open project are no longer visible in a diff.
+      const outsideProject = await switchOutsideProject(root, prefix, name);
       await runGit(root, ["switch", name]);
       const { branches, current } = await branchList();
-      return { ok: true, repo: root, action, branch: name, current, message: `Switched to branch ${name}`, branches };
+      return {
+        ok: true,
+        repo: root,
+        action,
+        branch: name,
+        current,
+        outsideProject,
+        message: `Switched to branch ${name}`,
+        branches,
+      };
     }
     case "delete": {
       const name = requireBranchName(args?.name);
-      const gitArgs = ["branch", args?.force === true ? "-D" : "-d", name];
+      const force = requireForceConfirm(args?.force === true, args, `delete unmerged branch ${name}`);
+      const gitArgs = ["branch", force ? "-D" : "-d", name];
       await runGit(root, gitArgs);
       const { branches } = await branchList();
       return { ok: true, repo: root, action, branch: name, message: `Deleted branch ${name}`, branches };
@@ -612,6 +796,16 @@ async function toolCommit(args) {
   if (message.length > 5000) throw fail("INVALID_ARGUMENT", "message is too long (max 5000 characters)");
   const amend = args?.amend === true;
   const stage = args?.stage;
+  // `--amend` replaces the outer commit — message, tree and sha — so from a
+  // project that is a repository subdirectory it would rewrite paths the user
+  // never opened. Only offered where the project is the whole repository.
+  if (amend && !isRepoRoot) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `--amend would rewrite the whole commit, including paths outside the open project (${prefix}); open the repository root (${root}) to amend`,
+      { reason: "amend-needs-repo-root" },
+    );
+  }
   // Never write outside the folder the user opened: when the project is a
   // repository subdirectory, staging is limited to that prefix.
   const scope = prefix ? ["--", prefix] : [];
@@ -623,13 +817,18 @@ async function toolCommit(args) {
     throw fail(
       "INVALID_ARGUMENT",
       `the index already holds changes outside the open project (${prefix}): ${alreadyStaged.join(", ")}. Commit or unstage them yourself first — Git Lens only commits ${prefix}`,
+      { paths: alreadyStaged, reason: "index-outside-project" },
     );
   }
-  if (stage === "all" || stage === undefined) {
+  if (stage === "none") {
+    // Commit exactly what the user staged: no `git add` runs at all, so an
+    // unstaged modification stays unstaged and is not swept into the commit.
+  } else if (stage === "all" || stage === undefined) {
     if (!isRepoRoot) {
       throw fail(
         "INVALID_ARGUMENT",
-        `the open project is a subdirectory of the repository (${root}), so staging every change would touch files outside it; use stage: "project" for this folder, stage: "tracked" for tracked files, or an array of ${prefix}-relative paths`,
+        `the open project is a subdirectory of the repository (${root}), so staging every change would touch files outside it; use stage: "project" for this folder, "tracked" for tracked files, "none" to commit only what is already staged, or an array of ${prefix}-relative paths`,
+        { reason: "subdirectory-project" },
       );
     }
     await runGit(root, ["add", "-A"]);
@@ -644,7 +843,11 @@ async function toolCommit(args) {
     const paths = stage.map((item) => resolveProjectPath(prefix, requireRepoPath(item)));
     await runGit(root, ["add", "--", ...paths]);
   } else {
-    throw fail("INVALID_ARGUMENT", 'stage must be "all", "project", "tracked" or an array of paths');
+    throw fail(
+      "INVALID_ARGUMENT",
+      'stage must be "all", "project", "tracked", "none" or an array of paths',
+      { reason: "unknown-stage" },
+    );
   }
 
   const commitArgs = ["commit"];
@@ -701,15 +904,41 @@ async function toolStash(args) {
     case "pop":
     case "drop": {
       const target = await resolveStashTarget(root, args);
+      const inspectedSha = String(target.entry.sha || "").toLowerCase();
       // A pop restores whatever the stash holds: refuse one that would write
       // paths outside the folder the user opened, and refuse to drop it too —
       // discarding those changes is just as much a change to state outside the
-      // project. `git stash <action> <sha>` in a terminal is the way out.
+      // project.
       const escaping = await stashPathsOutsideProject(root, target.entry.ref, prefix);
       if (escaping.length) {
+        // The instruction has to be one git actually accepts: `git stash pop
+        // <sha>` is rejected ("is not a stash reference") while `stash@{n}` and
+        // `git stash show -p <sha>` both work.
         throw fail(
           "INVALID_ARGUMENT",
-          `${action} ${target.entry.ref} would restore files outside the open project (${prefix}): ${escaping.join(", ")}. Run \`git stash ${action} ${target.entry.sha}\` in a terminal to handle it there`,
+          `${action} ${target.entry.ref} would ${action === "pop" ? "restore" : "destroy"} files outside the open project (${prefix}): ${escaping.join(", ")}. Inspect it with \`git stash show -p ${target.entry.sha}\`, then run \`git stash ${action} ${target.entry.ref}\` in a terminal to handle it there`,
+          { paths: escaping, reason: "stash-outside-project", stashRef: target.entry.ref, sha: target.entry.sha },
+        );
+      }
+      if (!inspectedSha) {
+        throw fail(
+          "INVALID_ARGUMENT",
+          `${target.entry.ref} carries no stash commit id, so it cannot be re-identified before ${action}; refresh the stash list and retry`,
+          { reason: "stash-unidentified", stashRef: target.entry.ref },
+        );
+      }
+      // Guard-then-act, closed: everything above addressed `stash@{n}`, which is
+      // only a position. A `git stash push` in another terminal between the
+      // guard and this line renumbers the list, and the mutation would then hit
+      // a stash that was never inspected. Re-resolve the position in the same
+      // beat and require the sha the guard saw.
+      await stashRaceHook?.({ root, ref: target.entry.ref, sha: inspectedSha });
+      const liveSha = await resolveStashRefSha(root, target.entry.ref).catch(() => "");
+      if (liveSha !== inspectedSha) {
+        throw fail(
+          "INVALID_ARGUMENT",
+          `${target.entry.ref} now points at ${liveSha || "nothing"}, but ${inspectedSha.slice(0, 7)} was inspected; the stash list changed while ${action} was being prepared. Refresh the stash list and retry`,
+          { reason: "stash-moved", ref: target.entry.ref, expectedSha: inspectedSha, actualSha: liveSha },
         );
       }
       await runGit(root, ["stash", action, target.entry.ref]);
@@ -923,6 +1152,11 @@ module.exports = {
     stagedOutsideProject,
     stashPathsOutsideProject,
     resolveStashTarget,
+    resolveStashRefSha,
+    normalizeStatusBranch,
+    switchOutsideProject,
+    readUntrackedFile,
+    truncateEntries,
     requireRepoPath,
     invalidateRepoContext,
     repoContextStats,
@@ -930,5 +1164,10 @@ module.exports = {
     REPO_CONTEXT_TTL_MS,
     REPO_CONTEXT_MISS_TTL_MS,
     MAX_REPO_PATH_CHARS,
+    MAX_TOOL_ENTRIES,
+    /** Arm the guard-vs-action seam; pass null to disarm. */
+    setStashRaceHook(hook) {
+      stashRaceHook = typeof hook === "function" ? hook : null;
+    },
   },
 };

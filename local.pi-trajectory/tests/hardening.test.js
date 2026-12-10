@@ -124,20 +124,28 @@ function workbenchSession() {
     },
   };
 }
-/** Count whole-file reads (`fs.readFileSync`) performed by `run`. */
-function countFullReads(run) {
-  const original = fs.readFileSync;
-  let calls = 0;
-  fs.readFileSync = function patched(...args) {
-    calls += 1;
-    return original.apply(this, args);
+/**
+ * Record the file offsets `fs.readSync` was asked for while `run` executes.
+ *
+ * The reader opens the file with `openSync` and reads with `readSync`, so the
+ * old patch on `fs.readFileSync` never observed a single call: both
+ * "reads === 0" assertions below were vacuous. Offsets make the assertion
+ * meaningful — a read at 0 is a whole-file read, and the incremental reader
+ * may only ask for the bytes appended since the previous snapshot.
+ */
+function recordReadOffsets(run) {
+  const original = fs.readSync;
+  const offsets = [];
+  fs.readSync = function patched(fd, buffer, offset, length, position) {
+    offsets.push(position);
+    return original.call(this, fd, buffer, offset, length, position);
   };
   try {
     run();
   } finally {
-    fs.readFileSync = original;
+    fs.readSync = original;
   }
-  return calls;
+  return offsets;
 }
 
 describe("local.pi-trajectory hardening", () => {
@@ -253,12 +261,12 @@ describe("local.pi-trajectory hardening", () => {
     withHome(home, () => {
       const first = jsonl.readSessionDetails("s-warm");
       assert.equal(first.order.length, 2);
-      const reads = countFullReads(() => {
+      const offsets = recordReadOffsets(() => {
         const second = jsonl.readSessionDetails("s-warm");
         assert.equal(second, first, "an unchanged file must reuse the cached projection");
         assert.equal(second.order.length, 2);
       });
-      assert.equal(reads, 0, "an unchanged file must not be read again");
+      assert.deepEqual(offsets, [], "an unchanged file must not be read again");
     });
   });
 
@@ -268,14 +276,33 @@ describe("local.pi-trajectory hardening", () => {
     fs.writeFileSync(file, jsonlLine(entry("m1", T0)) + jsonlLine(entry("m2", T0 + 10)));
     withHome(home, () => {
       assert.equal(jsonl.readSessionDetails("s-append").order.length, 2);
+      const previousSize = fs.statSync(file).size;
       fs.appendFileSync(file, jsonlLine(entry("m3", T0 + 20)));
       let details;
-      const reads = countFullReads(() => {
+      const offsets = recordReadOffsets(() => {
         details = jsonl.readSessionDetails("s-append");
       });
       assert.equal(details.order.length, 3);
       assert.ok(details.byId.has("m3"));
-      assert.equal(reads, 0, "an append must not trigger a whole-file re-read");
+      assert.deepEqual(
+        offsets,
+        [previousSize],
+        "an append must read exactly the bytes appended since the previous snapshot",
+      );
+    });
+  });
+
+  it("observes the reads the reader really performs", () => {
+    // Guards the two assertions above: they were vacuous while the file was
+    // read with openSync/readSync, because only fs.readFileSync was patched.
+    const home = makeHome();
+    const file = path.join(home.sessions, "s-cold.jsonl");
+    fs.writeFileSync(file, jsonlLine(entry("m1", T0)) + jsonlLine(entry("m2", T0 + 10)));
+    withHome(home, () => {
+      const offsets = recordReadOffsets(() => {
+        assert.equal(jsonl.readSessionDetails("s-cold").order.length, 2);
+      });
+      assert.deepEqual(offsets, [0], "a cold read starts at offset 0 and has to be observable");
     });
   });
 

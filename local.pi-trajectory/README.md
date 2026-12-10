@@ -18,7 +18,7 @@
 两条路并用，互相补足：
 
 1. **宿主 API**（`pi.session.list/get/listMessages`、`pi.usage.listTurns`）——权威的消息序列、归属关系与逐轮 token 计数。
-2. **会话日志**（宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`）。日志有两种形态，按运行时选：workbench 宿主把它放在内存里（`pi.session.getLog` / `.getLogStamp`），原生宿主只写 `~/.pi-desktop/sessions/*.jsonl`（`lib/jsonl.js`，只读，增量读取）。
+2. **会话日志**（宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`）。日志有两种形态，按运行时选：workbench 宿主把它放在内存里（`pi.session.getLog` / `.getLogStamp`），原生宿主只写 `<数据目录>/sessions/<会话 id>.jsonl`（`lib/jsonl.js`，数据目录来自 `pi.plugin.getDataPath()`，未应答时回落到 `~/.pi-desktop/sessions`；只读，增量读取）。
 
 任一侧缺失都能工作：日志读不到时自动退回宿主 API，并在面板上说明。
 
@@ -58,7 +58,8 @@
 
 | 通道（视图 → `onPanelInvoke`） | 载荷 | 返回 |
 | --- | --- | --- |
-| `traj.snapshot` | `{ sessionId }` | 完整投影：`header` / `records` / `turns` / `totals` / `notes` / `stamp` / `truncated` / `pageSize`；未知或已删除的会话以 `NOT_FOUND` 拒绝 |
+| `traj.snapshot` | `{ sessionId }` | 投影：`header` / `records`（每行只带 `summary`，正文不随快照发送）/ `turns` / `totals` / `notes` / `stamp` / `truncated` / `pageSize`；未知或已删除的会话以 `NOT_FOUND` 拒绝 |
+| `traj.record` | `{ sessionId, recordId }` | 选中记录的完整文本：`content` / `thinking` / `tool.args` / `tool.result` / 生效的 `prompt`（含 `sections`）；每个字段硬上限 20 000 字符，超出以 `*Truncated` 标记 |
 | `traj.stamp` | `{ sessionId }` | `{ sessionId, stamp: { size, mtimeMs } \| null }`——视图读 `result.stamp`，不是 `result.size` |
 
 ### 分页
@@ -82,7 +83,7 @@ pi *只在*一条消息或一次工具调用**完成时**才向 JSONL 追加一�
 | `usage.read` | 逐轮 token 计数 |
 | `fs.read` | 声明读取会话 JSONL 的意图；实际读取走插件进程内的 Node `fs` |
 
-`fs.read` 会让 `PluginCheck` 报 "declared but never calls fs.readText"——这是准确的：宿主 `pi.fs.*` 只接受工作区相对路径，读不到应用数据目录下的会话文件，所以这里用原生 `fs`。路径限制由 `lib/jsonl.js` 自己实现：拒绝 `..` 与路径分隔符，解析后仍必须落在 `<用户目录>/.pi-desktop/sessions/` 内。
+`fs.read` 会让 `PluginCheck` 报 "declared but never calls fs.readText"——这是准确的：宿主 `pi.fs.*` 只接受工作区相对路径，读不到应用数据目录下的会话文件，所以这里用原生 `fs`。路径限制由 `lib/jsonl.js` 自己实现：拒绝 `..` 与路径分隔符，解析后仍必须落在 `<数据目录>/sessions/` 内（`pi.plugin.getDataPath()`，宿主未应答时回落到 `~/.pi-desktop/sessions`）。
 
 只读：不写入任何文件、不控制运行中的 agent、无网络访问。
 
@@ -108,6 +109,7 @@ pi *只在*一条消息或一次工具调用**完成时**才向 JSONL 追加一�
 | --- | --- | --- | --- |
 | `pageSize` | `每页记录数 / Page size` | 每页显示多少条记录（50–500）；分页后时间线只覆盖当前页的时间范围 | 250 |
 | `maxMessages` | `最多读取消息数 / Max messages` | 整个会话最多读取多少条消息（100–10000）；超出会截断并在顶部提示 | 5000 |
+| `autoReveal` | `Auto-open panel / 自动打开面板` | 切换到某个会话时是否自动在右栏打开轨迹面板；关闭后仍可用命令与页签入口 | 开 |
 
 ## 开发
 

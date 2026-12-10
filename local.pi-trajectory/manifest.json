@@ -57,6 +57,13 @@
         "description": "Max messages read per session (100–10000); exceeding it truncates and shows a note at the top.",
         "type": "number",
         "default": 5000
+      },
+      {
+        "key": "autoReveal",
+        "title": "Auto-open panel / 自动打开面板",
+        "description": "Open the trajectory panel when you switch to a conversation. Default on.",
+        "type": "boolean",
+        "default": true
       }
     ]
   },

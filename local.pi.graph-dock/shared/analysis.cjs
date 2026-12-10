@@ -352,7 +352,7 @@ function cycles(nodes, edges, options) {
  * member's level is always greater than it; an empty graph gives `maxLevel: 0`
  * rather than throwing.
  */
-function levels(graph) {
+function levels(graph, options) {
   const ids = codeIds(graph && graph.nodes);
   const present = new Set(ids);
   const dependents = new Map(ids.map((id) => [id, []]));
@@ -414,7 +414,15 @@ function levels(graph) {
   const parked = acyclicMax + 1;
   for (const id of residual) values.set(id, parked);
 
-  const cycleMembers = cycles(graph?.nodes, graph?.edges, { limit: Math.max(1, ids.length) }).components.flat().sort();
+  // The Tarjan pass is the expensive half of this function and the caller has
+  // usually just run `cycles()` for the same graph. When that pass is supplied it
+  // is reused instead of recomputed; otherwise this computes its own, exactly as
+  // before.
+  const supplied = options && typeof options === "object" ? options.cycles : null;
+  const cyclePass = supplied && Array.isArray(supplied.components)
+    ? supplied
+    : cycles(graph?.nodes, graph?.edges, { limit: Math.max(1, ids.length) });
+  const cycleMembers = cyclePass.components.flat().sort();
   const cyclic = new Set(cycleMembers);
   return { levels: values, maxLevel: acyclicMax, cycleMembers, blockedByCycles: residual.filter(id => !cyclic.has(id)).sort() };
 }
@@ -444,12 +452,11 @@ function positiveNumber(value, fallback) {
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return n;
 }
-
 module.exports = {
   CONFIDENCE,
   edgeConfidence,
-  isTestNode,
-  isTypeOnly,
+  // `isTestNode`, `isTypeOnly` and `codeIds` are internal filters: no caller
+  // outside this module uses them, so they are not part of the surface.
   godNodes,
   communities,
   cycles,
@@ -457,5 +464,4 @@ module.exports = {
   confidenceSummary,
   isDocumentationNode,
   isDocumentationEdge,
-  codeIds,
 };

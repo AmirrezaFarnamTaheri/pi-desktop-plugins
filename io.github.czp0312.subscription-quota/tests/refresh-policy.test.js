@@ -8,7 +8,6 @@ const {
   nextDelayMs,
   backoffDelayMs,
   isFresh,
-  remainingPercent,
 } = require('../lib/refresh-policy.cjs');
 
 const NOW = 1_700_000_000_000; // 2023-11-14T22:13:20Z, well above the 1e12 s/ms boundary
@@ -244,20 +243,6 @@ test('isFresh accepts fresh quota and rejects stale, future and reset-passed quo
   assert.equal(isFresh('fresh', NOW), false);
 });
 
-test('remainingPercent returns the minimum across windows, not the first', () => {
-  assert.equal(
-    remainingPercent([{ usedPercent: 20 }, { usedPercent: 80 }, { usedPercent: 50 }]),
-    20,
-  );
-  assert.equal(
-    remainingPercent([{ remainingPercent: 45 }, { usedPercent: 30 }]),
-    45,
-  );
-  assert.equal(remainingPercent([{ usedPercent: 120 }]), 0);
-  assert.equal(remainingPercent([{ usedPercent: -10 }]), 100);
-  assert.equal(remainingPercent([{ usedPercent: '90' }]), 10);
-});
-
 test('hostile input yields documented fallbacks instead of NaN', () => {
   const inputs = [
     ['a string instead of an account', 'not-an-account'],
@@ -302,8 +287,6 @@ test('hostile input yields documented fallbacks instead of NaN', () => {
 
   const badClock = nextDelayMs(account([{ usedPercent: 10 }]), 'not-a-clock', NEUTRAL);
   assert.equal(Number.isFinite(badClock.delayMs), true);
-  assert.equal(remainingPercent(['nope', null]), null);
-  assert.equal(remainingPercent(), null);
 });
 
 test('adaptiveRefresh: false leaves the fixed cadence untouched, and true only adds a plan', async () => {

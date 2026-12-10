@@ -6,6 +6,11 @@ persists active HTTP 429 cooldowns and HTTP 503 Retry-After deadlines in
 using the network, even after a plugin reload. Manual refresh does not bypass a
 known deadline. Identical concurrent requests still coalesce in the current
 process.
+The same ledger and `Retry-After` handling now also covers the OAuth token
+endpoint (sign-in and refresh), so a rate-limited refresh is not re-sent on every
+poll; the ledger stores only the request digest, never the refresh token. One
+snapshot reads the ledger once (a single synchronous read) and shares it across
+all of its requests.
 
 The ledger is limited to 1024 active entries and 256 KiB. It records exact-request
 digests, response statuses and retry deadlines; raw credentials, request URLs

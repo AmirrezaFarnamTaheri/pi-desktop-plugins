@@ -28,6 +28,14 @@
   const DAY_MS = 86_400_000;
   /** Model id used when a turn arrives without one. Localized in the panel. */
   const UNKNOWN_MODEL = "unknown";
+  /**
+   * Key grouping every turn whose host record carried no session id. It is the
+   * empty string on purpose: that is what `normalizeTurn` produces, and a
+   * fabricated per-turn id would turn one anonymous session into hundreds.
+   */
+  const SESSION_NONE = "";
+  /** Published label for that group; it is a label, not an id. */
+  const UNKNOWN_SESSION = "unknown";
   /** Sessions ranked in the panel; the cube keeps the top 8 by headline. */
   const TOP_SESSIONS = 8;
   /** Donut slices drawn before everything else collapses into "other". */
@@ -257,43 +265,76 @@
       models: [],
       topSessions: [],
       diagnostics: { cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
-      depth: { firstEndedAt: 0, lastEndedAt: 0, activeDays: 0 },
+      depth: { firstEndedAt: 0, lastEndedAt: 0, activeDays: 0, droppedTurns: 0, duplicateTurns: 0 },
     };
   }
 
+  /**
+   * A cube is usable when the panel can render every part of it: the daily
+   * series, the per-model series (the range filter calls `.filter` on both) and
+   * the session list. A cube that fails this check is shown as "no data" rather
+   * than throwing on the first paint.
+   */
   function isCube(value) {
     return Boolean(
       value &&
         typeof value === "object" &&
         Number(value.schemaVersion) === SCHEMA_VERSION &&
         Array.isArray(value.daily) &&
+        Array.isArray(value.dailyByModel) &&
         Array.isArray(value.models) &&
+        Array.isArray(value.topSessions) &&
         value.cards &&
-        typeof value.cards.totalTokens === "number",
+        Number.isFinite(Number(value.cards.totalTokens)),
     );
   }
 
   /**
-   * Aggregate normalized turns into the published cube.
-   *
-   * @param turns raw turn objects from the host's listTurns (deduped already,
-   *   but a second belt-and-braces dedupe by turnId happens here)
-   * @param nowMs injected clock so "today" and the streaks are testable
+   * Model identity for the donut and the trend. The provider is part of the
+   * key: two providers can serve a model with the same id, and merging them
+   * showed one slice where the user pays for two accounts.
    */
-  function aggregateCube(turns, nowMs) {
+  function modelKeyOf(turn) {
+    const modelId = turn.modelId || UNKNOWN_MODEL;
+    return turn.providerId ? `${turn.providerId}/${modelId}` : modelId;
+  }
+
+  /**
+   * Incremental aggregator. `add()` takes one *already normalised* turn and
+   * `finish()` folds the accumulated maps into the published cube.
+   *
+   * The plugin process walks the history window by window and has to yield in
+   * between, so it cannot aggregate once at the end; feeding the accumulator as
+   * each window lands keeps the numbers identical to the one-shot form below
+   * while letting the process breathe. There is exactly one aggregation path,
+   * and therefore exactly one normalisation pass per turn.
+   */
+  function createAccumulator(nowMs) {
     const cube = emptyCube(nowMs);
-    const rows = (Array.isArray(turns) ? turns : []).map(normalizeTurn);
     const seen = new Set();
 
     const dailyMap = new Map(); // date -> { tokens, turns }
-    const dailyModelMap = new Map(); // date -> Map(modelId -> tokens)
-    const modelMap = new Map(); // modelId -> tokens
-    const sessions = new Map(); // sessionId -> aggregate
+    const dailyModelMap = new Map(); // date -> Map(modelKey -> tokens)
+    const modelMap = new Map(); // modelKey -> tokens
+    const sessions = new Map(); // sessionKey -> aggregate
 
-    for (const turn of rows) {
-      if (seen.has(turn.turnId)) continue;
+    /** @returns {boolean} whether the turn was counted. */
+    function add(turn) {
+      if (!turn || typeof turn !== "object") {
+        cube.depth.droppedTurns += 1;
+        return false;
+      }
+      if (seen.has(turn.turnId)) {
+        cube.depth.duplicateTurns += 1;
+        return false;
+      }
       seen.add(turn.turnId);
-      if (turn.endedAt <= 0) continue;
+      if (!(turn.endedAt > 0)) {
+        // Reported, not swallowed: the panel states how many turns it could
+        // not place on a day instead of quietly counting fewer turns.
+        cube.depth.droppedTurns += 1;
+        return false;
+      }
 
       const headline = headlineOf(turn);
       cube.cards.turnCount += 1;
@@ -312,13 +353,15 @@
       day.turns += 1;
       dailyMap.set(date, day);
 
-      const modelId = turn.modelId || UNKNOWN_MODEL;
-      modelMap.set(modelId, addCount(modelMap.get(modelId) || 0, headline));
+      const modelKey = modelKeyOf(turn);
+      modelMap.set(modelKey, addCount(modelMap.get(modelKey) || 0, headline));
       const byModel = dailyModelMap.get(date) || new Map();
-      byModel.set(modelId, addCount(byModel.get(modelId) || 0, headline));
+      byModel.set(modelKey, addCount(byModel.get(modelKey) || 0, headline));
       dailyModelMap.set(date, byModel);
 
-      const sessionKey = turn.sessionId || `turn:${turn.turnId}`;
+      // One group for every turn the host left unidentified; a per-turn key
+      // would report one "session" per anonymous turn.
+      const sessionKey = turn.sessionId || SESSION_NONE;
       const session = sessions.get(sessionKey) || {
         sessionId: sessionKey,
         sessionTitle: turn.sessionTitle,
@@ -331,63 +374,94 @@
       if (!session.sessionTitle && turn.sessionTitle) session.sessionTitle = turn.sessionTitle;
       if (turn.endedAt > session.lastEndedAt) session.lastEndedAt = turn.endedAt;
       sessions.set(sessionKey, session);
+      return true;
     }
 
-    cube.cards.sessionCount = sessions.size;
-    cube.depth.activeDays = dailyMap.size;
+    function finish() {
+      cube.cards.sessionCount = sessions.size;
+      // Aligned with the streak rule: a day is "active" when its headline is
+      // above zero, not merely when a turn happened to end on it.
+      cube.depth.activeDays = [...dailyMap.values()].filter((day) => count(day.tokens) > 0).length;
 
-    // Daily series, ascending. Local day keys compare correctly as strings.
-    cube.daily = [...dailyMap.entries()]
-      .map(([date, day]) => ({ date, tokens: day.tokens, turns: day.turns }))
-      .sort((left, right) => (left.date < right.date ? -1 : left.date > right.date ? 1 : 0));
+      // Daily series, ascending. Local day keys compare correctly as strings.
+      cube.daily = [...dailyMap.entries()]
+        .map(([date, day]) => ({ date, tokens: day.tokens, turns: day.turns }))
+        .sort((left, right) => (left.date < right.date ? -1 : left.date > right.date ? 1 : 0));
 
-    cube.dailyByModel = [...dailyModelMap.entries()]
-      .flatMap(([date, byModel]) =>
-        [...byModel.entries()].map(([modelId, tokens]) => ({ date, modelId, tokens })),
-      )
-      .sort((left, right) =>
-        left.date < right.date ? -1 : left.date > right.date ? 1 : left.modelId < right.modelId ? -1 : 1,
+      cube.dailyByModel = [...dailyModelMap.entries()]
+        .flatMap(([date, byModel]) =>
+          [...byModel.entries()].map(([modelId, tokens]) => ({ date, modelId, tokens })),
+        )
+        .sort((left, right) =>
+          left.date < right.date ? -1 : left.date > right.date ? 1 : left.modelId < right.modelId ? -1 : 1,
+        );
+
+      const total = cube.cards.totalTokens;
+      cube.models = [...modelMap.entries()]
+        .map(([modelId, tokens]) => ({
+          modelId,
+          tokens,
+          share: total > 0 ? Math.round((tokens / total) * 1000) / 10 : 0,
+        }))
+        .sort((left, right) => right.tokens - left.tokens);
+
+      const ranked = [...sessions.values()]
+        .sort((left, right) => right.tokens - left.tokens)
+        .slice(0, TOP_SESSIONS);
+      // The unknown-session group has no id to truncate, and an empty prefix
+      // would collide with every other label.
+      const label = sessionLabels(
+        ranked.map((session) => session.sessionId).filter((sessionId) => sessionId !== SESSION_NONE),
       );
+      cube.topSessions = ranked.map((session) => ({
+        sessionId: session.sessionId === SESSION_NONE ? UNKNOWN_SESSION : label(session.sessionId),
+        sessionTitle: session.sessionTitle,
+        tokens: session.tokens,
+        turnCount: session.turnCount,
+        lastEndedAt: session.lastEndedAt,
+      }));
 
-    const total = cube.cards.totalTokens;
-    cube.models = [...modelMap.entries()]
-      .map(([modelId, tokens]) => ({
-        modelId,
-        tokens,
-        share: total > 0 ? Math.round((tokens / total) * 1000) / 10 : 0,
-      }))
-      .sort((left, right) => right.tokens - left.tokens);
+      const peak = cube.daily.reduce(
+        (best, day) => (day.tokens > best.tokens ? { date: day.date, tokens: day.tokens } : best),
+        { date: null, tokens: 0 },
+      );
+      cube.cards.peakDay = peak.tokens > 0 ? peak : null;
 
-    const ranked = [...sessions.values()]
-      .sort((left, right) => right.tokens - left.tokens)
-      .slice(0, TOP_SESSIONS);
-    const label = sessionLabels(ranked.map((session) => session.sessionId));
-    cube.topSessions = ranked.map((session) => ({
-      sessionId: label(session.sessionId),
-      sessionTitle: session.sessionTitle,
-      tokens: session.tokens,
-      turnCount: session.turnCount,
-      lastEndedAt: session.lastEndedAt,
-    }));
+      const streak = streakFromDays(cube.daily, dayKeyFromTimestamp(nowMs));
+      cube.cards.currentStreak = streak.current;
+      cube.cards.longestStreak = streak.longest;
+      cube.cards.streakIncludesToday = streak.includesToday;
 
-    const peak = cube.daily.reduce(
-      (best, day) => (day.tokens > best.tokens ? { date: day.date, tokens: day.tokens } : best),
-      { date: null, tokens: 0 },
-    );
-    cube.cards.peakDay = peak.tokens > 0 ? peak : null;
+      return cube;
+    }
 
-    const streak = streakFromDays(cube.daily, dayKeyFromTimestamp(nowMs));
-    cube.cards.currentStreak = streak.current;
-    cube.cards.longestStreak = streak.longest;
-    cube.cards.streakIncludesToday = streak.includesToday;
-
-    return cube;
+    return { add, finish };
   }
 
+  /**
+   * One-shot form over raw host turns.
+   *
+   * @param turns raw turn objects from the host's listTurns (deduped already,
+   *   but a second belt-and-braces dedupe by turnId happens here)
+   * @param nowMs injected clock so "today" and the streaks are testable
+   * @param options.normalised true when the caller already normalised the
+   *   turns (the plugin walk does), which skips the second pass over the
+   *   whole history
+   */
+  function aggregateCube(turns, nowMs, options) {
+    const normalised = Boolean(options && options.normalised === true);
+    const accumulator = createAccumulator(nowMs);
+    for (const turn of Array.isArray(turns) ? turns : []) {
+      accumulator.add(normalised ? turn : normalizeTurn(turn));
+    }
+    return accumulator.finish();
+  }
   return {
     SCHEMA_VERSION,
     DAY_MS,
     UNKNOWN_MODEL,
+    SESSION_NONE,
+    UNKNOWN_SESSION,
     TOP_SESSIONS,
     TOP_MODELS_DRAWN,
     MAX_COUNT,
@@ -395,6 +469,7 @@
     MAX_TIMESTAMP,
     SESSION_PREFIX,
     aggregateCube,
+    createAccumulator,
     count,
     dayKeyFromDate,
     dayKeyFromTimestamp,

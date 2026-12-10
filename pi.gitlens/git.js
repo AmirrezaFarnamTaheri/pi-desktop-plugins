@@ -13,13 +13,51 @@
  * fixtures without a real repository.
  */
 
-const { runGit, isSafeRelativePath, isSafeRef, parseStatusPorcelain, unquoteGitPath } = require("./git-runner.cjs");
+const {
+  runGit: runGitRaw,
+  isSafeRelativePath,
+  isSafeRef,
+  parseStatusPorcelain,
+  unquoteGitPath,
+} = require("./git-runner.cjs");
 
-/** One record per commit; fields are unit-separated, records are group-separated. */
-const LOG_FORMAT = [
-  "%H", "%h", "%an", "%ae", "%aI", "%cI", "%D", "%s", "%b",
-].join("%x1f") + "%x1e";
+/**
+ * One record per commit: fields are NUL-separated and `git log -z` terminates
+ * each record with NUL too. NUL is the only byte git forbids in a commit
+ * message, ident or ref name, so a commit message containing \x1f or \x1e
+ * (both legal in a message) can no longer shift fields or inject a record.
+ */
+const LOG_FIELDS = 9;
+const LOG_FORMAT = ["%H", "%h", "%an", "%ae", "%aI", "%cI", "%D", "%s", "%b"].join("%x00");
+/** Mirrors git-runner.cjs's execFile cap, used only to label a killed spawn. */
+const DEFAULT_TIMEOUT_MS = 20_000;
 
+/**
+ * Plugin-facing error codes for the two spawn failures a caller can act on.
+ * git-runner.cjs (byte-shared with the other plugins) reports every failure as
+ * GIT_FAILED, so they are re-derived here: a stdout maxBuffer overflow keeps
+ * node's message, while a timeout kill only leaves an empty stderr behind after
+ * the full timeout elapsed.
+ */
+function classifyGitError(error, startedAt, timeoutMs) {
+  if (!error || error.code !== "GIT_FAILED") return error;
+  if (/maxBuffer/i.test(String(error.message || ""))) {
+    error.code = "OUTPUT_TOO_LARGE";
+    return error;
+  }
+  if (!String(error.stderr || "").trim() && Date.now() - startedAt >= timeoutMs - 250) {
+    error.code = "TIMEOUT";
+  }
+  return error;
+}
+
+/** runGit with the timeout/maxBuffer codes above; a plain git failure is unchanged. */
+function runGit(repoRoot, args, opts = {}) {
+  const startedAt = Date.now();
+  return runGitRaw(repoRoot, args, opts).catch((error) => {
+    throw classifyGitError(error, startedAt, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
+  });
+}
 /**
  * Resolve the repository root and the workspace's prefix inside it ("" when
  * the workspace is the root, "src/" when it is a subdirectory) in a single
@@ -107,13 +145,20 @@ function isSafeBranchName(name) {
   return /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name);
 }
 
+/**
+ * Split `git log -z --format=<LOG_FORMAT>` output. Every field is one NUL-
+ * separated token, including an empty `%b`, and each record is followed by the
+ * record NUL, so the stream is a flat list of LOG_FIELDS-token groups (plus the
+ * trailing NUL). A message body may hold newlines and control bytes; it cannot
+ * hold NUL, which is what keeps this framing unambiguous.
+ */
 function parseLogRecords(output) {
+  const tokens = String(output || "").split("\x00");
+  if (tokens.length && tokens[tokens.length - 1] === "") tokens.pop();
   const records = [];
-  const parts = String(output || "").split("\x1e");
-  for (const part of parts) {
-    if (!part) continue;
-    const fields = part.replace(/^\r?\n/, "").split("\x1f");
-    if (fields.length < 9) continue;
+  for (let i = 0; i + LOG_FIELDS <= tokens.length; i += LOG_FIELDS) {
+    const fields = tokens.slice(i, i + LOG_FIELDS);
+    if (!fields[0]) continue;
     records.push({
       sha: fields[0],
       shortSha: fields[1],

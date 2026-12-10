@@ -151,9 +151,14 @@ test('mapped window keys are semantic, so an earlier spec cannot rename a later 
     specs,
   );
   const keyOf = (windows, name) => windows.find((w) => w.key.startsWith(`${name}#`))?.key;
-  assert.equal(keyOf(before, 'primary'), 'primary#0|used=used_percent;period=other');
+  // Only the behaviour matters: a window keeps its key when a sibling window in
+  // an earlier spec appears or disappears. Asserting the literal key format
+  // would freeze an internal representation, not a promise to the panel.
+  const primary = keyOf(before, 'primary');
+  assert.ok(primary, 'a mapped window must carry a key');
+  assert.equal(keyOf(before, 'primary'), keyOf(after, 'primary'));
   assert.equal(keyOf(before, 'secondary'), keyOf(after, 'secondary'));
-  assert.equal(keyOf(after, 'primary'), 'primary#0|used=used_percent;period=other');
+  assert.notEqual(primary, keyOf(before, 'secondary'), 'two paths never share a key');
 
   // Two identical specs are still deduped, as before.
   assert.equal(quota.mappedWindows({ primary: [{ used_percent: 10 }] }, [specs[0], { ...specs[0] }]).length, 1);
@@ -396,4 +401,71 @@ test('the panel snapshot never turns an unknown window into a full bar or "reset
     globalThis.pi = prevPi;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('a remainingField-only spec is not overridden by an incidental used_percent', () => {
+  // The documented Antigravity case: the language server reports both, and the
+  // explicit remaining mapping used to lose to whatever `used_percent` said.
+  const [mapped] = quota.mappedWindows(
+    { limits: [{ used_percent: 20, remainingFraction: 0.1 }] },
+    [{ path: 'limits', remainingField: 'remainingFraction', remainingScale: 1 }],
+  );
+  assert.equal(mapped.usedPercent, 90, '10 % remaining is 90 % used');
+  assert.equal(mapped.remainingPercent, 10);
+
+  // An explicit usedField still wins over the remaining field.
+  const [explicit] = quota.mappedWindows(
+    { limits: [{ used_percent: 20, remainingFraction: 0.1 }] },
+    [{ path: 'limits', usedField: 'used_percent', remainingField: 'remainingFraction', remainingScale: 1 }],
+  );
+  assert.equal(explicit.usedPercent, 20);
+
+  // With neither field named, the old default still applies.
+  const [byDefault] = quota.mappedWindows({ limits: [{ used_percent: 20 }] }, [{ path: 'limits' }]);
+  assert.equal(byDefault.usedPercent, 20);
+});
+
+test('a numeric reset string is an epoch and an implausible deadline is dropped', () => {
+  // 2030-01-01T00:00:00Z, serialised both as epoch seconds and as epoch ms.
+  for (const raw of ['1893456000', '1893456000000', 1893456000, 1893456000000]) {
+    const [mapped] = quota.mappedWindows(
+      { limits: [{ used_percent: 10, reset_at: raw }] },
+      [{ path: 'limits', usedField: 'used_percent', resetField: 'reset_at' }],
+    );
+    assert.equal(mapped.resetsAt, '2030-01-01T00:00:00.000Z', `epoch ${raw} was dropped`);
+  }
+
+  // A small number under the default absolute field name used to become 1970.
+  const [trap] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, reset_at: 600 }] },
+    [{ path: 'limits', usedField: 'used_percent' }],
+  );
+  assert.equal(trap.resetsAt, null, 'a deadline in the past must not be published');
+
+  // The same value on a field that is relative by name still means "10 minutes".
+  const [relative] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, reset_in_seconds: '600' }] },
+    [{ path: 'limits', usedField: 'used_percent', resetField: 'reset_in_seconds' }],
+  );
+  const at = Date.parse(relative.resetsAt);
+  assert.ok(at > Date.now() + 500_000, `expected ~10 minutes out, got ${relative.resetsAt}`);
+
+  // A real ISO deadline is unaffected.
+  const [iso] = quota.mappedWindows(
+    { limits: [{ used_percent: 10, reset_at: '2031-01-01T00:00:00Z' }] },
+    [{ path: 'limits', usedField: 'used_percent', resetField: 'reset_at' }],
+  );
+  assert.equal(iso.resetsAt, '2031-01-01T00:00:00.000Z');
+});
+
+test('num() only accepts numbers and numeric strings', () => {
+  for (const junk of [[], [5], [0], true, false, {}, { valueOf: () => 3 }, () => 1]) {
+    assert.equal(quota.num(junk), null, `${JSON.stringify(junk)} must stay unknown`);
+  }
+  assert.equal(quota.num(0), 0);
+  assert.equal(quota.num(' 0 '), 0);
+  assert.equal(quota.num(false), null, 'a boolean is not a percentage');
+  assert.equal(quota.windowFrom({ period: 'session', usedPercent: [] }), null);
+  assert.equal(quota.windowFrom({ period: 'session', usedPercent: true }), null);
+  assert.equal(quota.windowFrom({ period: 'session', usedPercent: 0 }).usedPercent, 0);
 });

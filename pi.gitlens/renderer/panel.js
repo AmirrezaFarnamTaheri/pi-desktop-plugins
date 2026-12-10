@@ -38,6 +38,7 @@ const STRINGS = {
     stageAll: "Stage all changes",
     commit: "Commit",
     amend: "Amend",
+    stageAllHint: "Checked: stage every change first. Unchecked: commit only what is already staged.",
     committed: "Committed",
     nothingCommitted: "Nothing to commit — the working tree is clean.",
     branchName: "Branch name",
@@ -48,11 +49,15 @@ const STRINGS = {
     deleteBranchConfirm: "Delete branch",
     created: "Created",
     switched: "Switched to",
+    switchTouchedOutside: "Files outside this project changed on that branch:",
+    untrackedFile: "Untracked file — not in any commit yet",
     deleted: "Deleted",
     blamePath: "Repository-relative file path",
     blame: "Blame",
     line: "Line",
     date: "Date",
+    summary: "Summary",
+    lineSource: "Source",
     stash: "Stash",
     stashes: "Stashes",
     stashMessage: "Message (optional)",
@@ -115,6 +120,7 @@ const STRINGS = {
     stageAll: "暂存所有更改",
     commit: "提交",
     amend: "修补提交",
+    stageAllHint: "勾选：先暂存所有更改。不勾选：只提交已暂存的内容。",
     committed: "已提交",
     nothingCommitted: "没有需要提交的内容 — 工作区干净。",
     branchName: "分支名称",
@@ -125,11 +131,15 @@ const STRINGS = {
     deleteBranchConfirm: "删除分支",
     created: "已创建",
     switched: "已切换到",
+    switchTouchedOutside: "该分支改动了本项目之外的文件：",
+    untrackedFile: "未跟踪的文件 — 尚未进入任何提交",
     deleted: "已删除",
     blamePath: "仓库相对文件路径",
     blame: "追溯",
     line: "行号",
     date: "日期",
+    summary: "摘要",
+    lineSource: "源码",
     stash: "贮藏",
     stashes: "贮藏列表",
     stashMessage: "备注（可选）",
@@ -175,7 +185,6 @@ let currentView = "overview";
 let repoRoot = null;
 let repoIsRoot = null;
 let workspace = null;
-let initialPanelState = null;
 let historyCache = null;
 let diffCache = null;
 let blameCache = null;
@@ -246,17 +255,6 @@ function fmtDate(iso) {
   if (Number.isNaN(date.getTime())) return iso;
   const pad = (n) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function fmtCounts(file) {
-  const parts = [];
-  if (typeof file.additions === "number") parts.push(`+${file.additions}`);
-  if (typeof file.deletions === "number") parts.push(`-${file.deletions}`);
-  return parts.join(" ");
-}
-
-function statusLabel(file) {
-  return file.x === "?" && file.y === "?" ? "??" : (file.x + file.y).replace(/ /g, "·");
 }
 
 /* ---- navigation -------------------------------------------------------- */
@@ -348,13 +346,23 @@ function commitRow(commit, onClick) {
   return row;
 }
 
+/** Above this many lines the rest of the patch is one text node, not one div each. */
+const MAX_PATCH_LINE_NODES = 4_000;
+
+/**
+ * Paint a diff. Coloured per-line divs are kept for readability, but only up to
+ * MAX_PATCH_LINE_NODES: a 120k-character patch of one-character lines would
+ * otherwise build tens of thousands of nodes and freeze the panel, so the tail
+ * becomes a single text node with a truncation marker.
+ */
 function renderPatch(container, patch) {
   container.textContent = "";
   if (!patch) return;
   const box = el("div", "patch");
   const pre = el("pre");
   const lines = String(patch).replace(/\n$/, "").split("\n");
-  for (const line of lines) {
+  const shown = lines.slice(0, MAX_PATCH_LINE_NODES);
+  for (const line of shown) {
     const lineNode = el("div");
     let cls = "";
     if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ")) cls = "hunk";
@@ -365,6 +373,24 @@ function renderPatch(container, patch) {
     lineNode.textContent = line;
     pre.appendChild(lineNode);
   }
+  if (lines.length > shown.length) {
+    pre.appendChild(el(
+      "div",
+      "hunk",
+      `… ${lines.length - shown.length} more lines not rendered`,
+    ));
+  }
+  box.appendChild(pre);
+  container.appendChild(box);
+}
+
+/** Show a plain text body (an untracked file) without building per-line nodes. */
+function renderPlainText(container, text, note) {
+  container.textContent = "";
+  if (note) container.appendChild(el("div", "empty", note));
+  const box = el("div", "patch");
+  const pre = el("pre");
+  pre.textContent = String(text ?? "");
   box.appendChild(pre);
   container.appendChild(box);
 }
@@ -465,12 +491,27 @@ async function fillCommitSheet(view, body, commit) {
   }
 }
 
+/**
+ * Open a changed file. An untracked file has no diff against HEAD, which is why
+ * the sheet used to come up empty: git.diff reads the bytes instead when the row
+ * says the file is untracked.
+ */
 function openFileSheet(view, file) {
   pushSheet(view, {
     title: file.path,
     fill: async (body) => {
       try {
-        const result = await bridge("git.diff", { path: file.path, patch: true, stat: false });
+        const payload = { path: file.path, patch: true, stat: false };
+        if (file.untracked) payload.untracked = true;
+        const result = await bridge("git.diff", payload);
+        if (result.untracked) {
+          if (result.binary) {
+            body.appendChild(emptyState(t.untrackedFile));
+            return;
+          }
+          renderPlainText(body, result.content, t.untrackedFile);
+          return;
+        }
         renderPatch(body, result.patch);
         if (!result.patch) body.appendChild(emptyState("—"));
       } catch (error) {
@@ -482,40 +523,60 @@ function openFileSheet(view, file) {
 
 /* ---- view: overview ----------------------------------------------------- */
 
+/**
+ * The Overview is the first screen on a brand-new project, so each section owns
+ * its failure: a read that fails blanks only its own section (the counts row or
+ * the commit list) instead of replacing the whole page with an error.
+ */
 async function renderOverview() {
   const view = $("view-overview");
   closeSheet(view);
   view.textContent = "";
   const listPane = el("div", "list-pane");
-  const status = await bridge("git.status");
-  const log = await bridge("git.log", { count: 10 });
 
-  const stats = [
-    { label: t.staged, value: status.staged.length, cls: "staged" },
-    { label: t.unstaged, value: status.unstaged.length, cls: "unstaged" },
-    { label: t.untracked, value: status.untracked.length, cls: "untracked" },
-    { label: t.conflicts, value: status.conflicts.length, cls: "conflicts" },
-  ];
   const bar = el("div", "counts-bar");
-  for (const item of stats) {
-    const chip = el("button", "count-chip");
-    chip.type = "button";
-    const nClass = `n ${item.cls}${item.value === 0 ? " is-zero" : ""}`;
-    chip.append(el("span", nClass, String(item.value)), el("span", "k", item.label));
-    chip.addEventListener("click", () => activateView("diff"));
-    bar.appendChild(chip);
-  }
   listPane.appendChild(bar);
+  try {
+    const status = await bridge("git.status");
+    const stats = [
+      { label: t.staged, value: status.staged.length, cls: "staged" },
+      { label: t.unstaged, value: status.unstaged.length, cls: "unstaged" },
+      { label: t.untracked, value: status.untracked.length, cls: "untracked" },
+      { label: t.conflicts, value: status.conflicts.length, cls: "conflicts" },
+    ];
+    for (const item of stats) {
+      const chip = el("button", "count-chip");
+      chip.type = "button";
+      const nClass = `n ${item.cls}${item.value === 0 ? " is-zero" : ""}`;
+      chip.append(el("span", nClass, String(item.value)), el("span", "k", item.label));
+      chip.addEventListener("click", () => activateView("diff"));
+      bar.appendChild(chip);
+    }
+  } catch (error) {
+    bar.appendChild(emptyState(error?.message || String(error)));
+  }
 
-  listPane.appendChild(sectionTitle(t.recentCommits, log.commits.length));
-  if (!log.commits.length) {
-    listPane.appendChild(emptyState(t.noCommits));
+  const commitSection = el("div");
+  listPane.appendChild(commitSection);
+  view.appendChild(listPane);
+
+  let commits;
+  try {
+    commits = (await bridge("git.log", { count: 10 })).commits;
+  } catch (error) {
+    // The counts above survive: only the log is unavailable.
+    commitSection.appendChild(sectionTitle(t.recentCommits));
+    commitSection.appendChild(emptyState(error?.message || String(error)));
+    return;
+  }
+  commitSection.appendChild(sectionTitle(t.recentCommits, commits.length));
+  if (!commits.length) {
+    commitSection.appendChild(emptyState(t.noCommits));
   } else {
-    listPane.appendChild(grouped(log.commits.map((commit) => (
+    commitSection.appendChild(grouped(commits.map((commit) => (
       commitRow(commit, () => openCommitSheet(view, commit))
     ))));
   }
-  view.appendChild(listPane);
 }
 
 /* ---- view: history ------------------------------------------------------ */
@@ -573,13 +634,6 @@ async function renderHistory() {
   run();
 }
 
-function openCommitDetail(viewName, sha) {
-  if (viewName === "history") {
-    historyCache = historyCache || {};
-    historyCache.focusSha = sha;
-    activateView("history");
-  }
-}
 
 /* ---- view: changes (diff) ------------------------------------------------ */
 
@@ -621,10 +675,12 @@ async function renderChanges() {
         any = true;
         groups.appendChild(sectionTitle(bucket.title, bucket.entries.length));
         const rows = bucket.entries.map((entry) => {
+          const untracked = entry.x === "?" && entry.y === "?";
           const file = {
             path: entry.path,
             origPath: entry.origPath,
-            status: entry.x === "?" && entry.y === "?" ? "U" : entry.y !== " " ? entry.y : entry.x,
+            untracked,
+            status: untracked ? "U" : entry.y !== " " ? entry.y : entry.x,
           };
           return fileRow(file, () => openFileSheet(view, file));
         });
@@ -653,6 +709,11 @@ function renderCommitBox(listPane) {
 
   const row = el("div", "toolbar");
   const stageLabel = el("label", "", "");
+  // The checkbox means what it says: checked stages every change first, unchecked
+  // commits only what is already in the index (stage: "none" -> plain
+  // `git commit -m`). It used to send "tracked", which still staged and
+  // committed every tracked modification.
+  stageLabel.title = t.stageAllHint;
   const stageCheck = el("input");
   stageCheck.type = "checkbox";
   stageCheck.checked = true;
@@ -660,6 +721,9 @@ function renderCommitBox(listPane) {
   const amendLabel = el("label", "", "");
   const amendCheck = el("input");
   amendCheck.type = "checkbox";
+  // `--amend` rewrites the whole outer commit, so the plugin only offers it
+  // where the open project is the repository root.
+  if (repoIsRoot === false) amendCheck.disabled = true;
   amendLabel.append(amendCheck, el("span", "", ` ${t.amend}`));
   const commitBtn = el("button", "button primary", t.commit);
   row.append(stageLabel, amendLabel, el("div", "spacer"), commitBtn);
@@ -676,7 +740,8 @@ function renderCommitBox(listPane) {
     try {
       const result = await bridge("git.commit", {
         message,
-        stage: stageCheck.checked ? stageMode() : "tracked",
+        // Unchecked means "commit the index as it is", never `git add -u`.
+        stage: stageCheck.checked ? stageMode() : "none",
         amend: amendCheck.checked,
       });
       toast(`${t.committed} ${result.sha} · ${result.subject}`, "ok");
@@ -883,8 +948,14 @@ async function renderBranches() {
           const switchBtn = el("button", "button", t.switchBranch);
           switchBtn.addEventListener("click", async () => {
             try {
-              await bridge("git.branch", { action: "switch", name: branch.name });
+              const result = await bridge("git.branch", { action: "switch", name: branch.name });
               toast(`${t.switched} ${branch.name}`, "ok");
+              // A switch rewrites the worktree wherever the branches differ; if
+              // that includes paths outside the opened project, say so.
+              const outside = (result && result.outsideProject) || [];
+              if (outside.length) {
+                toast(`${t.switchTouchedOutside} ${outside.slice(0, 5).join(", ")}`, "error");
+              }
               run();
             } catch (error) {
               toast(error.message || String(error), "error");
@@ -988,7 +1059,7 @@ async function renderBlame() {
       out.textContent = "";
       const table = el("table", "blame-table");
       const headRow = el("tr");
-      for (const label of [t.line, t.commit, t.author, t.date, t.commit, ""]) {
+      for (const label of [t.line, t.commit, t.author, t.date, t.summary, t.lineSource]) {
         headRow.appendChild(el("th", "", label));
       }
       table.appendChild(headRow);

@@ -33,21 +33,122 @@ function normalizeExt(ext) {
   return String(ext || "").replace(/^\./, "").toLowerCase();
 }
 
-/** Strip strings and comments so brace counting is not fooled by them. */
-function stripNoise(line) {
-  return line
-    .replace(/\/\/.*$/, "")
-    .replace(/\/\*.*?\*\//g, "")
-    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
-    .replace(/'(?:[^'\\]|\\.)*'/g, "''")
-    .replace(/`(?:[^`\\]|\\.)*`/g, "``");
+/**
+ * The interior of comments, strings, template literals and regex literals
+ * replaced by spaces — newlines and offsets kept exactly.
+ *
+ * Brace counting must not see the `}` inside `/[}]/` or the `{` inside a
+ * template, and a line-local strip cannot know that a template or a block
+ * comment spans lines. Masking the whole source once keeps every offset, and so
+ * every line index, where it was; a body is then measured against code only.
+ */
+const REGEX_PRECEDERS = new Set([..."(,=:[!&|?{};+-*/%<>~^"]);
+const REGEX_KEYWORDS = new Set([
+  "return", "typeof", "case", "in", "of", "do", "else", "yield", "await",
+  "void", "delete", "instanceof", "new", "throw",
+]);
+/** Index just past the closing quote, or the end of an unterminated literal. */
+function quoteEnd(text, start, quote) {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === quote) return i + 1;
+    // A quoted string cannot span lines; a template can.
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) return i;
+    i += 1;
+  }
+  return text.length;
 }
 
+/**
+ * Index just past the closing slash of a regex literal, or 0 when this `\/` is
+ * division. A regex cannot span a line, and a `;` or `,` outside a character
+ * class means the `/` was an operator — the same guard a real tokenizer uses to
+ * tell `a / b` from `/[}]/`.
+ */
+function regexEnd(text, start) {
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return 0;
+    if (ch === "\\") { i += 1; continue; }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) return i + 1;
+    else if (!inClass && (ch === ";" || ch === ",")) return 0;
+  }
+  return 0;
+}
+
+function regexCanStart(previous, lastWord) {
+  if (!previous) return true;
+  if (REGEX_PRECEDERS.has(previous)) return true;
+  return Boolean(lastWord) && REGEX_KEYWORDS.has(lastWord);
+}
+
+function maskSource(source) {
+  const text = String(source ?? "");
+  const out = text.split("");
+  const length = text.length;
+  const blank = (from, to) => {
+    for (let i = Math.max(0, from); i < Math.min(length, to); i += 1) {
+      if (out[i] !== "\n" && out[i] !== "\r") out[i] = " ";
+    }
+  };
+  let i = 0;
+  let previous = "";
+  let word = "";
+  let lastWord = "";
+  while (i < length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "/" && next === "/") {
+      const end = text.indexOf("\n", i);
+      const stop = end < 0 ? length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      blank(i, end < 0 ? length : end);
+      i = end < 0 ? length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const stop = quoteEnd(text, i, ch);
+      blank(i + 1, stop - 1);
+      i = stop;
+      previous = ch;
+      word = "";
+      continue;
+    }
+    if (ch === "/" && regexCanStart(previous, lastWord)) {
+      const stop = regexEnd(text, i);
+      if (stop > 0) {
+        blank(i + 1, stop - 1);
+        i = stop;
+        previous = "/";
+        word = "";
+        continue;
+      }
+    }
+    if (/[\w$]/.test(ch)) word += ch;
+    else if (word) {
+      lastWord = word;
+      word = "";
+    }
+    if (!/\s/.test(ch)) previous = ch;
+    i += 1;
+  }
+  return out.join("");
+}
 /** Index of the line that closes the block opened on `startLine`. */
-function braceBlockEnd(lines, startLine) {
+function braceBlockEnd(masked, startLine) {
   let depth = 0;
   let opened = false;
-  const first = stripNoise(lines[startLine] || "");
+  const first = masked[startLine] || "";
   // Begin after the declaration's own parameter list. `lastIndexOf(")")` is wrong:
   // in `function run() { initialize();` it finds the call's paren, so the scan starts
   // inside the body and misses the brace — and the body then reports no calls at all.
@@ -68,8 +169,8 @@ function braceBlockEnd(lines, startLine) {
   const tail = first.slice(start);
   // An arrow with an expression body owns only its own line.
   if (tail.includes("=>") && !tail.includes("{")) return startLine + 1;
-  for (let i = startLine; i < lines.length; i += 1) {
-    const text = i === startLine ? tail : stripNoise(lines[i]);
+  for (let i = startLine; i < masked.length; i += 1) {
+    const text = i === startLine ? tail : masked[i];
     for (const char of text) {
       if (char === "{") {
         depth += 1;
@@ -81,7 +182,7 @@ function braceBlockEnd(lines, startLine) {
     }
     if (!opened && i > startLine + 2) return startLine + 1;
   }
-  return Math.min(lines.length, startLine + 1);
+  return Math.min(masked.length, startLine + 1);
 }
 
 /** Index of the last line belonging to a Python block defined at `startLine`. */
@@ -232,44 +333,146 @@ function scanRust(lines, push) {
   }
 }
 
+/** The masked source, split into lines that line up with the raw source. */
+function maskLines(source) {
+  return maskSource(source).split(/\r?\n/);
+}
+
 /**
- * Names in an `export { … }` list mark declarations that were written privately.
- * The list may span lines, so the match is made across the whole source rather
- * than per line; `export { helper as runHelper }` exports `helper` *and*
- * `runHelper`, which is the only name any other file can see.
+ * Names a module makes visible to another file — ESM `export { … }` lists *and*
+ * CommonJS `module.exports` assignments.
  *
- * Returns the alias map (`runHelper → helper`), so a call made through the alias
- * can be resolved back to the declaration that holds the body.
+ * The ESM list may span lines, so it is matched across the whole source;
+ * `export { helper as runHelper }` exports `helper` *and* `runHelper`, which is
+ * the only name any other file can see.
+ *
+ * CommonJS was invisible here, which is the style most of this repository is
+ * written in: `module.exports = { helper, renamed: other }` reported zero
+ * exports, so no exported name could ever be a call target and `graph.callers`
+ * could not answer at all. `counts` is returned rather than kept private so a
+ * syntax this still misses is visible as a number instead of as silence.
+ *
+ * Returns the alias map (`runHelper → helper`) so a call made through the alias
+ * resolves back to the declaration that holds the body.
  */
-function markNamedExports(source, symbols) {
+function markExports(source, symbols) {
+  const text = String(source || "");
   const aliases = new Map();
   const names = new Set();
-  for (const match of String(source || "").matchAll(/export\s*\{([^}]*)\}/g)) {
+  const counts = { esm: 0, cjs: 0, marked: 0 };
+
+  for (const match of text.matchAll(/export\s*\{([^}]*)\}/g)) {
     for (const part of match[1].split(",")) {
       const bits = part.trim().split(/\s+as\s+/);
       const name = bits[0].trim();
       if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+      counts.esm += 1;
       names.add(name);
       const alias = bits.length === 2 ? bits[1].trim() : "";
       if (/^[A-Za-z_$][\w$]*$/.test(alias) && alias !== name) aliases.set(alias, name);
     }
   }
-  for (const symbol of symbols) {
-    if (names.has(symbol.name)) symbol.exported = true;
+
+  // `module.exports = { … }`: one brace-matched block, entries split at depth 0.
+  for (const match of text.matchAll(/module\.exports\s*=\s*\{/g)) {
+    const open = match.index + match[0].length - 1;
+    const close = matchBrace(text, open);
+    if (close < 0) continue;
+    for (const part of splitTopLevel(text.slice(open + 1, close))) {
+      const entry = commonJsEntry(part);
+      if (!entry) continue;
+      counts.cjs += 1;
+      names.add(entry.name);
+      // `renamed: other` also marks the declaration that holds the body, so the
+      // caller's `other()` is reachable exactly as the ESM list makes it.
+      if (entry.target && entry.target !== entry.name) {
+        names.add(entry.target);
+        aliases.set(entry.name, entry.target);
+      }
+    }
   }
-  return aliases;
+  // `exports.x = …` / `module.exports.x = …`: the name is the whole story.
+  for (const match of text.matchAll(/(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g)) {
+    counts.cjs += 1;
+    names.add(match[1]);
+  }
+
+  for (const symbol of symbols) {
+    if (!names.has(symbol.name)) continue;
+    symbol.exported = true;
+    counts.marked += 1;
+  }
+  return { aliases, counts };
+}
+
+/** Index of the `}` that closes the `{` at `open`, or -1. */
+function matchBrace(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'" || ch === "`") { i = quoteEnd(text, i, ch) - 1; continue; }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Split an object literal's body on commas that are not nested. */
+function splitTopLevel(body) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '"' || ch === "'" || ch === "`") { i = quoteEnd(body, i, ch) - 1; continue; }
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
+/**
+ * One `module.exports` entry as `{ name, target }`, or null when it names
+ * nothing this module can see (a spread, a call, an expression).
+ */
+function commonJsEntry(part) {
+  const text = String(part || "").trim();
+  if (!text || text.startsWith("...")) return null;
+  const named = /^(?:["']([^"'\n]+)["']|([A-Za-z_$][\w$]*))/.exec(text);
+  if (!named) return null;
+  const name = named[1] || named[2];
+  // `renamed: other` exports under the key and the body lives in `other`.
+  const value = /^\s*:\s*([A-Za-z_$][\w$]*)\s*$/.exec(text.slice(named[0].length));
+  return { name, target: value ? value[1] : name };
 }
 
 /**
  * Declarations in one file.
  * Never throws: malformed or enormous input yields fewer (or no) symbols.
+ *
+ * The declaration patterns run over the *masked* source, so a commented-out
+ * `function` is not a declaration and a brace inside a string cannot move a
+ * body; line indices are identical to the raw source.
  */
 function extractSymbols(source, ext) {
   const language = normalizeExt(ext);
-  const result = { symbols: [], truncated: false, aliases: new Map() };
+  const result = {
+    symbols: [],
+    truncated: false,
+    aliases: new Map(),
+    exports: { esm: 0, cjs: 0, marked: 0 },
+  };
   if (!supported.has(language) || typeof source !== "string" || !source) return result;
 
-  const lines = source.split(/\r?\n/);
+  const lines = maskLines(source);
   if (lines.length > MAX_SOURCE_LINES) {
     lines.length = MAX_SOURCE_LINES;
     result.truncated = true;
@@ -287,7 +490,11 @@ function extractSymbols(source, ext) {
     // A pathological file must not fail the whole scan; keep what was found.
   }
 
-  if (language !== "py") result.aliases = markNamedExports(source, result.symbols);
+  if (language !== "py") {
+    const marked = markExports(source, result.symbols);
+    result.aliases = marked.aliases;
+    result.exports = marked.counts;
+  }
   result.symbols.sort((a, b) => a.line - b.line || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return result;
 }
@@ -354,6 +561,8 @@ function buildSymbolGraph(entries, edges, options) {
   const exportedNames = new Map();
   const aliasByFile = new Map();
   const linesById = new Map();
+  const maskedById = new Map();
+  const exportCounts = { esm: 0, cjs: 0, marked: 0 };
   let skipped = 0;
   let files = 0;
 
@@ -373,8 +582,10 @@ function buildSymbolGraph(entries, edges, options) {
     files += 1;
     aliasByFile.set(entry.id, importAliases(entry.source));
     linesById.set(entry.id, entry.source.split(/\r?\n/));
+    maskedById.set(entry.id, maskLines(entry.source));
 
     const extracted = extractSymbols(entry.source, entry.ext);
+    for (const key of ["esm", "cjs", "marked"]) exportCounts[key] += (extracted.exports || {})[key] || 0;
     const local = [];
     const used = new Map();
     for (const symbol of extracted.symbols) {
@@ -413,7 +624,7 @@ function buildSymbolGraph(entries, edges, options) {
   }
 
   const bodyOf = (symbol, members) => {
-    const lines = linesById.get(symbol.file) || [];
+    const lines = maskedById.get(symbol.file) || [];
     const from = Math.max(0, symbol.line - 1);
     const to = Math.min(lines.length, Math.min(symbol.endLine || symbol.line, from + MAX_BODY_LINES));
     // A class body must not inherit its members' calls, so member line ranges are
@@ -426,7 +637,7 @@ function buildSymbolGraph(entries, edges, options) {
     // Comments and literals are stripped: a mention is not a call.
     return lines
       .slice(from, to)
-      .map((line, index) => (skip.has(from + index + 1) ? "" : stripNoise(line)))
+      .map((line, index) => (skip.has(from + index + 1) ? "" : line))
       .join("\n");
   };
 
@@ -482,8 +693,21 @@ function buildSymbolGraph(entries, edges, options) {
         && (record.endLine || record.line) <= (symbol.endLine || symbol.line))
       : [];
     const body = bodyOf(symbol, members);
+    // One pass over the body for every candidate name, not one pass — and one
+    // RegExp — per name: a body is the expensive thing to scan, and a symbol
+    // whose import exports twenty names used to re-scan it twenty times.
+    const called = new Set();
+    if (candidates.size > 0) {
+      const alternatives = [...candidates.keys()].map(escapeForWord).join("|");
+      const pattern = new RegExp(`(?:^|[^\\w$])(${alternatives})\\s*\\(`, "g");
+      let match;
+      while ((match = pattern.exec(body)) !== null) {
+        called.add(match[1]);
+        if (match.index === pattern.lastIndex) pattern.lastIndex += 1;
+      }
+    }
     for (const [localName, targets] of candidates) {
-      if (!new RegExp(`\\b${escapeForWord(localName)}\\s*\\(`).test(body)) continue;
+      if (!called.has(localName)) continue;
       // One observed target is only unique when discovery was not truncated: if the
       // candidate scan hit its cap, a second file exporting the name was never seen.
       const confidence = targets.length === 1 && examined < MAX_CANDIDATES ? "INFERRED" : "AMBIGUOUS";
@@ -507,6 +731,11 @@ function buildSymbolGraph(entries, edges, options) {
       symbols: symbols.length,
       calls: calls.length,
       skipped,
+      // How much of the export surface was understood. A file style this module
+      // cannot parse shows up here as zero instead of as "no callers anywhere".
+      exportsEsm: exportCounts.esm,
+      exportsCommonJs: exportCounts.cjs,
+      exportsMarked: exportCounts.marked,
       // The cap can cut the last file in half, so the caller must not read `skipped`
       // alone as the completeness signal.
       truncated: symbols.length >= maxSymbols,
@@ -553,8 +782,6 @@ function positiveInt(value, fallback) {
 
 module.exports = {
   supported,
-  MAX_SOURCE_LINES,
-  MAX_BODY_LINES,
   extractSymbols,
   buildSymbolGraph,
   callersOf,

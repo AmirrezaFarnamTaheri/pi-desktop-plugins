@@ -14,29 +14,15 @@ const os = require("node:os");
 const path = require("node:path");
 const { createAuth } = require("./lib/oauth");
 const { recommendAccounts } = require("./lib/recommendations");
-const { nextDelayMs, backoffDelayMs } = require("./lib/refresh-policy.cjs");
-const crypto = require("node:crypto");
+const { nextDelayMs, backoffDelayMs, isFresh } = require("./lib/refresh-policy.cjs");
+const { MAX_RESPONSE_BYTES, requestDigest, retryAfterMs } = require("./lib/cooldown-guard.cjs");
 const { createCooldownLedger } = require("./lib/cooldown-ledger.cjs");
 
 // Only digests and deadlines are retained; credentials never become map keys or diagnostics.
 const cooldowns = new Map();
 const pendingRequests = new Map();
 const MAX_TRACKED_REQUESTS = 1024;
-function requestDigest(request) {
-  const headers = Object.entries(request.headers || {}).map(([key, value]) => [key.toLowerCase(), String(value)]).sort((a, b) => a[0].localeCompare(b[0]));
-  return crypto.createHash("sha256").update(JSON.stringify([request.url, request.method, headers, request.body ?? null])).digest("hex");
-}
-function retryAfterMs(headers, now) {
-  const item = Object.entries(headers || {}).find(([name]) => name.toLowerCase() === "retry-after");
-  const value = item && String(item[1]).trim();
-  if (!value) return null;
-  if (/^\d+$/.test(value)) {
-    const ms = Number(value) * 1000;
-    return Number.isFinite(ms) ? Math.min(ms, Number.MAX_SAFE_INTEGER - now) : null;
-  }
-  const time = Date.parse(value);
-  return Number.isFinite(time) ? Math.max(0, time - now) : null;
-}
+
 function cooldownError(retryAt, status = 429) {
   return Object.assign(new Error("Provider cooldown is active; retry after the server deadline."), { code: "HTTP_ERROR", status, retryAt });
 }
@@ -50,7 +36,13 @@ const MAX_REFRESH_SECONDS = 3600;
 let cache = null; // { at: number, snapshot: object }
 let cacheEpoch = 0;
 let auth;
-function invalidateCache() { cache = null; cacheEpoch += 1; }
+function invalidateCache() {
+  // A login, a logout, a cancellation or a reorder changes the account set, so
+  // the marker that parks an account whose grant is gone is invalidated with it.
+  authExpiredAccounts.clear();
+  cache = null;
+  cacheEpoch += 1;
+}
 function getAuth() {
   if (!auth) auth = createAuth({
     plugin: { getDataPath: () => pi.plugin.getDataPath() },
@@ -129,14 +121,16 @@ function settingsToken(settings, vendorId) {
 
 
 function num(value) {
-  // `Number(null)` and `Number("")` are both 0, so an absent value would be
-  // published as a real zero: a window with no usage shows "0 % used /
-  // 100 % remaining", a missing reset reads as "resets now", an unknown
-  // duration becomes 0 minutes. Absent must stay absent and reach the callers
-  // as `null`, so each one can decide what "unknown" means.
-  if (value === null || value === undefined) return null;
-  if (typeof value === "string" && !value.trim()) return null;
-  const n = typeof value === "number" ? value : Number(value);
+  // `Number(null)`, `Number("")`, `Number([])` and `Number(true)` all produce a
+  // number, so an absent or wrong-typed value used to be published as real data:
+  // a window with no usage showed "0 % used / 100 % remaining", a missing reset
+  // read as "resets now". Only a finite number or a numeric string is a value;
+  // everything else (including `[]`, `true` and objects) is unknown.
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -150,14 +144,36 @@ function round1(value) {
   return Math.round(value * 10) / 10;
 }
 
+// A reset more than this far in the past cannot be a real deadline; it is a
+// duration that was read in the wrong unit.
+const PAST_RESET_TOLERANCE_MS = 86_400_000;
+
+function isoFromMs(ms) {
+  if (!Number.isFinite(ms)) return null;
+  // `{reset_at: 600}` under the default absolute field name resolved to
+  // 1970-01-01 and was published as a real deadline; the panel then showed no
+  // countdown, and `recommendations` marked the account "unknown" for good.
+  if (ms < Date.now() - PAST_RESET_TOLERANCE_MS) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * A deadline from an ISO string, an epoch number, or an epoch *string*. The
+ * epoch-string case mattered: `Date.parse("1767225600")` is `NaN`, so a provider
+ * that serialises `reset_at` as a string lost its reset time entirely.
+ */
 function isoOrNull(value) {
   if (typeof value === "number" && Number.isFinite(value)) {
-    const ms = value > 1e12 ? value : value * 1000;
-    return new Date(ms).toISOString();
+    return isoFromMs(value > 1e12 ? value : value * 1000);
   }
   if (typeof value !== "string" || !value.trim()) return null;
-  const t = Date.parse(value);
-  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+  const trimmed = value.trim();
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const epoch = Number(trimmed);
+    return isoFromMs(epoch > 1e12 ? epoch : epoch * 1000);
+  }
+  const t = Date.parse(trimmed);
+  return Number.isFinite(t) ? isoFromMs(t) : null;
 }
 
 async function readJsonFile(file) {
@@ -178,10 +194,27 @@ function hasFetch() {
  * The host refuses a request whose host is not in `manifest.net.domains`, and
  * that refusal reaches us as a thrown `net.fetch` error. Reporting it as a
  * generic network failure sends the user hunting for an offline problem instead
- * of fixing the source URL, so the host's own code/message decides the wording.
+ * of fixing the source URL, so the refusal is reported as an allowlist problem.
+ *
+ * Which case it is cannot be decided from the error text: `getaddrinfo
+ * ENOTFOUND api.domainquota.example` and `EACCES` both matched the old regex, so
+ * every outage on a source whose host contained "domain" was misreported as a
+ * manifest problem. The request host compared against the declared list is the
+ * evidence; the regex only decides whether the text looks like a host refusal.
  */
 const ALLOWLIST_HINT =
   /domain|host not|allow-?list|not allowed|not permitted|permission|eacces|eperm|白名单|域名|权限/i;
+
+function declaredHosts() {
+  try {
+    const domains = require("./manifest.json")?.net?.domains;
+    return new Set((Array.isArray(domains) ? domains : []).map((domain) => String(domain).toLowerCase()));
+  } catch {
+    return new Set();
+  }
+}
+
+const DECLARED_HOSTS = declaredHosts();
 
 function hostOf(url) {
   try {
@@ -191,9 +224,18 @@ function hostOf(url) {
   }
 }
 
+function isDeclaredHost(url) {
+  const host = hostOf(url);
+  if (!host) return false;
+  const name = host.replace(/:\d+$/, "").toLowerCase();
+  return DECLARED_HOSTS.has(name) || DECLARED_HOSTS.has(host.toLowerCase());
+}
+
 function fetchError(url, cause) {
   const detail = `${cause?.code ?? ""} ${cause?.message ?? ""}`.trim();
-  if (ALLOWLIST_HINT.test(detail)) {
+  // A declared host cannot be refused for being off the allowlist, so a failure
+  // reaching it stays a network failure whatever the text contains.
+  if (!isDeclaredHost(url) && ALLOWLIST_HINT.test(detail)) {
     const host = hostOf(url);
     return Object.assign(
       new Error(
@@ -205,7 +247,7 @@ function fetchError(url, cause) {
   return Object.assign(new Error("额度网络请求失败，请检查网络及插件权限后重试"), { code: "NETWORK" });
 }
 
-async function httpJson(url, headers, init) {
+async function httpJson(url, headers, init, context) {
   if (!hasFetch()) {
     const error = new Error("宿主未提供 net.fetch");
     error.code = "UNSUPPORTED";
@@ -225,18 +267,16 @@ async function httpJson(url, headers, init) {
     }
   }
   const digest = requestDigest(request);
-  let ledger = null;
-  if (typeof pi?.plugin?.getDataPath === "function") {
-    const dir = await pi.plugin.getDataPath();
-    if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new Error("Quota cooldown ledger location is invalid.");
-    ledger = createCooldownLedger(path.join(dir, "quota-cooldowns.json"));
-  }
+  // A snapshot passes one context down to every request it issues, so the ledger
+  // is read once per snapshot rather than once per request; a single collect
+  // (or a test) builds its own.
+  const ledger = context ?? await createRequestContext();
   // Scope process-local state by the private data directory; the file contains
   // only bounded request digests, statuses and deadlines.
-  const key = JSON.stringify([ledger?.file ?? null, digest]);
+  const key = JSON.stringify([ledger.file ?? null, digest]);
   const now = Date.now();
   for (const [id, entry] of cooldowns) if (entry.retryAt <= now) cooldowns.delete(id);
-  const persisted = ledger?.lookup(digest, now);
+  const persisted = ledger.lookup(digest, now);
   const local = cooldowns.get(key);
   const cooling = persisted && (!local || persisted.retryAt > local.retryAt) ? persisted : local;
   if (cooling) throw cooldownError(cooling.retryAt, cooling.status);
@@ -256,20 +296,95 @@ async function httpJson(url, headers, init) {
     if (response.status === 429 || (response.status === 503 && hint !== null)) {
       retryAt = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + backoffDelayMs(0, undefined, hint));
       cooldowns.set(key, { retryAt, status: response.status });
-      if (ledger) {
-        try { ledger.record(digest, { retryAt, status: response.status }, Date.now()); }
-        catch {
-          throw Object.assign(new Error("Quota cooldown ledger could not be saved; polling remains blocked in this process."), { code: "COOLDOWN_STORE", retryAt, status: response.status });
-        }
+      try { ledger.record(digest, { retryAt, status: response.status }, Date.now()); }
+      catch {
+        throw Object.assign(new Error("Quota cooldown ledger could not be saved; polling remains blocked in this process."), { code: "COOLDOWN_STORE", retryAt, status: response.status });
       }
     }
+    const bodyText = typeof response.bodyText === "string" ? response.bodyText : "";
+    // The host bounds only `responseType: "base64"` responses, so a hostile edge
+    // (or a local service) could stream a very large text body into this
+    // process; refuse it before parsing instead of after.
+    if (bodyText.length > MAX_RESPONSE_BYTES) {
+      throw Object.assign(
+        new Error(`额度接口返回的内容过大（超过 ${MAX_RESPONSE_BYTES} 字节），已拒绝解析`),
+        { code: "RESPONSE_TOO_LARGE", status: response.status },
+      );
+    }
     let data = null;
-    try { data = JSON.parse(response.bodyText); } catch { data = null; }
-    return { status: response.status, data, bodyText: response.bodyText ?? "", retryAt };
+    try { data = JSON.parse(bodyText); } catch { data = null; }
+    return { status: response.status, data, bodyText, retryAt };
   })();
   pendingRequests.set(key, task);
   try { return await task; }
   finally { if (pendingRequests.get(key) === task) pendingRequests.delete(key); }
+}
+
+/**
+ * A 2xx is not proof of a quota: an edge or a captive portal answers 200 with an
+ * HTML page, which `JSON.parse` turns into `null`. Publishing that as an empty
+ * account with a confident cause hid a broken endpoint behind "this account
+ * returned no quota windows", so an unparseable body is an error instead.
+ * `array` allows a top-level window list, which a custom source may return.
+ */
+function validBody(response, label, { array = false } = {}) {
+  const data = response.data;
+  const ok = array
+    ? data !== null && typeof data === "object"
+    : Boolean(data) && typeof data === "object" && !Array.isArray(data);
+  if (!ok) {
+    throw Object.assign(
+      new Error(`${label}: 额度接口返回的内容不是预期的 JSON（HTTP ${response.status}），请检查来源地址是否指向额度接口`),
+      { code: "INVALID_RESPONSE", status: response.status },
+    );
+  }
+  return data;
+}
+
+/** True for the failures that mean "this credential is dead", not "endpoint is down". */
+function isAuthFailure(error) {
+  return error?.code === "HTTP_ERROR" && (error.status === 401 || error.status === 403);
+}
+
+function authExpiredError() {
+  return Object.assign(new Error("授权已失效，请在插件内重新登录"), { code: "AUTH_EXPIRED" });
+}
+
+// Accounts whose forced refresh already reported a dead grant. Re-sending their
+// token on every poll cannot succeed, so they stay parked until a login (which
+// invalidates the snapshot cache) or a logout clears the marker.
+const authExpiredAccounts = new Set();
+
+/**
+ * Collect one plugin account, repairing a revoked-but-unexpired token.
+ *
+ * `credential()` refreshes only a token that is about to expire, so a token the
+ * provider revoked early answered 401 for the rest of its lifetime. One forced
+ * refresh plus one retry repairs that; a refresh that itself reports
+ * AUTH_EXPIRED parks the account until the next login.
+ */
+async function collectPluginAccount(vendor, settings, accountId, getCredential, context) {
+  if (authExpiredAccounts.has(accountId)) throw authExpiredError();
+  const credential = await getCredential(accountId);
+  if (!credential) throw Object.assign(new Error("账号已删除，请刷新"), { code: "AUTH_CHANGED" });
+  try {
+    return await vendor.collect(settings, vendor, credential, context);
+  } catch (error) {
+    // Only the plugin's own credential can be refreshed, and only 401/403 means
+    // "the token itself is dead" rather than "this endpoint is unavailable".
+    if (!isAuthFailure(error) || credential.source !== "plugin") throw error;
+    let refreshed;
+    try {
+      refreshed = await getCredential(accountId, { force: true });
+    } catch (refreshError) {
+      if (refreshError?.code === "AUTH_EXPIRED") authExpiredAccounts.add(accountId);
+      throw refreshError;
+    }
+    // A device token has no refresh token, so the same rejected token comes
+    // back and retrying would only double the requests.
+    if (!refreshed || refreshed.token === credential.token) throw error;
+    return await vendor.collect(settings, vendor, refreshed, context);
+  }
 }
 
 function friendlyHttpError(label, status, bodyText) {
@@ -706,7 +821,13 @@ function mappedWindows(data, specs) {
       const remainingRaw = spec.remainingField ? pickPath(item, spec.remainingField) : undefined;
       // Every field resolves dotted paths, like `path` and `remainingField`
       // already did; reading `item[field]` dropped `quota.used_percent`.
-      let usedPercent = pickPath(item, spec.usedField ?? "used_percent");
+      // When the spec maps a remaining field and no used field, the remaining
+      // field is the only source of truth: falling back to an incidental
+      // `used_percent` on the same item silently overrode the explicit mapping
+      // (Antigravity returns both, and 10 % left was published as 20 % used).
+      const hasUsedField = typeof spec.usedField === "string" && spec.usedField.trim();
+      const usedField = hasUsedField ? spec.usedField : spec.remainingField ? null : "used_percent";
+      let usedPercent = usedField ? pickPath(item, usedField) : null;
       // A missing field is unknown, not 0 % used: exclude it before the numeric test.
       if (usedPercent == null && remainingRaw != null && num(remainingRaw) !== null) {
         const scale = num(spec.remainingScale) ?? 1;
@@ -740,24 +861,28 @@ function genericSourceFor(settings, vendorId) {
   );
 }
 
-async function collectGeneric(settings, vendor) {
+async function collectGeneric(settings, vendor, _provided, context) {
   const source = genericSourceFor(settings, vendor.id);
   if (!source) return null;
   const headers = { accept: "application/json", ...(source.headers ?? {}) };
   const token = (typeof source.token === "string" && source.token) || settingsToken(settings, vendor.id);
   if (token) headers.authorization = `${source.authScheme ?? "Bearer"} ${token}`;
+  const label = source.label || vendor.name;
   const response = await httpJson(source.url, headers, {
     method: typeof source.method === "string" ? source.method : undefined,
     body: source.body,
-  });
+  }, context);
   if (response.status < 200 || response.status >= 300) {
-    throw httpError(source.label || vendor.name, response);
+    throw httpError(label, response);
   }
+  // A top-level array is a legitimate window list for a custom source, but an
+  // unparseable body is not a quota at all.
+  const data = validBody(response, label, { array: true });
   const windows =
     Array.isArray(source.windows) && source.windows.length
-      ? mappedWindows(response.data, source.windows)
-      : autoWindows(response.data);
-  const planValue = source.planPath ? pickPath(response.data, source.planPath) : null;
+      ? mappedWindows(data, source.windows)
+      : autoWindows(data);
+  const planValue = source.planPath ? pickPath(data, source.planPath) : null;
   return {
     id: vendor.id,
     provider: vendor.id,
@@ -885,14 +1010,14 @@ function openAiProfile(token) {
   };
 }
 
-async function anthropicEmail(token) {
+async function anthropicEmail(token, context) {
   try {
     const response = await httpJson("https://api.anthropic.com/api/oauth/profile", {
       accept: "application/json",
       authorization: `Bearer ${token}`,
       "cache-control": "no-cache",
       "user-agent": "claude-cli/2.1.251",
-    });
+    }, undefined, context);
     if (response.status < 200 || response.status >= 300) return null;
     const account = response.data?.account ?? {};
     const raw = typeof account.email === "string" ? account.email : account.email_address;
@@ -916,7 +1041,7 @@ function pluginAccountDisplay(vendor, identity, email) {
 
 //
 
-async function collectAnthropic(settings, _vendor, provided) {
+async function collectAnthropic(settings, _vendor, provided, context) {
   const vendor = "anthropic";
   const name = "Anthropic (Claude Pro/Max)";
   const credential = provided ?? await resolveCredential(settings, vendor, claudeCliCredentials);
@@ -926,10 +1051,11 @@ async function collectAnthropic(settings, _vendor, provided) {
     authorization: `Bearer ${credential.token}`,
     "anthropic-beta": "oauth-2025-04-20",
     "user-agent": "claude-cli/2.1.251",
-  });
+  }, undefined, context);
   if (response.status < 200 || response.status >= 300) throw httpError(name, response);
-  const windows = anthropicWindows(response.data ?? {});
-  const identity = credential.email ?? await anthropicEmail(credential.token);
+  const data = validBody(response, name);
+  const windows = anthropicWindows(data);
+  const identity = credential.email ?? await anthropicEmail(credential.token, context);
   const email = identity;
   return {
     id: vendor,
@@ -946,7 +1072,7 @@ async function collectAnthropic(settings, _vendor, provided) {
   };
 }
 
-async function collectOpenAiCodex(settings, _vendor, provided) {
+async function collectOpenAiCodex(settings, _vendor, provided, context) {
   const vendor = "openai-codex";
   const name = "OpenAI (ChatGPT Plus/Pro)";
   const credential = provided ?? await resolveCredential(settings, vendor, codexCliCredentials);
@@ -964,37 +1090,34 @@ async function collectOpenAiCodex(settings, _vendor, provided) {
     "https://chatgpt.com/backend-api/wham/usage",
     "https://chatgpt.com/backend-api/codex/usage",
   ]) {
-    try {
-      const response = await httpJson(url, headers);
-      if (response.status < 200 || response.status >= 300) {
-        if (response.status !== 404) throw httpError(name, response);
-        if (!firstError) firstError = httpError(name, response);
-        continue;
-      }
-      const windows = openAiWindows(response.data ?? {});
-      const who = openAiProfile(credential.token);
-      const identity = who.name ?? credential.email ?? who.email;
-      const plan = response.data?.plan_type ?? response.data?.planType ?? response.data?.plan ?? null;
-      return {
-        id: vendor,
-        provider: vendor,
-        source: credential.source === "plugin" ? "plugin" : credential.source === "settings" ? "settings" : "cli",
-        label: identity ? `${name} · ${identity}` : name,
-        identity,
-        email: who.email ?? credential.email ?? null,
-        plan: typeof plan === "string" ? plan : null,
-        status: windows.length ? "ok" : "empty",
-        windows,
-        hint: windows.length ? null : "该账号未返回任何额度窗口",
-      };
-    } catch (error) {
-      throw error;
+    const response = await httpJson(url, headers, undefined, context);
+    if (response.status < 200 || response.status >= 300) {
+      if (response.status !== 404) throw httpError(name, response);
+      if (!firstError) firstError = httpError(name, response);
+      continue;
     }
+    const data = validBody(response, name);
+    const windows = openAiWindows(data);
+    const who = openAiProfile(credential.token);
+    const identity = who.name ?? credential.email ?? who.email;
+    const plan = data.plan_type ?? data.planType ?? data.plan ?? null;
+    return {
+      id: vendor,
+      provider: vendor,
+      source: credential.source === "plugin" ? "plugin" : credential.source === "settings" ? "settings" : "cli",
+      label: identity ? `${name} · ${identity}` : name,
+      identity,
+      email: who.email ?? credential.email ?? null,
+      plan: typeof plan === "string" ? plan : null,
+      status: windows.length ? "ok" : "empty",
+      windows,
+      hint: windows.length ? null : "该账号未返回任何额度窗口",
+    };
   }
   throw firstError ?? Object.assign(new Error(`${name}: 额度接口不可达`), { code: "NETWORK" });
 }
 
-async function collectCopilot(settings, _vendor, provided) {
+async function collectCopilot(settings, _vendor, provided, context) {
   const vendor = "github-copilot";
   const name = "GitHub Copilot";
   const credential = provided ?? await resolveCredential(settings, vendor, copilotCliCredentials);
@@ -1006,16 +1129,17 @@ async function collectCopilot(settings, _vendor, provided) {
     "editor-plugin-version": "copilot-chat/0.26.0",
     "x-github-api-version": "2026-06-01",
     "user-agent": "GitHubCopilotChat/0.26.0",
-  });
+  }, undefined, context);
   if (response.status < 200 || response.status >= 300) throw httpError(name, response);
-  const windows = copilotWindows(response.data ?? {});
-  const plan = response.data?.copilot_plan ?? response.data?.copilotPlan ?? null;
+  const data = validBody(response, name);
+  const windows = copilotWindows(data);
+  const plan = data.copilot_plan ?? data.copilotPlan ?? null;
   return {
     id: vendor,
     provider: vendor,
     source: credential.source === "plugin" ? "plugin" : credential.source === "settings" ? "settings" : "cli",
-    label: typeof response.data?.login === "string" ? `${name} · ${response.data.login}` : name,
-    identity: typeof response.data?.login === "string" ? response.data.login : null,
+    label: typeof data.login === "string" ? `${name} · ${data.login}` : name,
+    identity: typeof data.login === "string" ? data.login : null,
     plan: typeof plan === "string" ? plan : null,
     status: windows.length ? "ok" : "empty",
     windows,
@@ -1023,7 +1147,7 @@ async function collectCopilot(settings, _vendor, provided) {
   };
 }
 
-async function collectOpenRouter(settings) {
+async function collectOpenRouter(settings, _vendor, _provided, context) {
   const vendor = "openrouter";
   const name = "OpenRouter";
   const token = settingsToken(settings, vendor);
@@ -1031,18 +1155,20 @@ async function collectOpenRouter(settings) {
   const response = await httpJson("https://openrouter.ai/api/v1/key", {
     accept: "application/json",
     authorization: `Bearer ${token}`,
-  });
+  }, undefined, context);
   if (response.status < 200 || response.status >= 300) throw httpError(name, response);
-  const info = response.data?.data ?? response.data ?? {};
-  const windows = openRouterWindows(response.data ?? {});
-  const label = typeof info.label === "string" && info.label ? `${name} · ${info.label}` : name;
+  const data = validBody(response, name);
+  const info = data.data ?? data;
+  const windows = openRouterWindows(data);
+  const label = typeof info?.label === "string" && info.label ? `${name} · ${info.label}` : name;
   return {
     id: vendor,
     provider: vendor,
     label,
-    plan: info.is_free_tier === true ? "free" : null,
+    plan: info?.is_free_tier === true ? "free" : null,
     status: windows.length ? "ok" : "empty",
     windows,
+    // This cause is only claimed for a key that did answer with a usable body.
     hint: windows.length
       ? null
       : "该密钥没有设置额度上限（OpenRouter 只对设了 limit 的密钥给出剩余比例）",
@@ -1068,12 +1194,12 @@ const VENDORS = [
   {
     id: "kimi-coding",
     name: "Kimi Code (subscription)",
-    collect: (settings, vendor) => collectGeneric(settings, vendor),
+    collect: (settings, vendor, provided, context) => collectGeneric(settings, vendor, provided, context),
   },
   {
     id: "meta",
     name: "Meta (Muse subscription)",
-    collect: (settings, vendor) => collectGeneric(settings, vendor),
+    collect: (settings, vendor, provided, context) => collectGeneric(settings, vendor, provided, context),
   },
   {
     id: "openrouter",
@@ -1083,12 +1209,12 @@ const VENDORS = [
   {
     id: "radius",
     name: "Radius",
-    collect: (settings, vendor) => collectGeneric(settings, vendor),
+    collect: (settings, vendor, provided, context) => collectGeneric(settings, vendor, provided, context),
   },
   {
     id: "xai",
     name: "xAI (Grok/X subscription)",
-    collect: (settings, vendor) => collectGeneric(settings, vendor),
+    collect: (settings, vendor, provided, context) => collectGeneric(settings, vendor, provided, context),
   },
 ];
 
@@ -1257,20 +1383,63 @@ function refreshPlanOf(settings, accounts, now) {
     : null;
 }
 
+/**
+ * Cooldown bookkeeping for one snapshot. The ledger read is a synchronous
+ * `openSync`/`readSync` + `JSON.parse` on the host's main thread, and a single
+ * snapshot can issue up to 8 vendors times 10 accounts of requests, so the
+ * entries are read once here and shared by every request in the pass.
+ */
+async function createRequestContext() {
+  if (typeof pi?.plugin?.getDataPath !== "function") {
+    return { file: null, lookup: () => null, record: () => {} };
+  }
+  // A failing data directory must not abort the whole snapshot: every request
+  // reports it (as before) so the other vendors still render.
+  let dir = null;
+  try { dir = await pi.plugin.getDataPath(); } catch { dir = null; }
+  if (typeof dir !== "string" || !path.isAbsolute(dir)) {
+    const error = new Error("Quota cooldown ledger location is invalid.");
+    const refuse = () => { throw error; };
+    return { file: null, lookup: refuse, record: refuse };
+  }
+  const ledger = createCooldownLedger(path.join(dir, "quota-cooldowns.json"));
+  let entries = null;
+  return {
+    file: ledger.file,
+    lookup(digest, at) {
+      if (entries === null) entries = ledger.snapshot(at);
+      const hit = entries.get(digest) ?? null;
+      if (!hit && entries.size >= MAX_TRACKED_REQUESTS) {
+        throw new Error("Quota cooldown ledger is full; wait for an active deadline to expire.");
+      }
+      return hit;
+    },
+    record(digest, entry, at) {
+      ledger.record(digest, entry, at);
+      // A cooldown recorded earlier in this snapshot is still in effect for the
+      // requests that are issued after it.
+      if (entries) entries.set(digest, { retryAt: entry.retryAt, status: entry.status });
+    },
+  };
+}
+
 async function buildSnapshot({ force = false } = {}) {
   const now = Date.now();
   const snapshotEpoch = cacheEpoch;
   const settings = await getSettings();
   if (!force && cache && cache.snapshot?.demo === settings.demoMode && now - cache.at < CACHE_TTL_MS) {
     const cachedAccounts = recommendAccounts(cache.snapshot.accounts, now);
-    // The plan is cheap arithmetic over the cached windows, so it is re-derived
-    // for this `now` instead of reusing a stale delay.
-    return {
-      ...cache.snapshot,
-      accounts: cachedAccounts,
-      refreshPlan: refreshPlanOf(settings, cachedAccounts, now),
-      cached: true,
-    };
+    // A window that reset after the data was fetched makes the percentages
+    // obsolete, so `isFresh` gates the cache instead of letting the panel show
+    // pre-reset numbers for the rest of the TTL.
+    if (cachedAccounts.every((account) => isFresh({ fetchedAt: cache.at, windows: account.windows }, now))) {
+      return {
+        ...cache.snapshot,
+        accounts: cachedAccounts,
+        refreshPlan: refreshPlanOf(settings, cachedAccounts, now),
+        cached: true,
+      };
+    }
   }
 
   const accounts = [];
@@ -1280,15 +1449,15 @@ async function buildSnapshot({ force = false } = {}) {
   } else {
     let saved = [], authError = null;
     try { saved = await getAuth().listAccounts(); } catch (error) { authError = error; }
+    const context = await createRequestContext();
     const collected = await Promise.all(VENDORS.map(async (vendor) => {
       const pluginAccounts = saved.filter((account) => account.vendor === vendor.id)
         .sort((a, b) => a.priority - b.priority);
       const rows = await Promise.all(pluginAccounts.map(async (account) => {
         let row;
         try {
-          const credential = await getAuth().credential(account.id);
-          if (!credential) throw Object.assign(new Error("账号已删除，请刷新"), { code: "AUTH_CHANGED" });
-          row = await vendor.collect(settings, vendor, credential);
+          row = await collectPluginAccount(vendor, settings, account.id,
+            (id, options) => getAuth().credential(id, options), context);
         } catch (error) { row = errorAccount(vendor, error); }
         const display = pluginAccountDisplay(vendor, row?.identity, row?.email);
         return { ...row, id: `plugin:${account.id}`, source: "plugin", priority: account.priority,
@@ -1299,7 +1468,7 @@ async function buildSnapshot({ force = false } = {}) {
       // Explicit manual credentials remain visible; CLI is only a fallback.
       if (!pluginAccounts.length || settingsToken(settings, vendor.id)) {
         try {
-          const external = await vendor.collect(settings, vendor);
+          const external = await vendor.collect(settings, vendor, undefined, context);
           if (external) rows.push(external);
         } catch (error) { rows.push(errorAccount(vendor, error)); }
       }
@@ -1334,7 +1503,9 @@ const CHANNELS = {
   "quota.auth.status": () => getAuth().status(),
   "quota.auth.start": async (payload) => {
     if ((await getSettings()).demoMode) return { ok: false, code: "DEMO_MODE", message: "请先关闭演示模式再登录" };
-    return getAuth().start(payload.vendor, { accountId: payload.accountId, label: payload.label });
+    // `start()` only takes an `accountId`; passing a `label` implied it could set
+    // the account name, which the flow decides itself.
+    return getAuth().start(payload.vendor, { accountId: payload.accountId });
   },
   "quota.auth.open": (payload) => getAuth().open(payload.id),
   "quota.auth.submit": (payload) => getAuth().submit(payload.id, payload.input),
@@ -1401,7 +1572,9 @@ module.exports = {
   collectGeneric,
   refreshPlanFor,
   // Exposed for the tests: the mapping layer is where "unknown" used to turn
-  // into a concrete number, so it has to be reachable without a host.
+  // into a concrete number, and the credential retry is where a revoked token
+  // used to become a permanent error, so both have to be reachable without a
+  // host. `invalidateCache` is what a login or a logout does to a snapshot.
   num,
   clampPercent,
   windowFrom,
@@ -1415,4 +1588,6 @@ module.exports = {
   anthropicWindows,
   openAiWindows,
   fetchError,
+  collectPluginAccount,
+  invalidateCache,
 };

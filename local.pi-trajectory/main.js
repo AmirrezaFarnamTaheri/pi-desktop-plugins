@@ -22,21 +22,41 @@
  * is attributed to the turn whose [startedAt, endedAt] window contains it.
  *
  * Channels (view -> onPanelInvoke):
- *   traj.snapshot { sessionId } -> one conversation, projected
+ *   traj.snapshot { sessionId } -> one conversation, projected: list rows carry
+ *                                  a summary only, never a message body
+ *   traj.record   { sessionId, recordId } -> the full text of one record
+ *                                  (message, thinking, tool args/result, the
+ *                                  prompt anatomy in force), each field capped
  *   traj.stamp    { sessionId } -> { sessionId, stamp: { size, mtimeMs } | null }
  *                                  (the view's 800ms probe reads `result.stamp`)
  *
- * There is no session-list channel: this plugin only ever projects the session
- * the user is looking at.
+ * Every channel is scoped to one explicit sessionId: the panel only ever shows
+ * the conversation the user is looking at.
  */
 
-const { readSessionDetails, parseSessionDetails, readStamp } = require("./lib/jsonl.js");
+const { readSessionDetails, parseSessionDetails, readStamp, primeDataPath } = require("./lib/jsonl.js");
 const DEFAULT_MAX_MESSAGES = 5000;
 const DEFAULT_PAGE_SIZE = 250;
-const MAX_USAGE_TURNS = 500;
 // Hard cap on `listMessages` pages, on top of the empty-page / repeated-cursor
 // guard: the 10 000-message budget needs at most 20 pages at 500 per page.
 const MAX_LIST_PAGES = 200;
+/** One `listMessages` page, the host maximum. */
+const LIST_PAGE_LIMIT = 500;
+/** One `usage.listTurns` page, the host maximum. */
+const USAGE_PAGE_LIMIT = 500;
+/**
+ * Pages of usage turns. `listTurns` answers with a cursor, so the old single
+ * capped request silently dropped every turn older than the newest 500; the
+ * walk is bounded here instead (40 pages = 20 000 turns).
+ */
+const MAX_USAGE_PAGES = 40;
+/**
+ * Hard cap on every free-text field that leaves the plugin process (the
+ * snapshot is re-sent on every turn end, so nothing unbounded may ride in it).
+ */
+const MAX_FIELD_CHARS = 20000;
+/** A record this far outside a turn window still belongs to that turn. */
+const NEAREST_TURN_GAP_MS = 2000;
 
 // The host localizes manifest strings (name / description / safetyNotes, view
 // titles) but a command title is a required plain string, so the locale has to
@@ -77,9 +97,14 @@ async function onLoad() {
       });
     },
   });
-  // Always on: opening a conversation reveals that conversation's trajectory.
-  // There is no setting to turn this off, and the revealed view can only ever
-  // show the session it was opened for.
+  // Auto-reveal is a setting (`autoReveal`, on by default) rather than a
+  // constant: revealing a panel on every conversation switch is an opinion, and
+  // the reveal itself can only ever show the session it was opened for.
+  const settings = await readSettings();
+  if (!settings.autoReveal) {
+    log("auto-reveal is disabled by the autoReveal setting");
+    return;
+  }
   pi.events.on("session:activated", onSessionActivated);
   // The panel may already be open for a conversation from before this load.
   void revealForActiveSession();
@@ -141,9 +166,11 @@ async function readSettings() {
     return {
       maxMessages: clampInt(settings.maxMessages, 100, 10000, DEFAULT_MAX_MESSAGES),
       pageSize: clampInt(settings.pageSize, 50, 500, DEFAULT_PAGE_SIZE),
+      // On unless explicitly disabled: the documented default.
+      autoReveal: settings.autoReveal !== false,
     };
   } catch {
-    return { maxMessages: DEFAULT_MAX_MESSAGES, pageSize: DEFAULT_PAGE_SIZE };
+    return { maxMessages: DEFAULT_MAX_MESSAGES, pageSize: DEFAULT_PAGE_SIZE, autoReveal: true };
   }
 }
 
@@ -212,6 +239,9 @@ async function readSessionStamp(sessionId) {
     // `readStamp` here would report null again and stop the poll for good.
     return stamp;
   }
+  // The log directory is the host's data directory, resolved once and cached:
+  // hard-coding `~/.pi-desktop/sessions` missed every non-default profile.
+  await primeDataPath();
   return readStamp(sessionId);
 }
 
@@ -229,6 +259,7 @@ async function readSessionLogDetails(sessionId) {
       return parseSessionDetails(log.entries, "workbench-log");
     }
   }
+  await primeDataPath();
   return readSessionDetails(sessionId);
 }
 
@@ -247,6 +278,10 @@ async function onPanelInvoke(channel, payload) {
 
 async function dispatch(channel, payload) {
   if (channel === "traj.snapshot") return loadSnapshot(payload);
+  // The full text of one record, for the inspector: the snapshot itself carries
+  // summaries only, so it can be re-sent on every turn end without re-sending
+  // every message body in the conversation.
+  if (channel === "traj.record") return loadRecord(payload);
   // Cheap change probe for the view's fallback refresh: a stamp, never a parse.
   if (channel === "traj.stamp") {
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
@@ -268,8 +303,142 @@ function log(message) {
 
 
 // ---------------------------------------------------------------------------
-// Snapshot (the local replacement for server/src/replay/buildReplaySnapshot.ts)
+// Host contracts and the snapshot projection (the local replacement for
+// server/src/replay/buildReplaySnapshot.ts)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Host contracts
+// ---------------------------------------------------------------------------
+// Every `pi.*` call below is validated before its result is read. A payload of
+// the wrong shape used to be read as an empty history, which publishes an empty
+// panel that looks like "this session has no messages" — a lie, not an error.
+
+/** The shape an unexpected host payload had, for the error message. */
+function shapeOf(value) {
+  if (Array.isArray(value)) return "a bare array";
+  if (value === null) return "null";
+  return typeof value;
+}
+
+/** An `INVALID_RESPONSE` error: the host broke the contract we rely on. */
+function contractError(what, expected, received) {
+  const error = new Error(
+    `${what} returned an unrecognised payload (expected ${expected}); refusing to project it. Received ${shapeOf(received)}.`,
+  );
+  error.code = "INVALID_RESPONSE";
+  return error;
+}
+
+function isContractError(error) {
+  return error !== null && typeof error === "object" && error.code === "INVALID_RESPONSE";
+}
+
+/**
+ * A cursor is a non-empty string or nothing at all. `""` used to pass the
+ * `typeof c === "string"` test and then act as a live cursor: one extra request,
+ * a duplicated page, and a false "paging stalled / truncated" note.
+ */
+function normalizeCursor(value, what) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw contractError(what, "{ nextCursor: string }", value);
+  return value === "" ? undefined : value;
+}
+
+/**
+ * `pi.session.get`. The facade returns the row itself; the app's internal
+ * `session.get` wraps it in `.session`, and reads `meta.sessionId ?? meta.id`.
+ */
+async function readSessionMeta(sessionId) {
+  const response = await pi.session.get({ sessionId });
+  // A deleted or unknown session resolves to null.
+  if (response === null || response === undefined) {
+    throw Object.assign(new Error(`session not found: ${sessionId}`), { code: "NOT_FOUND" });
+  }
+  if (typeof response !== "object" || Array.isArray(response)) {
+    throw contractError("pi.session.get", "{ sessionId, ... }", response);
+  }
+  const meta = response.session !== null && typeof response.session === "object" ? response.session : response;
+  const key =
+    typeof meta.sessionId === "string" && meta.sessionId !== ""
+      ? meta.sessionId
+      : typeof meta.id === "string" && meta.id !== ""
+        ? meta.id
+        : "";
+  if (key === "") throw contractError("pi.session.get", "{ sessionId, ... }", response);
+  if (key !== sessionId) {
+    throw contractError("pi.session.get", `the row of ${sessionId}`, { sessionId: key });
+  }
+  return meta;
+}
+
+/** One `pi.session.listMessages` page: `{ items: [...], nextCursor }`. */
+async function readMessagePage(request) {
+  const response = await pi.session.listMessages(request);
+  if (response === null || typeof response !== "object" || Array.isArray(response) || !Array.isArray(response.items)) {
+    throw contractError("pi.session.listMessages", "{ items: [...], nextCursor }", response);
+  }
+  return { items: response.items, nextCursor: normalizeCursor(response.nextCursor, "pi.session.listMessages") };
+}
+
+/**
+ * One `pi.usage.listTurns` page: `{ turns: [...], nextCursor }`, and every turn
+ * has to belong to the session that was asked for. Two plugins query this host
+ * with different shapes (`{ sessionId, limit }` here, `{ fromMs, toMs }` in
+ * usage-dashboard), so a page that is not filtered by the request would put
+ * another conversation's counters into this ledger.
+ */
+async function readTurnPage(request, sessionId) {
+  const response = await pi.usage.listTurns(request);
+  if (response === null || typeof response !== "object" || Array.isArray(response) || !Array.isArray(response.turns)) {
+    throw contractError("pi.usage.listTurns", "{ turns: [...], nextCursor }", response);
+  }
+  for (const turn of response.turns) {
+    if (turn === null || typeof turn !== "object" || Array.isArray(turn)) {
+      throw contractError("pi.usage.listTurns", "turns of objects", turn);
+    }
+    const owner = typeof turn.sessionId === "string" ? turn.sessionId : "";
+    if (owner !== "" && owner !== sessionId) {
+      throw contractError("pi.usage.listTurns", `turns of ${sessionId}`, { sessionId: owner });
+    }
+  }
+  return { turns: response.turns, nextCursor: normalizeCursor(response.nextCursor, "pi.usage.listTurns") };
+}
+
+/**
+ * Every turn of this session, paged to the end. The old single request asked for
+ * 500 and dropped the rest while claiming they were "the newest" ones; the host
+ * never promised an order, so the walk pages and reports what it actually read.
+ */
+async function readUsageTurns(sessionId) {
+  const usage = pi.usage;
+  if (usage === null || typeof usage !== "object" || typeof usage.listTurns !== "function") {
+    throw new Error("pi.usage.listTurns is not available on this host");
+  }
+  const turns = [];
+  const seen = new Set();
+  let cursor;
+  let pages = 0;
+  for (;;) {
+    if (pages >= MAX_USAGE_PAGES) return { turns, pages, truncated: true, stalled: false };
+    const request = { sessionId, limit: USAGE_PAGE_LIMIT };
+    if (cursor !== undefined) request.cursor = cursor;
+    const page = await readTurnPage(request, sessionId);
+    pages += 1;
+    for (const turn of page.turns) {
+      const id = String(turn.turnId ?? "");
+      if (id !== "") {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      turns.push(turn);
+    }
+    const next = page.nextCursor;
+    if (next === undefined) return { turns, pages, truncated: false, stalled: false };
+    if (next === cursor) return { turns, pages, truncated: false, stalled: true };
+    cursor = next;
+  }
+}
 
 async function loadSnapshot(payload) {
   const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
@@ -277,14 +446,7 @@ async function loadSnapshot(payload) {
 
   const { maxMessages, pageSize } = await readSettings();
 
-  const meta = await pi.session.get({ sessionId });
-
-  // A deleted or unknown session resolves to null. Handing that to project()
-  // threw `Cannot read properties of null (reading 'sessionId')` out of
-  // onPanelInvoke, i.e. a crashed channel instead of a clean error result.
-  if (meta === null || typeof meta !== "object") {
-    throw Object.assign(new Error(`session not found: ${sessionId}`), { code: "NOT_FOUND" });
-  }
+  const meta = await readSessionMeta(sessionId);
 
   const notes = [];
 
@@ -295,8 +457,12 @@ async function loadSnapshot(payload) {
   // The loop is bounded by progress as well (a host echoing the same cursor, or
   // answering with empty pages, used to spin forever: 20 000 pages in 38 ms
   // until the plugin process died at 4 GB) and by an absolute page count.
-  const PAGE_LIMIT = 500;
+  //
+  // Rows are deduped by id: an inclusive page boundary serves the same record
+  // twice, which drew identical ledger rows in the probe.
   const messages = [];
+  const seenIds = new Set();
+  let duplicates = 0;
   let cursor;
   let truncated = false;
   let pages = 0;
@@ -311,38 +477,46 @@ async function loadSnapshot(payload) {
       truncated = true;
       break;
     }
-    const want = Math.min(PAGE_LIMIT, maxMessages - messages.length);
-    const result = await pi.session.listMessages({
-      sessionId,
-      limit: want,
-      order: "asc",
-      ...(cursor === undefined ? {} : { cursor }),
-    });
+    const want = Math.min(LIST_PAGE_LIMIT, maxMessages - messages.length);
+    const request = { sessionId, limit: want, order: "asc" };
+    if (cursor !== undefined) request.cursor = cursor;
+    const page = await readMessagePage(request);
     pages += 1;
-    const page = Array.isArray(result?.items) ? result.items : [];
-    for (const item of page) messages.push(item);
-    const next = typeof result?.nextCursor === "string" ? result.nextCursor : undefined;
+    for (const item of page.items) {
+      const id = item !== null && typeof item === "object" && typeof item.id === "string" ? item.id : "";
+      if (id !== "") {
+        if (seenIds.has(id)) {
+          duplicates += 1;
+          continue;
+        }
+        seenIds.add(id);
+      }
+      messages.push(item);
+    }
+    const next = page.nextCursor;
     if (next === undefined) break;
-    if (page.length === 0 || next === cursor) {
+    if (page.items.length === 0 || next === cursor) {
       notes.push({ code: "pagingStalled", params: { pages, cursor: next } });
       truncated = true;
       break;
     }
     cursor = next;
-    if (messages.length >= maxMessages) {
-      truncated = true;
-      break;
-    }
   }
+  if (duplicates > 0) notes.push({ code: "duplicateRecords", params: { count: duplicates } });
 
   let turns = [];
   try {
-    const usage = await pi.usage.listTurns({ sessionId, limit: MAX_USAGE_TURNS });
+    const usage = await readUsageTurns(sessionId);
     turns = usage.turns;
-    if (typeof usage.nextCursor === "string") {
-      notes.push({ code: "usageTruncated", params: { turns: turns.length } });
+    if (usage.truncated) {
+      notes.push({ code: "usageTruncated", params: { turns: turns.length, pages: usage.pages } });
+    }
+    if (usage.stalled) {
+      notes.push({ code: "usageStalled", params: { turns: turns.length, pages: usage.pages } });
     }
   } catch (error) {
+    // A contract violation is not a degraded host: it cannot be projected.
+    if (isContractError(error)) throw error;
     notes.push({ code: "usageUnavailable", params: { message: messageOf(error) } });
   }
 
@@ -378,6 +552,171 @@ async function loadSnapshot(payload) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Per-record detail channel
+// ---------------------------------------------------------------------------
+
+/** A string field cut to `limit`, with the flag the view needs to say so. */
+function capText(value, limit) {
+  const text = value === null || value === undefined ? "" : String(value);
+  if (text.length <= limit) return { text, truncated: false };
+  return { text: text.slice(0, limit), truncated: true };
+}
+
+/**
+ * A structured field (tool args / result) cut to `limit` characters of JSON.
+ * A capped value comes back as the JSON *text* it was cut from, so nothing is
+ * silently reshaped into a partial object.
+ */
+function capJson(value, limit) {
+  if (value === null || value === undefined) return { value, truncated: false };
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    text = String(value);
+  }
+  if (typeof text !== "string" || text.length <= limit) return { value, truncated: false };
+  return { value: text.slice(0, limit), truncated: true };
+}
+
+/**
+ * The prompt anatomy in force for one record: the last snapshot at or before
+ * its timestamp, else the first one. Bodies are capped here, not in the
+ * snapshot, which only carries the metadata.
+ */
+function promptForRecord(details, timestamp) {
+  const prompts = details !== undefined && details.available === true ? details.prompts : [];
+  if (prompts.length === 0) return null;
+  let active;
+  if (Number.isFinite(timestamp)) {
+    for (const prompt of prompts) {
+      if (Number.isFinite(prompt.timestamp) && prompt.timestamp <= timestamp) active = prompt;
+    }
+  }
+  if (active === undefined) active = prompts[0];
+  const body = capText(active.prompt, MAX_FIELD_CHARS);
+  const sections = (Array.isArray(active.sections) ? active.sections : []).map((section) => {
+    const content = capText(section.content, MAX_FIELD_CHARS);
+    return {
+      id: section.id,
+      label: section.label,
+      length: section.length,
+      content: content.text,
+      truncated: content.truncated,
+    };
+  });
+  return {
+    messageId: active.messageId,
+    timestamp: Number.isFinite(active.timestamp) ? active.timestamp : null,
+    beforeMessageId: active.beforeMessageId ?? null,
+    length: active.length,
+    sections,
+    prompt: body.text,
+    truncated: body.truncated || sections.some((section) => section.truncated),
+  };
+}
+
+/**
+ * `traj.record`: the full text of one record, capped. The inspector asks for
+ * this when a row is selected, so the snapshot stays small enough to be re-sent
+ * on every turn end.
+ */
+async function loadRecord(payload) {
+  const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
+  if (sessionId === "") throw new Error("traj.record requires a non-empty sessionId");
+  const recordId = typeof payload?.recordId === "string" ? payload.recordId.trim() : "";
+  if (recordId === "") throw new Error("traj.record requires a non-empty recordId");
+
+  const details = await readSessionLogDetails(sessionId);
+  if (details === undefined || details.available !== true) {
+    return { sessionId, recordId, available: false };
+  }
+
+  // A compaction row lives in `extra`, everything else in `byId`.
+  const extra = Array.isArray(details.extra)
+    ? details.extra.find((row) => row.recordId === recordId)
+    : undefined;
+  if (extra !== undefined) {
+    const content = capText(extra.content, MAX_FIELD_CHARS);
+    return {
+      sessionId,
+      recordId,
+      available: true,
+      kind: extra.kind,
+      content: content.text,
+      contentTruncated: content.truncated,
+      thinking: "",
+      thinkingTruncated: false,
+      tool: null,
+      error: null,
+      prompt: promptForRecord(details, extra.timestamp),
+    };
+  }
+
+  const detail = details.byId.get(recordId);
+  if (detail === undefined) {
+    return { sessionId, recordId, available: false };
+  }
+
+  const content = capText(detail.text, MAX_FIELD_CHARS);
+  const thinking = capText(detail.thinking, MAX_FIELD_CHARS);
+  const errorText =
+    detail.error === null || detail.error === undefined ? "" : JSON.stringify(detail.error);
+  const error = capText(errorText, MAX_FIELD_CHARS);
+  const call = Array.isArray(detail.tools) && detail.tools.length > 0 ? detail.tools[0] : undefined;
+  let tool = null;
+  if (call !== undefined) {
+    const args = capJson(call.args, MAX_FIELD_CHARS);
+    const result = capJson(call.result, MAX_FIELD_CHARS);
+    tool = {
+      callId: call.callId ?? null,
+      name: call.name ?? null,
+      status: call.status ?? null,
+      durationMs: call.durationMs ?? null,
+      completedAt: call.completedAt ?? null,
+      args: args.value,
+      argsTruncated: args.truncated,
+      result: result.value,
+      resultTruncated: result.truncated,
+    };
+  }
+  return {
+    sessionId,
+    recordId,
+    available: true,
+    kind: String(detail.role ?? ""),
+    content: content.text,
+    contentTruncated: content.truncated,
+    thinking: thinking.text,
+    thinkingTruncated: thinking.truncated,
+    tool,
+    error: error.text === "" ? null : error.text,
+    prompt: promptForRecord(details, detail.timestamp),
+  };
+}
+
+/**
+ * Prompt anatomy without the prompts: id, time, length and the section labels.
+ * The inspector renders this immediately and fills in the body from
+ * `traj.record`.
+ */
+function promptMetadata(details) {
+  if (details === undefined || details.available !== true) return [];
+  return (Array.isArray(details.prompts) ? details.prompts : []).map((prompt) => ({
+    messageId: prompt.messageId,
+    timestamp: Number.isFinite(prompt.timestamp) ? prompt.timestamp : null,
+    beforeMessageId: prompt.beforeMessageId ?? null,
+    length: num(prompt.length),
+    hash: String(prompt.hash ?? ""),
+    sections: (Array.isArray(prompt.sections) ? prompt.sections : []).map((section) => ({
+      id: section.id,
+      label: section.label,
+      length: num(section.length),
+    })),
+  }));
+}
+
 /**
  * Project host rows into the ledger shapes the view renders, enriched with
  * whatever the session JSONL could tell us about each record.
@@ -407,19 +746,21 @@ function project(meta, messages, turns, extra = {}) {
     const turn = findTurn(sortedTurns, timestamp);
 
     // Fall back to the host projection when the JSONL has nothing for this id.
+    // The body only feeds the one-line summary here and is never carried on the
+    // row: it leaves the process through `traj.record`, on demand, capped.
     const content = detail !== undefined && detail.text !== ""
       ? detail.text
       : String(message.content ?? "");
 
     const toolCall = detail !== undefined && detail.tools.length > 0 ? detail.tools[0] : undefined;
+    // Cheap facts only. `args` / `result` are the biggest fields in the log and
+    // they belong to `traj.record`, not to the row that is refetched every turn.
     const toolInfo = tool === undefined && toolCall === undefined
       ? undefined
       : {
           name: tool?.name ?? toolCall?.name ?? detail?.toolName ?? null,
           callId: tool?.callId ?? toolCall?.callId ?? null,
           status: tool?.status ?? toolCall?.status ?? detail?.status ?? null,
-          args: tool?.args ?? toolCall?.args ?? null,
-          result: tool?.result ?? toolCall?.result ?? null,
           durationMs: toolCall?.durationMs ?? null,
           completedAt: toolCall?.completedAt ?? null,
         };
@@ -431,7 +772,6 @@ function project(meta, messages, turns, extra = {}) {
       role,
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       summary: summarize(role, content, toolInfo),
-      content,
       contentTruncated: message.contentTruncated === true,
       turnId: turn === undefined ? null : String(turn.turnId),
       // Per-record facts, only available from the session JSONL.
@@ -439,8 +779,9 @@ function project(meta, messages, turns, extra = {}) {
       usage: detail?.usage ?? null,
       modelId: detail?.modelId ?? null,
       providerId: detail?.providerId ?? null,
-      thinking: detail?.thinking ?? "",
-      error: detail?.error ?? null,
+      // Booleans, so the inspector knows there is more to fetch.
+      hasThinking: typeof detail?.thinking === "string" && detail.thinking !== "",
+      hasError: detail?.error !== null && detail?.error !== undefined,
       agentName: detail?.agentName ?? null,
       ...(toolInfo === undefined ? {} : { tool: toolInfo }),
     };
@@ -456,15 +797,14 @@ function project(meta, messages, turns, extra = {}) {
         role: "system",
         timestamp: row.timestamp,
         summary: row.summary,
-        content: row.content,
         contentTruncated: false,
         turnId: null,
         durationMs: null,
         usage: null,
         modelId: null,
         providerId: null,
-        thinking: "",
-        error: null,
+        hasThinking: false,
+        hasError: false,
         agentName: null,
       });
     }
@@ -533,7 +873,10 @@ function project(meta, messages, turns, extra = {}) {
     },
     records,
     turns: turnRows,
-    prompts: details !== undefined && details.available === true ? details.prompts : [],
+    // Metadata only. Every prompt body is the whole system prompt, repeated for
+    // each snapshot, and it is re-sent on every turn end; the inspector asks
+    // `traj.record` for the body of the record it is showing instead.
+    prompts: promptMetadata(details),
     totals: {
       records: records.length,
       tools: records.filter((record) => record.kind === "tool").length,
@@ -626,27 +969,57 @@ function collectToolSpans(records) {
   return spans;
 }
 
-/** Largest number of tool calls running at the same instant. */
+/**
+ * Largest number of tool calls running at the same instant.
+ *
+ * Sweep line over the sorted event points: `+1` at a span's start, `-1` at its
+ * end, ends before starts at the same millisecond so the interval stays
+ * half-open like the `start <= t < end` definition it replaces. The pairwise
+ * scan this replaces was O(n^2) — 156 ms of a 364 ms snapshot at 5000 spans.
+ */
 function peakConcurrency(spans) {
   if (!Array.isArray(spans) || spans.length === 0) return 0;
-  let peak = 0;
+  const events = [];
   for (const span of spans) {
-    let running = 0;
-    for (const other of spans) {
-      if (other.start <= span.start && other.end > span.start) running += 1;
-    }
+    if (!Number.isFinite(span.start) || !Number.isFinite(span.end)) continue;
+    events.push({ at: span.start, delta: 1 }, { at: span.end, delta: -1 });
+  }
+  // Ends first at an equal timestamp: a span that ends at t is not running at t.
+  events.sort((left, right) => left.at - right.at || left.delta - right.delta);
+  let running = 0;
+  let peak = 0;
+  for (const event of events) {
+    running += event.delta;
     if (running > peak) peak = running;
   }
   return peak;
 }
 
-function findTurn(turns, timestamp) {
+/**
+ * The turn a record belongs to: the one whose [startedAt, endedAt] window
+ * contains it, else the nearest one within `maxGapMs`. pi writes the user
+ * message a few milliseconds before the turn opens, so an exact-window-only
+ * match left the first record of every conversation unattributed.
+ */
+function findTurn(turns, timestamp, maxGapMs = NEAREST_TURN_GAP_MS) {
   if (!Number.isFinite(timestamp) || timestamp === 0) return undefined;
   for (let index = turns.length - 1; index >= 0; index -= 1) {
     const turn = turns[index];
     if (timestamp >= turn.startedAt && timestamp <= turn.endedAt) return turn;
   }
-  return undefined;
+  let nearest;
+  let nearestGap = Number.POSITIVE_INFINITY;
+  for (const turn of turns) {
+    const gap =
+      timestamp < turn.startedAt
+        ? turn.startedAt - timestamp
+        : timestamp - turn.endedAt;
+    if (gap >= 0 && gap < nearestGap) {
+      nearestGap = gap;
+      nearest = turn;
+    }
+  }
+  return nearestGap <= maxGapMs ? nearest : undefined;
 }
 
 /** Milliseconds for a host timestamp field, or null when it has none. */
@@ -697,4 +1070,4 @@ function formatDuration(ms) {
   return `${minutes}m${String(seconds).padStart(2, "0")}s`;
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke, project, MAX_LIST_PAGES };
+module.exports = { onLoad, onUnload, onPanelInvoke, project, peakConcurrency, MAX_LIST_PAGES };

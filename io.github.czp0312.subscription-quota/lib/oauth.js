@@ -2,7 +2,11 @@
 
 const crypto = require("node:crypto");
 const http = require("node:http");
+const path = require("node:path");
 const { createAuthStore } = require("./auth-store");
+const { createCooldownLedger } = require("./cooldown-ledger.cjs");
+const { MAX_RESPONSE_BYTES, requestDigest, retryAfterMs } = require("./cooldown-guard.cjs");
+const { backoffDelayMs } = require("./refresh-policy.cjs");
 
 // Public OAuth client identifiers and endpoints used by PI's supported flows.
 // No client secrets, host credentials or private host RPC are used here.
@@ -98,6 +102,8 @@ function createAuth(pi, options = {}) {
   let stopped = false;
   const epochs = new Map();
   const refreshing = new Map();
+  // In-process cooldowns for the token endpoint, mirrored into the shared ledger.
+  const cooldowns = new Map();
   const epoch = (id) => epochs.get(id) ?? 0;
   const bump = (id) => epochs.set(id, epoch(id) + 1);
   const schema = (items) => ({ version: 2, accounts: items });
@@ -209,15 +215,67 @@ function createAuth(pi, options = {}) {
     if (active(flow) && clock() >= flow.expiresAt) end(flow, "error", "授权已超时，请重新登录");
     if (!active(flow)) throw fail("AUTH_CANCELLED", "授权操作已取消或过期");
   }
+  /**
+   * A cooldown for a token-endpoint request. `retryAt` is carried on the error
+   * so the panel can wait out the deadline instead of retrying into the limiter.
+   */
+  function coolingError(entry) {
+    return Object.assign(
+      fail("AUTH_HTTP", `授权请求被服务商限流（HTTP ${Number(entry.status) || 429}），请稍后重试`),
+      { retryAt: entry.retryAt, status: entry.status },
+    );
+  }
+  /** The on-disk cooldown ledger shared with the quota collectors, if reachable. */
+  async function ledgerFor() {
+    if (typeof pi?.plugin?.getDataPath !== "function") return null;
+    try {
+      const dir = await pi.plugin.getDataPath();
+      if (typeof dir !== "string" || !path.isAbsolute(dir)) return null;
+      return createCooldownLedger(path.join(dir, "quota-cooldowns.json"));
+    } catch {
+      return null;
+    }
+  }
   async function request(url, body, json = false) {
+    const request = {
+      url,
+      method: "POST",
+      timeoutMs: 8_000,
+      headers: { accept: "application/json", "content-type": json ? "application/json" : "application/x-www-form-urlencoded" },
+      body: json ? JSON.stringify(body) : new URLSearchParams(body).toString(),
+    };
+    // The token endpoint is throttled like every other request: a 429 here used
+    // to be retried immediately by the next poll, ignoring `Retry-After` and the
+    // deadline the ledger already knows about. Only a digest of the request is
+    // stored, never the refresh token it carries.
+    const digest = requestDigest(request);
+    const checkedAt = clock();
+    for (const [key, entry] of cooldowns) if (entry.retryAt <= checkedAt) cooldowns.delete(key);
+    let cooling = cooldowns.get(digest) ?? null;
+    try {
+      const persisted = (await ledgerFor())?.lookup(digest, checkedAt) ?? null;
+      if (persisted && (!cooling || persisted.retryAt > cooling.retryAt)) cooling = persisted;
+    } catch (error) {
+      // A damaged ledger must not block a sign-in; the next write repairs it.
+      if (error?.code !== "COOLDOWN_STORE") throw error;
+    }
+    if (cooling) throw coolingError(cooling);
     let response;
     try {
-      response = await pi.net.fetch({ url, method: "POST", timeoutMs: 8_000,
-        headers: { accept: "application/json", "content-type": json ? "application/json" : "application/x-www-form-urlencoded" },
-        body: json ? JSON.stringify(body) : new URLSearchParams(body).toString() });
+      response = await pi.net.fetch(request);
     } catch { throw fail("AUTH_NETWORK", "授权网络请求失败，请检查网络及插件权限后重试"); }
+    const hint = retryAfterMs(response.headers, clock());
+    if (response.status === 429 || (response.status === 503 && hint !== null)) {
+      const retryAt = Math.min(Number.MAX_SAFE_INTEGER, clock() + backoffDelayMs(0, undefined, hint));
+      const entry = { retryAt, status: response.status };
+      cooldowns.set(digest, entry);
+      try { (await ledgerFor())?.record(digest, entry, clock()); } catch { /* in-process cooldown still applies */ }
+      throw coolingError(entry);
+    }
+    const bodyText = typeof response.bodyText === "string" ? response.bodyText : "";
+    if (bodyText.length > MAX_RESPONSE_BYTES) throw fail("AUTH_INVALID_RESPONSE", "授权服务返回了过大的响应");
     let data;
-    try { data = JSON.parse(response.bodyText); } catch { throw fail("AUTH_INVALID_RESPONSE", "授权服务返回了无效响应"); }
+    try { data = JSON.parse(bodyText); } catch { throw fail("AUTH_INVALID_RESPONSE", "授权服务返回了无效响应"); }
     if (!data || typeof data !== "object" || Array.isArray(data)) throw fail("AUTH_INVALID_RESPONSE", "授权服务返回了无效响应");
     if (response.status < 200 || response.status >= 300) {
       if (data.error === "invalid_grant") throw fail("AUTH_EXPIRED", "授权已失效，请在插件内重新登录");
@@ -301,7 +359,16 @@ function createAuth(pi, options = {}) {
       }
       if (data.error || !text(data.access_token)) throw fail("AUTH_EXPIRED", "设备码授权被拒绝或已过期，请重新登录");
       await saveLogin(flow, { access: data.access_token, expires: null });
-    } catch (error) { if (active(flow)) end(flow, "error", safeError(error)); }
+    } catch (error) {
+      // A rate-limited poll is not a failed login: wait out the deadline the
+      // server (or the ledger) asked for instead of ending the device flow.
+      if (active(flow) && error?.code === "AUTH_HTTP" && Number.isFinite(error.retryAt)) {
+        flow.interval = Math.max(5_000, Math.min(60_000, error.retryAt - clock()));
+        scheduleDevice(flow);
+        return;
+      }
+      if (active(flow)) end(flow, "error", safeError(error));
+    }
   }
   async function openFlow(flow) {
     checkFlow(flow);

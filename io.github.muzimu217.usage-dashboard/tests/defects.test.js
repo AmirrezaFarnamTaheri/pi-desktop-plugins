@@ -197,9 +197,11 @@ describe("usage-dashboard page walk", () => {
         },
       },
       usage: {
-        // A bare array is what the simulator's default stub returns; the
-        // plugin must not read it as an empty history and publish a lie.
-        listTurns: async () => [{ turnId: "t-1", sessionId: "s-1", endedAt: Date.now(), inputTokens: 10 }],
+        // A bare array IS a valid one-page answer here: the repo's reference host
+        // (pihost/host.cjs) returns exactly that, and audit.test.js pins it. What
+        // must never be silently aggregated is a payload whose turns are not a list
+        // at all, because that reads as an empty history and publishes a lie.
+        listTurns: async () => ({ turns: "not-a-list" }),
       },
     };
     try {

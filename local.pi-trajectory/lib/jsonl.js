@@ -17,28 +17,96 @@
  * Read-only: the file is never written, and paths are restricted to the
  * sessions directory.
  */
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
 /**
- * Sessions directory.
+ * The host's data directory, resolved once and cached.
  *
- * `pi.plugin.getDataPath()` is async in the real facade, so the workbench branch
- * only applies when it hands back a plain string: joining a Promise into a path
- * used to throw `The "path" argument must be of type string`. Anything else (a
- * Promise, a throw) falls back to the default location.
+ * `pi.plugin.getDataPath()` is async and is the only correct source; the
+ * hard-coded `~/.pi-desktop/sessions` missed every non-default profile, and the
+ * old code only consulted the data path in a dead `workbench` branch. Callers
+ * `await primeDataPath()` before touching a file; everything below then stays
+ * synchronous, which keeps the reader usable from the projection.
+ */
+let dataPathBase = null;
+let dataPathPromise = null;
+let dataPathHost = null;
+// The host whose synchronous `getDataPath()` answer was already attempted.
+let syncHost = null;
+
+/**
+ * The host facade the cache belongs to.
+ *
+ * A different `pi` object is a different profile (the tests, and a re-mounted
+ * plugin, both hand over a fresh facade), so a path resolved against the old
+ * host must never answer for the new one.
+ */
+function currentHost() {
+  return globalThis.pi !== null && typeof globalThis.pi === "object" ? globalThis.pi : null;
+}
+
+/**
+ * The data path when the host answers synchronously.
+ *
+ * `sessionsDir()` is synchronous — `readStamp()` and the projection call it —
+ * so it cannot await `getDataPath()`. A host that returns the string directly
+ * is honoured on the spot; an async host is handled by `primeDataPath()`.
+ */
+function syncDataPath() {
+  try {
+    const value = globalThis.pi?.plugin?.getDataPath?.();
+    if (typeof value === "string" && value !== "") return value;
+  } catch {
+    // Fall through to the resolved cache or the default location.
+  }
+  return null;
+}
+
+async function primeDataPath(force = false) {
+  const host = currentHost();
+  if (force || dataPathHost !== host) {
+    dataPathBase = null;
+    dataPathPromise = null;
+    dataPathHost = host;
+    syncHost = null;
+  }
+  if (dataPathPromise !== null) return dataPathPromise;
+  dataPathPromise = (async () => {
+    try {
+      const base = await globalThis.pi?.plugin?.getDataPath?.();
+      if (typeof base === "string" && base !== "") dataPathBase = base;
+    } catch {
+      // No data path: the default location below is the fallback.
+    }
+    return dataPathBase;
+  })();
+  return dataPathPromise;
+}
+
+/**
+ * Sessions directory: `<data path>/sessions`, or the documented default when
+ * the host has not answered.
  */
 function sessionsDir() {
-  if (globalThis.pi?.app?.runtime === "workbench") {
-    try {
-      const base = globalThis.pi.plugin?.getDataPath?.();
-      if (typeof base === "string" && base !== "") return path.join(base, "sessions");
-    } catch {
-      // fall through to the default location
+  if (!(typeof dataPathBase === "string" && dataPathBase !== "")) {
+    // One synchronous attempt per host object: a host that answers with a
+    // promise simply leaves the path unresolved here (primeDataPath covers it),
+    // and a repeated call must not spawn another floating getDataPath().
+    const host = currentHost();
+    if (syncHost !== host) {
+      syncHost = host;
+      const sync = syncDataPath();
+      if (sync !== null) dataPathBase = sync;
     }
   }
-  return path.join(os.homedir(), ".pi-desktop", "sessions");
+  const base =
+    typeof dataPathBase === "string" && dataPathBase !== ""
+      ? dataPathBase
+      : path.join(os.homedir(), ".pi-desktop");
+  return path.join(base, "sessions");
 }
 
 /**
@@ -199,6 +267,18 @@ function normalizeUsage(usage) {
   };
 }
 /**
+ * A stable fingerprint of one prompt, used to collapse the repeats.
+ *
+ * The field used to be `${length}:${first 64 chars}` — cleartext in the
+ * snapshot, and, as the dedupe key, a lie: two different prompts of equal
+ * length whose first 64 characters matched became one snapshot. A digest is
+ * both opaque and collision-safe enough for this.
+ */
+function promptHash(content) {
+  return crypto.createHash("sha256").update(String(content), "utf8").digest("hex");
+}
+
+/**
  * Unpack `meta.modelSystem`, which is `{ beforeMessageId, messageJson, version }`
  * where `messageJson` is a JSON *string* holding the system message with named
  * `sections`. Returns null when the entry carries no prompt snapshot.
@@ -211,7 +291,7 @@ function readPromptAnatomy(modelSystem, messageId, timestamp) {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { messageId, timestamp, beforeMessageId: modelSystem.beforeMessageId ?? null, hash: String(raw.length), length: raw.length, sections: [], prompt: raw };
+    return { messageId, timestamp, beforeMessageId: modelSystem.beforeMessageId ?? null, hash: promptHash(raw), length: raw.length, sections: [], prompt: raw };
   }
   const sections = [];
   const source = parsed && typeof parsed === "object" ? parsed.sections : null;
@@ -229,7 +309,7 @@ function readPromptAnatomy(modelSystem, messageId, timestamp) {
     timestamp,
     beforeMessageId: modelSystem.beforeMessageId ?? null,
     version: modelSystem.version ?? null,
-    hash: `${content.length}:${content.slice(0, 64)}`,
+    hash: promptHash(content),
     length: content.length,
     sections,
     prompt: content,
@@ -366,4 +446,15 @@ function readStamp(sessionId) {
   }
 }
 
-module.exports = { sessionsDir, sessionFile, hasSource, readEntries, readSessionDetails, parseSessionDetails, normalizeUsage, readStamp };
+module.exports = {
+  primeDataPath,
+  sessionsDir,
+  sessionFile,
+  hasSource,
+  readEntries,
+  readSessionDetails,
+  parseSessionDetails,
+  normalizeUsage,
+  readStamp,
+  promptHash,
+};
