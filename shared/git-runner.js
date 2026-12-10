@@ -12,6 +12,10 @@ const fs = require('node:fs');
 const MAX_BUFFER = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 20_000;
 
+// Non-ASCII paths must come back readable: `git show --name-status` prints
+// octal-escaped, quoted paths when core.quotepath is left at its default, and
+// the panel feeds those paths straight back into `git diff`/`git blame`.
+const GIT_GLOBAL_ARGS = ['-c', 'core.quotepath=false'];
 function gitOptions(opts = {}) {
   return {
     encoding: 'utf8',
@@ -31,15 +35,58 @@ function makeGitError(error, stderr) {
   const message = String(stderr || '').trim() || error.message || 'git failed';
   const gitError = new Error(message);
   gitError.name = 'GitError';
-  gitError.code = 'GIT_FAILED';
+  gitError.code = error.code === 'ENAMETOOLONG' || error.code === 'ENOENT' ? 'INVALID_ARGUMENT' : 'GIT_FAILED';
   gitError.exitCode = typeof error.code === 'number' ? error.code : null;
   gitError.stderr = String(stderr || '');
   return gitError;
 }
 
+/**
+ * Decode a git C-quoted path ("docs/\344\270\255.md") back to UTF-8. With
+ * core.quotepath=false git only quotes paths holding quotes, backslashes or
+ * control characters; this keeps the round-trip safe on every git build.
+ */
+const C_ESCAPES = {
+  a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+};
+
+function unquoteGitPath(value) {
+  const text = String(value ?? '');
+  const quoted = text.length >= 2 && text.startsWith('"') && text.endsWith('"');
+  if (!quoted) return text;
+  const body = text.slice(1, -1);
+  let out = '';
+  let bytes = [];
+  const flush = () => {
+    if (!bytes.length) return;
+    out += Buffer.from(bytes).toString('utf8');
+    bytes = [];
+  };
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch !== '\\' || i === body.length - 1) {
+      flush();
+      out += ch;
+      continue;
+    }
+    const next = body[i + 1];
+    const octal = body.slice(i + 1, i + 4);
+    if (/^[0-7]{3}$/.test(octal)) {
+      bytes.push(Number.parseInt(octal, 8));
+      i += 3;
+      continue;
+    }
+    flush();
+    out += Object.hasOwn(C_ESCAPES, next) ? C_ESCAPES[next] : next;
+    i += 1;
+  }
+  flush();
+  return out;
+}
+
 function runGit(repoRoot, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    execFile('git', ['-C', repoRoot, ...args], gitOptions(opts), (error, stdout, stderr) => {
+    execFile('git', [...GIT_GLOBAL_ARGS, '-C', repoRoot, ...args], gitOptions(opts), (error, stdout, stderr) => {
       if (error) {
         reject(makeGitError(error, stderr));
         return;
@@ -51,7 +98,7 @@ function runGit(repoRoot, args, opts = {}) {
 
 function runGitSync(repoRoot, args, opts = {}) {
   try {
-    return execFileSync('git', ['-C', repoRoot, ...args], {
+    return execFileSync('git', [...GIT_GLOBAL_ARGS, '-C', repoRoot, ...args], {
       ...gitOptions(opts),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -166,6 +213,7 @@ module.exports = {
   isSafeRelativePath,
   isSafeRef,
   parseStatusPorcelain,
+  unquoteGitPath,
   workspaceChanges,
   changeState,
 };

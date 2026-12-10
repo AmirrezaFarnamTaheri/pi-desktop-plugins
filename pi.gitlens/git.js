@@ -13,22 +13,46 @@
  * fixtures without a real repository.
  */
 
-const { runGit, isSafeRelativePath, isSafeRef, parseStatusPorcelain } = require("./git-runner.cjs");
+const { runGit, isSafeRelativePath, isSafeRef, parseStatusPorcelain, unquoteGitPath } = require("./git-runner.cjs");
 
 /** One record per commit; fields are unit-separated, records are group-separated. */
 const LOG_FORMAT = [
   "%H", "%h", "%an", "%ae", "%aI", "%cI", "%D", "%s", "%b",
 ].join("%x1f") + "%x1e";
 
-/** Resolve the repository root for a candidate directory, or null when it is not a repo. */
-async function resolveRepoRoot(candidate) {
-  const output = await runGit(candidate, ["rev-parse", "--show-toplevel"], {
+/**
+ * Resolve the repository root and the workspace's prefix inside it ("" when
+ * the workspace is the root, "src/" when it is a subdirectory) in a single
+ * `git rev-parse` spawn. Returns null when the candidate is not a repository.
+ */
+async function resolveRepoContext(candidate) {
+  const output = await runGit(candidate, ["rev-parse", "--show-toplevel", "--show-prefix"], {
     timeoutMs: 8000,
   }).catch((error) => {
     if (/not a git repository/i.test(error.message || "")) return null;
     throw error;
   });
-  return output ? String(output).trim() || null : null;
+  if (!output) return null;
+  const [rootLine = "", prefixLine = ""] = String(output).split("\n");
+  const root = rootLine.trim();
+  if (!root) return null;
+  return { root, prefix: normalizeRepoPrefix(prefixLine) };
+}
+
+/** "" for the repository root, otherwise a safe "dir/" prefix. */
+function normalizeRepoPrefix(value) {
+  const raw = String(value || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!raw) return "";
+  if (!isSafeRelativePath(raw)) {
+    throw new Error(`git reported an unsafe repository prefix: ${raw}`);
+  }
+  return raw.endsWith("/") ? raw : `${raw}/`;
+}
+
+/** Resolve the repository root for a candidate directory, or null when it is not a repo. */
+async function resolveRepoRoot(candidate) {
+  const context = await resolveRepoContext(candidate);
+  return context ? context.root : null;
 }
 
 /** A branch name safe for create/switch/delete (first char alphanumeric). */
@@ -74,11 +98,40 @@ function parseNameStatus(output) {
     files.push({
       status,
       score: Number.isFinite(score) ? score : null,
-      path: fields[fields.length - 1],
-      origPath: fields.length > 2 ? fields[1] : null,
+      path: unquoteGitPath(fields[fields.length - 1]),
+      origPath: fields.length > 2 ? unquoteGitPath(fields[1]) : null,
     });
   }
   return files;
+}
+
+/**
+ * `--name-status` prints a rename as two tab fields ("old.md" / "new.md") while
+ * `--numstat` prints one brace-joined path ("docs/{old.md => new.md}"). Split
+ * both shapes into the same { path (new), origPath (old) } pair so the counts
+ * join on `path`.
+ */
+function splitNumstatPath(rawPath) {
+  const value = String(rawPath ?? "");
+  const arrow = value.indexOf(" => ");
+  if (arrow < 0) return { path: value, origPath: null };
+  const open = value.lastIndexOf("{", arrow);
+  const close = value.indexOf("}", arrow);
+  if (open >= 0 && close > arrow) {
+    const prefix = value.slice(0, open);
+    const from = value.slice(open + 1, arrow);
+    const to = value.slice(arrow + 4, close);
+    const suffix = value.slice(close + 1);
+    return {
+      path: unquoteGitPath(`${prefix}${to}${suffix}`),
+      origPath: unquoteGitPath(`${prefix}${from}${suffix}`),
+    };
+  }
+  const trimDir = (part) => part.replace(/\/+$/, "");
+  return {
+    path: unquoteGitPath(trimDir(value.slice(arrow + 4))),
+    origPath: unquoteGitPath(trimDir(value.slice(0, arrow))),
+  };
 }
 
 function parseNumstat(output) {
@@ -87,10 +140,12 @@ function parseNumstat(output) {
   for (const line of lines) {
     if (!line) continue;
     const [added, deleted, ...rest] = line.split("\t");
-    const filePath = rest.join("\t");
-    if (!filePath) continue;
+    const rawPath = rest.join("\t");
+    if (!rawPath) continue;
+    const { path: filePath, origPath } = splitNumstatPath(rawPath);
     files.push({
       path: filePath,
+      origPath,
       additions: added === "-" ? null : Number(added),
       deletions: deleted === "-" ? null : Number(deleted),
       binary: added === "-" || deleted === "-",
@@ -149,7 +204,7 @@ function parseBlameLinePorcelain(output) {
         current.summary = value;
         break;
       case "filename":
-        current.filename = value;
+        current.filename = unquoteGitPath(value);
         break;
       default:
         break;
@@ -196,7 +251,10 @@ function parseStashList(output) {
 module.exports = {
   LOG_FORMAT,
   runGit,
+  resolveRepoContext,
   resolveRepoRoot,
+  normalizeRepoPrefix,
+  unquoteGitPath,
   isSafeRelativePath,
   isSafeRef,
   isSafeBranchName,
@@ -204,6 +262,7 @@ module.exports = {
   parseLogRecords,
   parseNameStatus,
   parseNumstat,
+  splitNumstatPath,
   parseBlameLinePorcelain,
   parseBranchList,
   parseStashList,

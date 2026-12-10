@@ -169,6 +169,7 @@ let t = STRINGS.en;
 let locale = "en";
 let currentView = "overview";
 let repoRoot = null;
+let repoIsRoot = null;
 let workspace = null;
 let initialPanelState = null;
 let historyCache = null;
@@ -634,6 +635,7 @@ async function renderChanges() {
 
   pathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
   run();
+  renderStashBox(listPane, run);
 }
 
 function renderCommitBox(listPane) {
@@ -670,7 +672,7 @@ function renderCommitBox(listPane) {
     try {
       const result = await bridge("git.commit", {
         message,
-        stage: stageCheck.checked ? "all" : "tracked",
+        stage: stageCheck.checked ? stageMode() : "tracked",
         amend: amendCheck.checked,
       });
       toast(`${t.committed} ${result.sha} · ${result.subject}`, "ok");
@@ -684,6 +686,106 @@ function renderCommitBox(listPane) {
       commitBtn.disabled = false;
     }
   });
+}
+
+/**
+ * "all" stages the whole repository; when the opened project is a repository
+ * subdirectory the plugin only stages inside it ("project"), so a commit can
+ * never sweep files the user did not open.
+ */
+function stageMode() {
+  // git.state reports isRepoRoot; fall back to comparing the two paths.
+  if (repoIsRoot === false) return "project";
+  if (repoIsRoot === true) return "all";
+  if (!repoRoot || !workspace?.path) return "all";
+  const strip = (value) => String(value).replace(/[\\/]+$/, "");
+  return strip(repoRoot) === strip(workspace.path) ? "all" : "project";
+}
+
+/* ---- view: changes — stashes --------------------------------------------- */
+
+function renderStashBox(listPane, refreshChanges) {
+  const existing = listPane.querySelector(".stash-box");
+  if (existing) existing.remove();
+
+  const box = el("div", "stash-box");
+  const toolbar = el("div", "toolbar");
+  const messageInput = el("input", "input");
+  messageInput.placeholder = t.stashMessage;
+  const untrackedLabel = el("label", "", "");
+  const untrackedCheck = el("input");
+  untrackedCheck.type = "checkbox";
+  untrackedLabel.append(untrackedCheck, el("span", "", ` ${t.includeUntracked}`));
+  const stashBtn = el("button", "button primary", t.pushStash);
+  toolbar.append(messageInput, untrackedLabel, stashBtn);
+  const listBox = el("div");
+  box.append(toolbar, listBox);
+
+  // Keep the composer at the very bottom of the pane.
+  const commitBox = listPane.querySelector(".commit-box");
+  if (commitBox) listPane.insertBefore(box, commitBox);
+  else listPane.appendChild(box);
+
+  const renderList = (stashes) => {
+    listBox.textContent = "";
+    if (!stashes || !stashes.length) {
+      listBox.appendChild(emptyState(t.noStashes));
+      return;
+    }
+    const rows = stashes.map((stash, index) => {
+      const row = el("div", "stash-row");
+      row.append(
+        el("span", "ref", stash.ref),
+        el("span", "msg", stash.message || ""),
+      );
+      const actions = el("div", "actions");
+      const popBtn = el("button", "button", t.popStash);
+      popBtn.type = "button";
+      popBtn.addEventListener("click", () => runStash("pop", index, t.popped));
+      const dropBtn = el("button", "button danger", t.dropStash);
+      dropBtn.type = "button";
+      dropBtn.addEventListener("click", () => runStash("drop", index, t.dropped));
+      actions.append(popBtn, dropBtn);
+      row.appendChild(actions);
+      return row;
+    });
+    listBox.appendChild(grouped(rows));
+  };
+
+  const runStash = async (action, index, okLabel) => {
+    try {
+      const result = await bridge("git.stash", { action, index });
+      toast(`${okLabel} ${result.stashRef || ""}`.trim(), "ok");
+      renderList(result.stashes);
+      if (typeof refreshChanges === "function") refreshChanges();
+    } catch (error) {
+      toast(error.message || String(error), "error");
+    }
+  };
+
+  stashBtn.addEventListener("click", async () => {
+    const payload = { action: "push" };
+    const message = messageInput.value.trim();
+    if (message) payload.message = message;
+    if (untrackedCheck.checked) payload.includeUntracked = true;
+    stashBtn.disabled = true;
+    try {
+      const result = await bridge("git.stash", payload);
+      toast(result.created ? t.stashed : result.message, result.created ? "ok" : "");
+      messageInput.value = "";
+      untrackedCheck.checked = false;
+      renderList(result.stashes);
+      if (typeof refreshChanges === "function") refreshChanges();
+    } catch (error) {
+      toast(error.message || String(error), "error");
+    } finally {
+      stashBtn.disabled = false;
+    }
+  });
+
+  bridge("git.stash", { action: "list" })
+    .then((result) => renderList(result.stashes))
+    .catch(() => renderList([]));
 }
 
 /* ---- view: branches ------------------------------------------------------ */
@@ -946,6 +1048,7 @@ async function syncHostState() {
   const repoChanged = repoRoot !== state.repoRoot;
   const workspaceChanged = workspace?.path !== state.workspace?.path || workspace?.name !== state.workspace?.name;
   repoRoot = state.repoRoot;
+  repoIsRoot = state.isRepoRoot;
   workspace = state.workspace;
   applyHostAppearance(state.appearance);
   const switched = applyRequestedState(state.state);
@@ -984,6 +1087,7 @@ async function init() {
   try {
     const state = await bridge("git.state");
     repoRoot = state.repoRoot;
+    repoIsRoot = state.isRepoRoot;
     workspace = state.workspace;
     applyHostAppearance(state.appearance);
     if (!applyRequestedState(state.state)) activateView("overview");

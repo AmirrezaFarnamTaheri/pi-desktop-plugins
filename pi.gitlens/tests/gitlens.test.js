@@ -149,3 +149,361 @@ describe("canonical status and non-repository regression tests", () => {
     } finally { globalThis.pi = prevPi; fs.rmSync(folder, { recursive: true, force: true }); }
   });
 });
+
+// ---------------------------------------------------------------------------
+// real-repository regressions: command titles, project scoping, path encoding,
+// root caching, rename counts, blame range, path length, stash + view surfaces
+// ---------------------------------------------------------------------------
+
+const { execFileSync } = require("node:child_process");
+const fsReal = require("node:fs");
+const os = require("node:os");
+const pathReal = require("node:path");
+
+function gitIn(cwd, ...args) {
+  return execFileSync("git", ["-c", "core.quotepath=false", "-C", cwd, ...args], {
+    encoding: "utf8",
+  });
+}
+
+function makeRepo() {
+  const root = fsReal.mkdtempSync(pathReal.join(os.tmpdir(), "gitlens-repo-"));
+  gitIn(root, "init", "-q");
+  gitIn(root, "config", "user.email", "lens@example.com");
+  gitIn(root, "config", "user.name", "Git Lens");
+  gitIn(root, "config", "commit.gpgsign", "false");
+  gitIn(root, "config", "core.autocrlf", "false");
+  return root;
+}
+
+function writeFile(file, text) {
+  fsReal.mkdirSync(pathReal.dirname(file), { recursive: true });
+  fsReal.writeFileSync(file, text);
+}
+
+function commitAll(repo, message) {
+  gitIn(repo, "add", "-A");
+  gitIn(repo, "commit", "-q", "-m", message);
+}
+
+/** Point the plugin at one workspace and always clean the root cache after. */
+async function withWorkspace(workspacePath, run, ui = {}) {
+  const prevPi = globalThis.pi;
+  globalThis.pi = {
+    app: {
+      getLocale: async () => "en-US",
+      getAppearance: async () => ({ base: "dark", locale: "en-US" }),
+    },
+    commands: { register: async () => {}, unregister: async () => {} },
+    ui: { showToast: async () => {}, ...ui },
+    workspace: {
+      get: async () => ({ path: workspacePath, name: pathReal.basename(workspacePath) }),
+    },
+  };
+  try {
+    return await run();
+  } finally {
+    plugin.__test.invalidateRepoContext();
+    globalThis.pi = prevPi;
+  }
+}
+
+describe("command titles never register empty", () => {
+  it("falls back to English when a localisation is missing", () => {
+    const { commandTitle } = plugin.__test;
+    assert.equal(commandTitle("Git Lens: Open", undefined, true), "Git Lens: Open");
+    assert.equal(commandTitle("Git Lens: Open", "", true), "Git Lens: Open");
+    assert.equal(commandTitle("Git Lens: Open", "Git Lens: 打开", true), "Git Lens: 打开");
+    assert.equal(commandTitle("Git Lens: Open", "Git Lens: 打开", false), "Git Lens: Open");
+    assert.equal(commandTitle(undefined, undefined, true), "Git Lens");
+  });
+
+  it("registers a non-empty title for every command in en-US and zh-CN", async () => {
+    for (const locale of ["en-US", "zh-CN"]) {
+      const commands = new Map();
+      const prevPi = globalThis.pi;
+      globalThis.pi = {
+        app: { getLocale: async () => locale, getAppearance: async () => ({ base: "dark" }) },
+        commands: {
+          register: async (command) => commands.set(command.id, command),
+          unregister: async (id) => commands.delete(id),
+        },
+        ui: { showToast: async () => {} },
+        workspace: { get: async () => null },
+      };
+      try {
+        await plugin.onLoad();
+        assert.equal(commands.size, 5);
+        for (const [id, command] of commands) {
+          assert.equal(typeof command.title, "string", `${id} registered with no title (${locale})`);
+          assert.ok(command.title.trim().length > 0, `${id} has a blank title (${locale})`);
+        }
+        if (locale === "zh-CN") {
+          assert.match(commands.get("gitlens.open").title, /[\u4e00-\u9fff]/);
+        } else {
+          assert.equal(commands.get("gitlens.open").title, "Git Lens: Open");
+        }
+      } finally {
+        await plugin.onUnload();
+        globalThis.pi = prevPi;
+      }
+    }
+  });
+});
+
+describe("operations stay inside the opened project", () => {
+  it("scopes status to the project prefix when it is a repository subdirectory", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "changed\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "changed\n");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        const status = await plugin.onPanelInvoke("git.status", {});
+        assert.equal(status.project, "sub/");
+        const paths = [...status.staged, ...status.unstaged, ...status.untracked].map((e) => e.path);
+        assert.deepEqual(paths, ["sub/a.txt"]);
+        assert.ok(!paths.includes("root.txt"), "status leaked a file outside the project");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a bare add -A outside the project root and stages only inside it on request", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "changed\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "changed\n");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        await assert.rejects(
+          () => plugin.onPanelInvoke("git.commit", { message: "unsafe" }),
+          (error) => error.code === "INVALID_ARGUMENT" && /subdirectory/.test(error.message),
+        );
+        const staged = await plugin.onPanelInvoke("git.commit", { message: "scoped", stage: "project" });
+        assert.equal(staged.ok, true);
+        assert.equal(staged.project, "sub/");
+      });
+
+      const porcelain = gitIn(repo, "status", "--porcelain=v1");
+      assert.match(porcelain, /^\s?M root\.txt$/m, "a file outside the project was committed or staged");
+      assert.ok(!/a\.txt/.test(porcelain), "the project file should be committed, not pending");
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps changes outside the project in the worktree when stashing", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "changed\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "changed\n");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        const pushed = await plugin.onPanelInvoke("git.stash", { action: "push" });
+        assert.equal(pushed.created, true);
+        assert.equal(pushed.stashes.length, 1);
+      });
+      const porcelain = gitIn(repo, "status", "--porcelain=v1");
+      assert.match(porcelain, /^\s?M root\.txt$/m, "stash push swallowed a file outside the project");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        const popped = await plugin.onPanelInvoke("git.stash", { action: "pop", index: 0 });
+        assert.equal(popped.stashes.length, 0);
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("non-ASCII paths round-trip", () => {
+  it("returns readable paths from git.show and accepts them in git.diff / git.blame", async () => {
+    const repo = makeRepo();
+    const relative = "docs/中文文件.md";
+    try {
+      writeFile(pathReal.join(repo, "docs", "中文文件.md"), "第一行\n第二行\n");
+      commitAll(repo, "add unicode file");
+      fsReal.appendFileSync(pathReal.join(repo, "docs", "中文文件.md"), "第三行\n");
+
+      await withWorkspace(repo, async () => {
+        const shown = await plugin.onPanelInvoke("git.show", { ref: "HEAD" });
+        assert.equal(shown.files.length, 1);
+        const shownPath = shown.files[0].path;
+        assert.equal(shownPath, relative);
+        assert.ok(!shownPath.includes("\\"), `path came back octal-escaped: ${shownPath}`);
+        assert.ok(!shownPath.startsWith('"'), `path came back quoted: ${shownPath}`);
+
+        const diff = await plugin.onPanelInvoke("git.diff", { path: shownPath, patch: true });
+        assert.equal(diff.files.length, 1);
+        assert.ok(diff.patch && diff.patch.includes("第三行"), "diff patch did not carry the file body");
+
+        const blame = await plugin.onPanelInvoke("git.blame", { path: shownPath });
+        assert.equal(blame.ok, true);
+        assert.ok(blame.lines.length >= 2);
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("repository root caching", () => {
+  it("resolves the root once for repeated calls and re-resolves after invalidation", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "a.txt"), "a\n");
+      commitAll(repo, "init");
+      await withWorkspace(repo, async () => {
+        const { repoContextStats, invalidateRepoContext } = plugin.__test;
+        const before = repoContextStats.resolves;
+        await plugin.onPanelInvoke("git.status", {});
+        await plugin.onPanelInvoke("git.log", {});
+        await plugin.onPanelInvoke("git.state", {});
+        assert.equal(repoContextStats.resolves - before, 1, "the root was re-resolved per call");
+        invalidateRepoContext();
+        await plugin.onPanelInvoke("git.status", {});
+        assert.equal(repoContextStats.resolves - before, 2, "invalidation did not force a re-resolve");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("rename counts and blame range", () => {
+  it("joins --numstat rename paths to --name-status rows", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "docs", "with space.md"), "one\ntwo\n");
+      commitAll(repo, "add file");
+      gitIn(repo, "mv", "docs/with space.md", "docs/with space renamed.md");
+      commitAll(repo, "rename file");
+
+      await withWorkspace(repo, async () => {
+        const shown = await plugin.onPanelInvoke("git.show", { ref: "HEAD" });
+        assert.equal(shown.files.length, 1);
+        const [file] = shown.files;
+        assert.equal(file.status, "R");
+        assert.equal(file.path, "docs/with space renamed.md");
+        assert.equal(file.origPath, "docs/with space.md");
+        assert.equal(typeof file.additions, "number", "rename row has no additions");
+        assert.equal(typeof file.deletions, "number", "rename row has no deletions");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the line range git actually returned", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "src", "app.js"), "one\ntwo\nthree\nfour\nfive\n");
+      commitAll(repo, "init");
+      await withWorkspace(repo, async () => {
+        const openEnded = await plugin.onPanelInvoke("git.blame", { path: "src/app.js", startLine: 3 });
+        assert.equal(openEnded.startLine, 3);
+        assert.equal(openEnded.endLine, 5, "open-ended blame reported a wrong endLine");
+
+        const inverted = await plugin.onPanelInvoke("git.blame", { path: "src/app.js", startLine: 5, endLine: 2 });
+        assert.equal(inverted.startLine, 5);
+        assert.equal(inverted.endLine, 5);
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("handle validation", () => {
+  it("rejects an over-long path with INVALID_ARGUMENT instead of a spawn error", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "a.txt"), "a\n");
+      commitAll(repo, "init");
+      await withWorkspace(repo, async () => {
+        await assert.rejects(
+          () => plugin.onPanelInvoke("git.blame", { path: "a".repeat(1_000_000) }),
+          (error) => error.code === "INVALID_ARGUMENT" && /at most/.test(error.message),
+        );
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("command effects are visible", () => {
+  it("reveals the work panel and logs a refused toast instead of failing silently", async () => {
+    const recorded = [];
+    const warnings = [];
+    const commands = new Map();
+    const prevPi = globalThis.pi;
+    const prevWarn = console.warn;
+    globalThis.pi = {
+      app: { getLocale: async () => "en-US", getAppearance: async () => ({ base: "dark" }) },
+      commands: {
+        register: async (command) => commands.set(command.id, command),
+        unregister: async (id) => commands.delete(id),
+      },
+      ui: {
+        showToast: async () => {
+          const error = new Error("PermissionError: ui.showToast refused");
+          error.code = "PERMISSION_DENIED";
+          throw error;
+        },
+        revealView: async (input) => recorded.push(input),
+      },
+      workspace: { get: async () => null },
+    };
+    console.warn = (message) => warnings.push(String(message));
+    try {
+      await plugin.onLoad();
+      const result = await commands.get("gitlens.openBranches").run();
+      assert.equal(result.ok, true);
+      assert.equal(result.revealed, true);
+      assert.equal(result.toastShown, false);
+      assert.deepEqual(recorded, [{ viewId: "git" }]);
+      assert.ok(
+        warnings.some((line) => /showToast failed/.test(line)),
+        "a refused toast was swallowed without a log line",
+      );
+      assert.ok(result.note && result.note.length > 0);
+    } finally {
+      console.warn = prevWarn;
+      await plugin.onUnload();
+      globalThis.pi = prevPi;
+    }
+  });
+
+  it("wires every renderer bridge channel, including git.stash", () => {
+    const rendererSource = fsReal.readFileSync(
+      pathReal.join(__dirname, "..", "renderer", "panel.js"),
+      "utf8",
+    );
+    const mainSource = fsReal.readFileSync(pathReal.join(__dirname, "..", "main.js"), "utf8");
+    const channels = new Set();
+    for (const match of rendererSource.matchAll(/bridge\("([a-z]+\.[a-zA-Z]+)"/g)) channels.add(match[1]);
+    assert.ok(channels.has("git.stash"), "the renderer never calls git.stash");
+    for (const channel of channels) {
+      assert.ok(
+        mainSource.includes(`case "${channel}":`),
+        `renderer channel ${channel} has no onPanelInvoke handler`,
+      );
+    }
+    assert.match(rendererSource, /bridge\("git\.stash", \{ action: "list" \}\)/);
+    assert.match(rendererSource, /\{ action: "push" \}/);
+    assert.match(rendererSource, /runStash\("pop"/);
+    assert.match(rendererSource, /runStash\("drop"/);
+  });
+});

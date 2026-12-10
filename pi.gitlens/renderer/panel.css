@@ -762,6 +762,19 @@ label {
 .commit-box .toolbar { padding: 0; }
 .commit-box .button.primary { height: 28px; }
 
+/* ---- stashes ---------------------------------------------------------- */
+
+.stash-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  border-top: 0.5px solid var(--separator);
+}
+
+.stash-box .toolbar { padding: 6px 8px 4px; }
+.stash-box .toolbar .input { flex: 1; }
+
 /* ---- blame ----------------------------------------------------------- */
 
 .blame-table {
