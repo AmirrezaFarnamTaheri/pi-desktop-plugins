@@ -100,6 +100,11 @@ function graphSlice(graph, opts) {
 		);
 	} else {
 		const edge = opts.edge ?? FIELDS.dependsOn;
+		if (!graph.forward?.[edge] || !graph.reverse?.[edge]) {
+			throw new Error(
+				`Unknown edge kind "${edge}"; expected one of: ${Object.keys(graph.forward ?? {}).join(", ")}.`,
+			);
+		}
 		walk((id) => {
 			const out = (graph.forward[edge].get(id) ?? []).map((to) => ({
 				to,

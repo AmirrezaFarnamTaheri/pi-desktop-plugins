@@ -35,6 +35,7 @@ and asks the view to switch to that page.
 | Permission | Why |
 |---|---|
 | `ui.view` | the ThinkRail tab in the right work panel |
+| `notify` | the toast both commands show, telling you where the panel is (`ui.showToast`) |
 | `agent.tool.register` | the 7 tools |
 | `agent.prompt.inject` | the 11 skills |
 | `agent.extension` | one module, `extensions/workflow-rule.mjs` — the standing rule plus the `tool_call` gate. It runs inside the agent process with the agent's tool permissions, so it is **not** covered by the fs gateway below. No imports, no fs, no network. |

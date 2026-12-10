@@ -238,12 +238,12 @@ class SpecIndex {
 			for (const rel of rels) {
 				const hit = meta.get(rel);
 				if (hit) {
-					found.push({ rel, size: hit.size, mtimeMs: hit.mtimeMs });
+					found.push({ rel, size: hit.size, mtimeMs: hit.mtimeMs, ctimeMs: hit.ctimeMs });
 					continue;
 				}
 				try {
 					const stat = await this.fio.stat(rel);
-					found.push({ rel, size: stat.size, mtimeMs: stat.mtimeMs });
+					found.push({ rel, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs });
 				} catch {
 					this.truncated = true;
 				}
@@ -291,7 +291,7 @@ class SpecIndex {
 					}
 					if (!child.endsWith(SPEC_FILE_EXTENSION)) continue;
 					if (typeof entry.size !== "number" || typeof entry.mtimeMs !== "number") { this.truncated = true; continue; }
-					found.push({ rel: child, size: entry.size, mtimeMs: entry.mtimeMs });
+					found.push({ rel: child, size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs });
 				}
 			}
 		};
@@ -321,10 +321,19 @@ class SpecIndex {
 		const specs = [];
 		let changed = false;
 
-		for (const { rel, size, mtimeMs } of await this.walk()) {
+		for (const { rel, size, mtimeMs, ctimeMs } of await this.walk()) {
 			seen.add(rel);
 			let entry = this.cache.get(rel);
-			if (options.fresh || !entry || entry.mtimeMs !== mtimeMs || entry.size !== size) {
+			// A cache hit is only trusted when the host proved the file unchanged: the walk entry
+			// carries no ctime on the shape this host returns, and size+mtime alone cannot see a
+			// same-size edit whose mtime was restored (git checkout, touch -r, backup restore).
+			const unchanged =
+				entry !== undefined &&
+				entry.size === size &&
+				entry.mtimeMs === mtimeMs &&
+				typeof ctimeMs === "number" &&
+				entry.ctimeMs === ctimeMs;
+			if (options.fresh || !unchanged) {
 				let content;
 				try {
 					content = await this.fio.readText(rel);
@@ -334,13 +343,14 @@ class SpecIndex {
 					continue;
 				}
 				const { frontmatter } = parseFile(content);
-				entry = {
-					rel,
-					mtimeMs,
-					size,
-					content: isSpec(frontmatter) ? content : "",
-					frontmatter,
-				};
+			entry = {
+				rel,
+				mtimeMs,
+				size,
+				ctimeMs: ctimeMs ?? null,
+				content: isSpec(frontmatter) ? content : "",
+				frontmatter,
+			};
 				this.cache.set(rel, entry);
 				changed = true;
 			}

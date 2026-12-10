@@ -35,7 +35,7 @@ function textTool({ name, description, risk = "low", parameters, run }) {
 		schema: parameters,
 		async execute(args, ctx) {
 			try {
-				const invoke = () => run(args ?? {}, ctx);
+				const invoke = () => run(args ?? {}, ctx ?? {});
 				const result = await (risk === "low" ? invoke() : serializeMutation(invoke));
 				if (result !== null && typeof result === "object" && typeof result.error === "string") {
 					return { error: result.error };

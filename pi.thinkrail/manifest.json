@@ -118,6 +118,7 @@
   },
   "permissions": [
     "ui.view",
+    "notify",
     "agent.tool.register",
     "agent.prompt.inject",
     "agent.extension",

@@ -161,6 +161,39 @@ function docList(doc, key) {
 	return values.filter((v) => v !== null && v !== undefined).map(String);
 }
 
+function describeValue(value) {
+	if (value === null) return "null";
+	if (Array.isArray(value)) return "an array";
+	if (typeof value === "object") return "an object";
+	if (typeof value === "string") return "a string";
+	return `a ${typeof value}`;
+}
+
+/** set only writes scalars: a map/list would be dropped by toFrontmatter after the write. */
+function scalarSetError(key, value) {
+	return {
+		error: `set.${key} must be a scalar value (string, number or boolean); got ${describeValue(value)}. A map would be dropped when the file is read back, so the edit is refused. Use remove to drop a field.`,
+	};
+}
+
+/** addList/removeList need real arrays; a string would otherwise be spread per character. */
+function listEditEntries(value, key, kind) {
+	if (!Array.isArray(value)) {
+		return {
+			error: `${kind}["${key}"] must be an array of ids; got ${describeValue(value)}. Pass [\"root-goal\"] instead of \"root-goal\".`,
+		};
+	}
+	const entries = [];
+	for (const entry of value) {
+		if (entry === null || typeof entry === "object") {
+			return { error: `${kind}["${key}"] must contain only scalar ids; got ${describeValue(entry)}.` };
+		}
+		const text = String(entry);
+		if (text !== "") entries.push(text);
+	}
+	return { entries };
+}
+
 /**
  *
  *
@@ -178,11 +211,20 @@ function updateFrontmatterText(fileText, edit) {
 		return { error: "File frontmatter is not valid YAML." };
 	}
 
+	for (const [name, value] of [["addList", edit.addList], ["removeList", edit.removeList]]) {
+		if (value === undefined) continue;
+		if (value === null || typeof value !== "object" || Array.isArray(value)) {
+			return { error: `${name} must be an object keyed by list field name; got ${describeValue(value)}.` };
+		}
+	}
+
 	for (const [key, value] of Object.entries(edit.set ?? {})) {
 		if (key === FIELDS.id) return { error: "Cannot rename a spec's id via set." };
 		if (LIST_FIELDS.includes(key)) {
 			return { error: `Use addList/removeList to edit the list field "${key}".` };
 		}
+		if (value === undefined) continue;
+		if (value === null || typeof value === "object") return scalarSetError(key, value);
 		doc.set(key, value);
 	}
 	for (const key of edit.remove ?? []) {
@@ -193,12 +235,22 @@ function updateFrontmatterText(fileText, edit) {
 	}
 	for (const field of LIST_FIELDS) {
 		const add = edit.addList?.[field];
-		if (add?.length) doc.set(field, doc.createNode([...new Set([...docList(doc, field), ...add])]));
+		if (add !== undefined) {
+			const parsed = listEditEntries(add, field, "addList");
+			if ("error" in parsed) return { error: parsed.error };
+			if (parsed.entries.length > 0) {
+				doc.set(field, doc.createNode([...new Set([...docList(doc, field), ...parsed.entries])]));
+			}
+		}
 		const remove = edit.removeList?.[field];
-		if (remove?.length) {
-			const next = docList(doc, field).filter((v) => !remove.includes(v));
-			if (next.length) doc.set(field, doc.createNode(next));
-			else doc.delete(field);
+		if (remove !== undefined) {
+			const parsed = listEditEntries(remove, field, "removeList");
+			if ("error" in parsed) return { error: parsed.error };
+			if (parsed.entries.length > 0) {
+				const next = docList(doc, field).filter((v) => !parsed.entries.includes(v));
+				if (next.length) doc.set(field, doc.createNode(next));
+				else doc.delete(field);
+			}
 		}
 	}
 

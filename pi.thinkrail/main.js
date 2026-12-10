@@ -97,7 +97,12 @@ async function announce(pi, view) {
 	const strings = MESSAGES[locale] ?? MESSAGES.en;
 	const page = strings.specs;
 	console.log(`[thinkrail] ${VIEW_ID}/${view} requested`);
-	await pi.ui.showToast(strings.toast(page), "info").catch(() => {});
+	try {
+		await pi.ui.showToast(strings.toast(page), "info");
+	} catch (error) {
+		// `notify` is declared in the manifest; if the host still refuses, say so instead of hiding it.
+		console.warn(`[thinkrail] could not announce ${VIEW_ID}/${view}: ${error?.message ?? error}`);
+	}
 }
 
 async function onUnload() {

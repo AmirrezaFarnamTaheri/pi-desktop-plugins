@@ -39,6 +39,9 @@ function scaffoldBody(type) {
 	return `${headings.map((h) => `## ${h}\n`).join("\n")}`;
 }
 
+/** Ids must stay usable in flow lists and links: no whitespace, no newlines. */
+const SPEC_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
 const stringList = (description) => ({
 	type: "array",
 	items: { type: "string" },
@@ -170,6 +173,9 @@ const specGraph = textTool({
 		if (!SLICE_DIRECTIONS.includes(args.direction)) {
 			return { error: `spec_graph requires \`direction\` to be one of: ${SLICE_DIRECTIONS.join(", ")}.` };
 		}
+		if (args.edge !== undefined && !LINK_KINDS.includes(args.edge)) {
+			return { error: `spec_graph requires \`edge\` to be one of: ${LINK_KINDS.join(", ")}.` };
+		}
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
 		const graph = await index.graph();
@@ -240,6 +246,11 @@ const specCreate = textTool({
 		}
 		if (typeof args.id !== "string" || args.id.trim() === "") {
 			return { error: "spec_create requires a non-empty `id` string." };
+		}
+		if (!SPEC_ID_PATTERN.test(args.id)) {
+			return {
+				error: `spec_create requires \`id\` to match ${SPEC_ID_PATTERN} (letters, digits, dot, underscore, colon and dash; no spaces or newlines).`,
+			};
 		}
 		if (typeof args.type !== "string" || !SPEC_TYPES.includes(args.type)) {
 			return { error: `spec_create requires \`type\` to be one of: ${SPEC_TYPES.join(", ")}.` };
@@ -410,7 +421,7 @@ const specValidate = textTool({
 	async run(_args, exec) {
 		const pi = host();
 		const index = indexFor(exec.sessionId, pi);
-		const graph = await index.graph();
+		const graph = await index.graph({ fresh: true });
 		if (index.truncated) return { error: "Spec index is incomplete; validation cannot establish graph integrity." };
 		const count = graph.nodes.size;
 		const header = `[thinkrail-state] specs=${count}`;
