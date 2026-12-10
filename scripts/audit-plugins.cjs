@@ -28,7 +28,6 @@ const SHARED_TARGETS = [
     name: 'appearance.js',
     canonical: 'shared/appearance.js',
     copies: [
-      'io.github.xideadev.skill-hub/renderer/appearance.js',
       'pi.gitlens/renderer/appearance.js',
       'pi.thinkrail/renderer/appearance.js',
       'io.github.muzimu217.usage-dashboard/renderer/appearance.js',
@@ -40,7 +39,6 @@ const SHARED_TARGETS = [
     name: 'appearance-boot.js',
     canonical: 'shared/appearance-boot.js',
     copies: [
-      'io.github.xideadev.skill-hub/renderer/appearance-boot.js',
       'pi.gitlens/renderer/appearance-boot.js',
       'pi.thinkrail/renderer/appearance-boot.js',
       'io.github.muzimu217.usage-dashboard/renderer/appearance-boot.js',
@@ -53,7 +51,6 @@ const SHARED_TARGETS = [
     canonical: 'shared/prompt-compose.js',
     copies: [
       'io.github.xideadev.skill-hub/src/prompt-compose.js',
-      'cn.star.user-profile/src/prompt-compose.js',
     ],
   },
   {
