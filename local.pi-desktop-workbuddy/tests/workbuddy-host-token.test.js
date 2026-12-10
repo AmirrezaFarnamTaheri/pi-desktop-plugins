@@ -1,0 +1,302 @@
+'use strict';
+
+/**
+ * The persistent host token.
+ *
+ * PI-Desktop declares this provider with an API-key `authKind`, so the only
+ * credential the host can send is the value the operator pasted into the
+ * provider's API-key field. That value is `<dataPath>/shim-token.txt`: minted
+ * once with mode 0600, reused by every later run, and never deleted on unload.
+ * These tests pin the parts the strict bearer check depends on, so the endpoint
+ * cannot drift back into "the host gets a 401 and there is no way to fix it".
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const { createWorkBuddyShim, ensureHostToken } = require('../lib/shim.js');
+const wb = require('../main.js');
+
+/** Stand-ins for the pool, upstream client and catalog the shim reads. */
+function fakes() {
+  return {
+    pool: {
+      status: () => ({ count: 0, cooling: 0 }),
+      acquire: async () => undefined,
+      refreshAccount: async () => {},
+      penalize: () => {},
+    },
+    client: {
+      prepareChatBody: (raw) => ({ body: raw }),
+      chatStream: async () => ({ ok: false, kind: 'server', status: 503, message: 'stub' }),
+    },
+    catalog: {
+      visible: () => [{ id: 'glm-5.3', name: 'GLM-5.3' }],
+      current: () => [{ id: 'glm-5.3', name: 'GLM-5.3' }],
+    },
+  };
+}
+
+/** A throwaway directory, removed when the test finishes. */
+function scratchDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'wb-token-'));
+}
+
+/** Start one shim on an ephemeral port and collect everything it logs. */
+async function startShim(options) {
+  const logs = [];
+  const record = (...args) => logs.push(args.map((value) => String(value)).join(' '));
+  const shim = createWorkBuddyShim({
+    ...fakes(),
+    port: 0,
+    logger: { info: record, warn: record, error: record },
+    ...(options || {}),
+  });
+  await shim.ready;
+  return { shim, logs, port: shim.port() };
+}
+
+/** One HTTP round trip; resolves the status, the body text and the headers. */
+function request(port, route, options) {
+  const opts = options || {};
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: route,
+        method: opts.method || 'GET',
+        headers: opts.headers || {},
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          body: Buffer.concat(chunks).toString('utf8'),
+          headers: res.headers,
+        }));
+      },
+    );
+    req.on('error', reject);
+    if (opts.body !== undefined) req.write(opts.body);
+    req.end();
+  });
+}
+
+test('the persistent token authenticates with no per-run secret involved', async () => {
+  const dir = scratchDir();
+  const file = path.join(dir, 'shim-token.txt');
+  const minted = ensureHostToken(file);
+  assert.match(minted, /^[0-9a-f]{64}$/, 'the token is 32 random bytes as hex');
+
+  const realRandomBytes = crypto.randomBytes;
+  let shim;
+  try {
+    // An empty per-run secret is the strongest form of "not involved": the only
+    // way this request can be accepted is the token read from the file.
+    crypto.randomBytes = () => Buffer.alloc(0);
+    shim = createWorkBuddyShim({ ...fakes(), port: 0, tokenPath: file });
+    await shim.ready;
+    assert.equal(shim.token(), '', 'this run minted no secret');
+    assert.equal(shim.hostToken(), minted);
+    assert.equal(shim.tokenPath(), file);
+
+    const res = await request(shim.port(), '/v1/models', { headers: { authorization: 'Bearer ' + minted } });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).data[0].id, 'glm-5.3');
+  } finally {
+    crypto.randomBytes = realRandomBytes;
+    if (shim) await shim.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a wrong, truncated, extended or mis-schemed token still gets a bare 401', async () => {
+  const dir = scratchDir();
+  const file = path.join(dir, 'shim-token.txt');
+  const token = ensureHostToken(file);
+  const { shim, port } = await startShim({ tokenPath: file });
+  try {
+    // A single flipped character, so the value is the right length and still wrong.
+    const flipped = (token[0] === 'a' ? 'b' : 'a') + token.slice(1);
+    const cases = [
+      ['truncated', 'Bearer ' + token.slice(0, -1)],
+      ['extended', 'Bearer ' + token + 'z'],
+      ['one character changed', 'Bearer ' + flipped],
+      ['all zeroes, right length', 'Bearer ' + '0'.repeat(token.length)],
+      ['the host key-less sentinel', 'Bearer pi-desktop-no-auth'],
+      ['empty bearer', 'Bearer '],
+      ['the bare token, no scheme', 'Bearer+'.replace('+', '') + token],
+    ];
+    for (const [name, authorization] of cases) {
+      const res = await request(port, '/v1/models', { headers: { authorization } });
+      assert.equal(res.status, 401, name + ' must be refused');
+      assert.equal(res.body, '', name + ' must get no body');
+      assert.equal(res.headers['content-length'], '0', name + ' must declare an empty body');
+    }
+
+    const missing = await request(port, '/v1/models', {});
+    assert.equal(missing.status, 401, 'a missing header must be refused');
+    assert.equal(missing.body, '');
+
+    const accepted = await request(port, '/v1/models', { headers: { authorization: 'Bearer ' + token } });
+    assert.equal(accepted.status, 200, 'the file token itself must work');
+  } finally {
+    await shim.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the file is created once with mode 0600 and reused across two loads', async () => {
+  const dir = scratchDir();
+  const file = path.join(dir, 'shim-token.txt');
+  try {
+    const first = ensureHostToken(file);
+    assert.match(first, /^[0-9a-f]{64}$/);
+    const stat = fs.statSync(file);
+    if (process.platform !== 'win32') {
+      // Node on Windows maps `mode` onto the read-only bit only, so the POSIX
+      // permission can only be asserted where the platform implements it.
+      assert.equal(stat.mode & 0o777, 0o600, 'the token file must be private to its owner');
+    }
+
+    // Second load: same token, same file, no rewrite.
+    assert.equal(ensureHostToken(file), first);
+    assert.equal(ensureHostToken(file), first);
+    assert.equal(fs.readFileSync(file, 'utf8').trim(), first);
+
+    const one = await startShim({ tokenPath: file });
+    try {
+      assert.equal(one.shim.hostToken(), first);
+      const res = await request(one.port, '/v1/models', { headers: { authorization: 'Bearer ' + first } });
+      ['the bare token, no scheme', token],
+    } finally {
+      await one.shim.close();
+    }
+
+    const two = await startShim({ tokenPath: file });
+    try {
+      assert.equal(two.shim.hostToken(), first, 'a second load must reuse the first token');
+      const res = await request(two.port, '/v1/models', { headers: { authorization: 'Bearer ' + first } });
+      assert.equal(res.status, 200);
+    } finally {
+      await two.shim.close();
+    }
+    // close() is not a revoke: the file is the host's credential.
+    assert.equal(fs.readFileSync(file, 'utf8').trim(), first);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the token never reaches a response body, a header or a log line', async () => {
+  const dir = scratchDir();
+  const file = path.join(dir, 'shim-token.txt');
+  const token = ensureHostToken(file);
+  const { shim, logs, port } = await startShim({ tokenPath: file });
+  const bodies = [];
+  const headers = [];
+  try {
+    const calls = [
+      request(port, '/healthz', {}),
+      request(port, '/v1/models', { headers: { authorization: 'Bearer ' + token } }),
+      request(port, '/v1/models', { headers: { authorization: 'Bearer ' + token.slice(0, -1) } }),
+      request(port, '/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'glm-5.3', messages: [] }),
+      }),
+      request(port, '/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer pi-desktop-no-auth', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'glm-5.3', messages: [] }),
+      }),
+    ];
+    for (const res of await Promise.all(calls)) {
+      bodies.push(res.body);
+      headers.push(JSON.stringify(res.headers));
+    }
+    for (const body of bodies) assert.equal(body.includes(token), false, 'no response body may carry the token');
+    for (const header of headers) assert.equal(header.includes(token), false, 'no response header may carry the token');
+    for (const line of logs) assert.equal(line.includes(token), false, 'no log line may carry the token');
+  } finally {
+    await shim.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the provider is declared with an API-key authKind so the host sends the key', () => {
+  // With `authKind: "none"` the host deletes the credential before sending, so a
+  // strict shim could never be reached from PI-Desktop.
+  for (const region of ['cn', 'global']) {
+    const descriptor = wb.descriptorFor(region);
+    assert.equal(descriptor.authKind, 'api_key');
+    assert.ok(descriptor.baseUrl.startsWith('http://127.0.0.1:'));
+    assert.ok(descriptor.models.length > 0, 'an API-key provider must still declare models');
+  }
+});
+
+test('the plugin mints the token at load, reports only its path, and keeps it across unload', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-plugin-token-'));
+  const file = path.join(dataDir, 'shim-token.txt');
+  const prevPi = globalThis.pi;
+  const commands = new Map();
+  const currentSettings = { enabled: false, distribution: 'priority' };
+
+  globalThis.pi = {
+    plugin: {
+      getDataPath: () => dataDir,
+      getManifest: () => ({ id: 'local.pi-desktop-workbuddy', version: '1.0.7' }),
+      getSettings: async () => ({ ...currentSettings }),
+      setSettings: async (next) => Object.assign(currentSettings, next),
+    },
+    commands: {
+      register: async (c) => commands.set(c.id, c),
+      unregister: async (id) => commands.delete(id),
+    },
+    services: {
+      register: async (s) => new Map().set(s.id, s),
+      unregister: async () => {},
+    },
+    events: { on() {}, off() {}, emit() {} },
+    ui: { showToast: async () => {}, openPanel: async () => {} },
+  };
+
+  try {
+    await wb.onLoad();
+    assert.ok(fs.existsSync(file), 'the token file is created at load');
+    const token = fs.readFileSync(file, 'utf8').trim();
+    assert.match(token, /^[0-9a-f]{64}$/);
+
+    const status = await wb.onPanelInvoke('xd.status');
+    assert.equal(status.hostToken.path, file, 'the panel must name the exact file');
+    assert.equal(status.hostToken.present, true);
+    assert.equal(JSON.stringify(status).includes(token), false, 'the status document must not carry the token');
+
+    const doc = await wb.onPanelInvoke('xd.doctor');
+    const finding = doc.findings.find((entry) => entry.id === 'host-credential');
+    assert.ok(finding, 'the connection check must have a host-credential row');
+    assert.equal(finding.ok, true);
+    assert.ok(finding.detail.includes(file), 'the row must name the exact file');
+    assert.ok(finding.detail.includes('API key'), 'the row must say where the token goes');
+    assert.equal(finding.detail.includes(token), false);
+    assert.equal(doc.report.includes(token), false);
+
+    await wb.onUnload();
+    assert.ok(fs.existsSync(file), 'onUnload must not delete the host credential');
+    assert.equal(fs.readFileSync(file, 'utf8').trim(), token);
+
+    await wb.onLoad();
+    assert.equal(fs.readFileSync(file, 'utf8').trim(), token, 'a second load reuses the same token');
+    await wb.onUnload();
+  } finally {
+    globalThis.pi = prevPi;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

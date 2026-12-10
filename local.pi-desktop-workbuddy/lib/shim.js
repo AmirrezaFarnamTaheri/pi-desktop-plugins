@@ -17,11 +17,14 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var shim_exports = {};
 __export(shim_exports, {
-  createWorkBuddyShim: () => createWorkBuddyShim
+  createWorkBuddyShim: () => createWorkBuddyShim,
+  ensureHostToken: () => ensureHostToken
 });
 module.exports = __toCommonJS(shim_exports);
 var import_node_crypto = require("node:crypto");
+var import_node_fs = require("node:fs");
 var import_node_http = require("node:http");
+var import_node_path = require("node:path");
 var import_node_stream = require("node:stream");
 var import_upstream = require("./upstream");
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024;
@@ -98,22 +101,45 @@ function readBody(req) {
     req.on("error", reject);
   });
 }
+function ensureHostToken(file) {
+  if (file === void 0 || file === "") return "";
+  try {
+    (0, import_node_fs.mkdirSync)((0, import_node_path.dirname)(file), { recursive: true });
+    if ((0, import_node_fs.existsSync)(file)) return (0, import_node_fs.readFileSync)(file, "utf8").trim();
+    const minted = (0, import_node_crypto.randomBytes)(32).toString("hex");
+    if (minted === "") return "";
+    try {
+      (0, import_node_fs.writeFileSync)(file, minted, { mode: 448, flag: "wx" });
+      return minted;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      return (0, import_node_fs.readFileSync)(file, "utf8").trim();
+    }
+  } catch {
+    return "";
+  }
+}
+
 function createWorkBuddyShim(options) {
   const { pool, client, catalog } = options;
   const region = options.region;
   const logger = options.logger;
   const maxAttempts = options.maxAttempts ?? 8;
   const SHARED_SECRET = (0, import_node_crypto.randomBytes)(32).toString("base64url");
+  const HOST_TOKEN = ensureHostToken(options.tokenPath);
+  function secretMatches(presented, expected) {
+    if (expected === "") return false;
+    const wanted = Buffer.from(expected);
+    if (presented.length !== wanted.length) return false;
+    return (0, import_node_crypto.timingSafeEqual)(presented, wanted);
+  }
   function bearerOk(req) {
     const header = req.headers.authorization;
     if (typeof header !== "string") return false;
     const match = /^Bearer\s+(.+)$/i.exec(header.trim());
     if (match === null) return false;
-    const expected = Buffer.from(SHARED_SECRET);
-    if (expected.length === 0) return false;
     const presented = Buffer.from(match[1]);
-    if (presented.length !== expected.length) return false;
-    return (0, import_node_crypto.timingSafeEqual)(presented, expected);
+    return secretMatches(presented, SHARED_SECRET) || secretMatches(presented, HOST_TOKEN);
   }
   const server = (0, import_node_http.createServer)((req, res) => {
     void handle(req, res);
@@ -279,6 +305,8 @@ function createWorkBuddyShim(options) {
     baseUrl,
     port,
     token: () => SHARED_SECRET,
+    hostToken: () => HOST_TOKEN,
+    tokenPath: () => options.tokenPath ?? "",
     close: () => new Promise((resolve, reject) => {
       server.close(() => resolve());
       server.closeAllConnections();
@@ -288,5 +316,6 @@ function createWorkBuddyShim(options) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  createWorkBuddyShim
+  createWorkBuddyShim,
+  ensureHostToken
 });

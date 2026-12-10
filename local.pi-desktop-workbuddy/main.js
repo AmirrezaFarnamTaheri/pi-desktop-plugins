@@ -34,7 +34,7 @@ const {
   displayName,
   hasOverride,
 } = require("./lib/catalog");
-const { createWorkBuddyShim } = require("./lib/shim");
+const { createWorkBuddyShim, ensureHostToken } = require("./lib/shim");
 const { WorkBuddyUpstreamClient } = require("./lib/upstream");
 
 const PLUGIN_ID = "local.pi-desktop-workbuddy";
@@ -97,6 +97,18 @@ const MIN_REFRESH_MINUTES = 5;
 const PLACEHOLDER_BASE_URL = "http://127.0.0.1:1/v1";
 
 /**
+ * File, inside this plugin's data directory, holding the token the host sends.
+ *
+ * PI-Desktop declares a provider before this plugin process exists, so the
+ * credential it sends cannot be a per-run secret. It is this token instead:
+ * created once with mode 0600 and reused across every run, so the operator
+ * pastes its contents into the provider's API-key field a single time. Nothing
+ * in this plugin deletes it - deleting it would silently unhook the provider
+ * until the token was copied across again.
+ */
+const HOST_TOKEN_FILE = "shim-token.txt";
+
+/**
  * How long one account's billing answers (credits, check-in) are reused.
  *
  * Opening the panel used to await both calls for every account before it could
@@ -108,6 +120,34 @@ const MODELS_TIMEOUT_MS = 20000;
 
 let settings = {};
 let dataPath = "";
+
+/**
+ * Absolute path of the token file, or "" when the host gave no data directory.
+ *
+ * Both the shim (which accepts the token) and the panel/doctor output (which
+ * tells the operator where to copy it from) resolve it here, so what is shown
+ * is exactly the file that is read.
+ */
+function hostTokenPath() {
+  return dataPath === "" ? "" : path.join(dataPath, HOST_TOKEN_FILE);
+}
+
+/**
+ * Describe the host credential for the panel, without ever printing it.
+ *
+ * The status document is read by the panel renderer, which shows the path and
+ * the instruction; the token itself stays in the file so it cannot end up in a
+ * screenshot, a log line or a copy-pasteable report by accident.
+ */
+function hostTokenInfo() {
+  const file = hostTokenPath();
+  return {
+    path: file,
+    present: file !== "" && fs.existsSync(file),
+    // Where the operator has to put it, in the host's own words.
+    apiKeyOf: PROVIDER_NAME_BY_REGION.cn,
+  };
+}
 /** The package root, so the declaration can rewrite this plugin's manifest. */
 let packageRoot = "";
 /** True once the declaration changed; the host re-reads it on the next load. */
@@ -519,7 +559,17 @@ function descriptorFor(region) {
     name: PROVIDER_NAME_BY_REGION[region],
     baseUrl,
     apiStyle: "chat_completions",
-    authKind: "none",
+    // An API-key provider, not `none`.
+    //
+    // The host strips the credential from a `none` provider before it sends a
+    // request (that is what turns the `pi-desktop-no-auth` sentinel into no
+    // header at all), so the strict bearer check could never be satisfied by the
+    // host: every request arrived headerless and got its 401. An API-key
+    // declaration asks the host for one key and sends it as
+    // `Authorization: Bearer`; the operator pastes it once from the plugin's
+    // shim-token.txt (HOST_TOKEN_FILE above), and the shim accepts that token as
+    // well as its own per-run secret.
+    authKind: "api_key",
     models: declarationModels(region),
   };
 }
@@ -649,6 +699,9 @@ async function createRuntime(region) {
     catalog: runtime.catalog,
     region,
     port: bound,
+    // The shim accepts this run's secret and the persistent token the host is
+    // configured to send; the file is created at load and never deleted here.
+    tokenPath: hostTokenPath(),
     logger: {
       info: (message) => log("info", "[" + region + "] " + message),
       warn: (message) => log("warn", "[" + region + "] " + message),
@@ -1069,6 +1122,9 @@ async function statusDocument(options) {
     addressDrift: addressDrift(),
     portFallback: REGIONS.some((region) => runtimes.get(region)?.portFallback === true),
     shim: shimInfo("cn"),
+    // Where the host's credential lives. Path only: the value stays in the file
+    // so a screenshot of the panel can never leak it.
+    hostToken: hostTokenInfo(),
     refreshMinutes: refreshMinutes(),
     accounts,
     models,
@@ -1221,6 +1277,21 @@ async function doctor() {
       : runtimeState.write.changed
         ? "the model list was just updated at " + String(runtimeState.write.path) + " (the host discovers it from this gateway's /v1/models)"
         : String(runtimeState.write.skipped || "up to date at " + String(runtimeState.write.path)),
+  );
+
+  // The one step that connects the host at all: the provider is declared with an
+  // API key, so PI-Desktop sends whatever the user pasted into that field. The
+  // token itself is never printed here - only the file it lives in and the field
+  // it belongs in, which is what makes it a one-time setup instead of a hunt.
+  const credential = hostTokenInfo();
+  push(
+    "host-credential",
+    credential.present,
+    credential.path === ""
+      ? "no plugin data path, so the persistent host token could not be created; every host request will get a bare 401"
+      : "the host must send the contents of " + credential.path + " as the API key of " +
+        credential.apiKeyOf + " (PI-Desktop: Settings > Models > that provider > API key); " +
+        "until it is pasted there the host sends no credential and every request gets a bare 401",
   );
 
   const ok = findings.every((finding) => finding.ok);
@@ -1561,6 +1632,16 @@ async function onLoad() {
     log("warn", "no plugin data path: " + messageOf(error));
   }
   adoptPreviousDataDir();
+  // The host's credential, minted once and reused from then on. It is created
+  // here - not only inside the shim - so the file exists even while the plugin
+  // is disabled, which is when the operator is reading the panel to set things
+  // up. Only the path is logged: the value itself never goes to a log line.
+  const hostToken = ensureHostToken(hostTokenPath());
+  if (hostToken === "") {
+    log("warn", "no persistent shim token: the host will have no credential to send and will get a bare 401");
+  } else {
+    log("info", "host credential read from " + hostTokenPath() + " (its contents go in this provider's API key)");
+  }
   // The client is built first because the pool refreshes tokens through it.
   core.client = new WorkBuddyUpstreamClient();
   core.pool = new WorkBuddyAccountPool({
@@ -1599,6 +1680,9 @@ async function onUnload() {
   for (const runtime of [...runtimes.values()]) await stopRuntime(runtime);
   runtimes.clear();
   probeCache.clear();
+  // Deliberately NOT removed: <dataPath>/shim-token.txt is the credential the
+  // host holds for this provider. Re-minting it on the next load would leave the
+  // pasted key stale and the provider unreachable until it was pasted again.
   try {
     if (pi.events && typeof pi.events.off === "function" && settingsChangedHandler !== null) {
       pi.events.off("plugin:settingsChanged", settingsChangedHandler);
@@ -1644,6 +1728,8 @@ module.exports = {
   onHostSettingsChanged,
   subscribeToHostSettings,
   shimInfo,
+  hostTokenPath,
+  hostTokenInfo,
   selectionFor,
   probeCache,
 };

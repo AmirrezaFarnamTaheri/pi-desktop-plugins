@@ -15,7 +15,9 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { dirname } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WorkBuddyAccountPool } from './accounts'
 import type { WorkBuddyCatalog } from './catalog'
@@ -32,8 +34,19 @@ export interface WorkBuddyShim {
   baseUrl(): string
   /** The bound loopback port; 0 until `ready` resolves. */
   port(): number
-  /** The only bearer this endpoint accepts; every other value gets a bare 401. */
+  /** This run's secret. It does not survive the process and the host never sees it. */
   token(): string
+  /**
+   * The persistent token the host is configured to send.
+   *
+   * PI-Desktop declares this provider with an API-key `authKind`, so the key the
+   * operator pasted into the provider row arrives as `Authorization: Bearer`.
+   * That key has to outlive the process, so it is the contents of `tokenPath()`
+   * rather than something minted per run. Empty when no file could be used.
+   */
+  hostToken(): string
+  /** Absolute path of the file holding the persistent token; '' when there is none. */
+  tokenPath(): string
   close(): Promise<void>
 }
 
@@ -58,6 +71,16 @@ export interface WorkBuddyShimOptions {
   port?: number
   /** Max accounts to try per request before giving up. */
   maxAttempts?: number
+  /**
+   * File holding the persistent token the host is configured to send.
+   *
+   * The host cannot know this run's secret, so the plugin also accepts a token
+   * that survives restarts: this file, created on first use with mode 0600 and
+   * reused forever after. `ensureHostToken` mints and reads it; nothing here
+   * ever deletes it, because it is the host's credential, not this process's.
+   * Absent means "no persistent token", which is what the strict-auth tests want.
+   */
+  tokenPath?: string
 }
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
@@ -157,29 +180,87 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
   })
 }
 
+/**
+ * Read the persistent host token, minting it on first use.
+ *
+ * The host cannot learn a per-process secret: it declares this provider before
+ * the plugin process exists. The credential it sends therefore has to be a value
+ * the operator can paste into the provider row, which means it has to survive a
+ * restart - so it lives in a 0600 file rather than in memory.
+ *
+ * Creation uses `wx`, so two processes racing at load converge on whichever file
+ * won instead of overwriting each other's credential. Any failure returns ''
+ * (no persistent token): the shim then accepts only this run's secret, which is
+ * the strict behaviour, never "accept anything".
+ *
+ * Nothing in this plugin deletes the file - not `close()`, not `onUnload`: it is
+ * the host's credential, and re-minting it would silently unhook the provider.
+ */
+export function ensureHostToken(file: string | undefined): string {
+  if (file === undefined || file === '') return ''
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    if (existsSync(file)) return readFileSync(file, 'utf8').trim()
+    const minted = randomBytes(32).toString('hex')
+    // A process with no entropy source must not manufacture an empty credential.
+    if (minted === '') return ''
+    try {
+      writeFileSync(file, minted, { mode: 0o600, flag: 'wx' })
+      return minted
+    } catch (error: unknown) {
+      // Lost the race: the winner's token is the credential.
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      return readFileSync(file, 'utf8').trim()
+    }
+  } catch {
+    return ''
+  }
+}
+
 export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShim {
   const { pool, client, catalog } = options
   const region = options.region
   const logger = options.logger
   const maxAttempts = options.maxAttempts ?? 8
 
-  // Per-process secret. The host resolves this as the provider's OpenAI apiKey
-  // when probing the shim; the shim never forwards it, because the real token
-  // comes from the pool.
+  // Per-process secret. It is NOT the host's credential: the host cannot know a
+  // value minted inside a process it starts afterwards. It stays for the
+  // plugin's own probes and for the tests that pin the strict behaviour.
   const SHARED_SECRET = randomBytes(32).toString('base64url')
+  // The credential the host CAN be told: a token that outlives the process, so
+  // the operator pastes it into this provider's API-key field once. The
+  // declaration uses an API-key `authKind`, which is what makes the host send
+  // the header at all - with `none` it strips the credential before sending.
+  const HOST_TOKEN = ensureHostToken(options.tokenPath)
 
   /**
-   * True only for this run's secret, and for nothing else.
+   * Constant-time comparison of a presented value against one expected value.
+   *
+   * An empty expected value never matches: a run that produced no credential
+   * refuses callers instead of degrading into "accept anything". Length is
+   * compared first because it is not secret and keeps `timingSafeEqual` usable.
+   */
+  function secretMatches(presented: Buffer, expected: string): boolean {
+    if (expected === '') return false
+    const wanted = Buffer.from(expected)
+    if (presented.length !== wanted.length) return false
+    return timingSafeEqual(presented, wanted)
+  }
+
+  /**
+   * True for the two credentials this endpoint accepts, and nothing else.
+   *
+   *  - this run's secret, which never leaves the process;
+   *  - the persistent host token, which is the key the operator pasted into the
+   *    provider row, and which the host therefore sends as `Authorization`.
    *
    * Accepting any bearer made the per-run secret dead: every local process that
    * can reach 127.0.0.1 could POST /v1/chat/completions and have it proxied with
    * the user's own WorkBuddy token, i.e. spend their quota. The loopback bind
-   * and the Host/Origin guards above are not identity — they only stop a browser
-   * page on this machine from reaching the endpoint — so the credential has to
-   * do the work.
-   *
-   * The value is compared in constant time, and a run that produced no secret
-   * refuses everything rather than degrading into "accept anything".
+   * and the Host/Origin guards above are not identity - they only stop a browser
+   * page on this machine from reaching the endpoint - so the credential has to
+   * do the work. A missing header, the host's `pi-desktop-no-auth` sentinel, and
+   * every wrong, truncated or extended token are still refused.
    */
   function bearerOk(req: IncomingMessage): boolean {
     const header = req.headers.authorization
@@ -187,12 +268,8 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     const match = /^Bearer\s+(.+)$/i.exec(header.trim())
     // No header, a non-bearer scheme, or `Bearer` with an empty value.
     if (match === null) return false
-    const expected = Buffer.from(SHARED_SECRET)
-    if (expected.length === 0) return false
     const presented = Buffer.from(match[1] as string)
-    // Length is not secret; comparing it first keeps timingSafeEqual usable.
-    if (presented.length !== expected.length) return false
-    return timingSafeEqual(presented, expected)
+    return secretMatches(presented, SHARED_SECRET) || secretMatches(presented, HOST_TOKEN)
   }
 
   const server: Server = createServer((req, res) => {
@@ -422,6 +499,8 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     baseUrl,
     port,
     token: () => SHARED_SECRET,
+    hostToken: () => HOST_TOKEN,
+    tokenPath: () => options.tokenPath ?? '',
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close(() => resolve())

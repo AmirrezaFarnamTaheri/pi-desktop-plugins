@@ -32,7 +32,7 @@
       "safetyNotes": "仅以只读方式复用本机 WorkBuddy 桌面端已保存登录状态，不单独保存明文凭据副本，仅在 127.0.0.1 固定本地端口提供兼容代理并将请求转发至腾讯 WorkBuddy / CodeBuddy 官方接口。"
     }
   },
-  "safetyNotes": "Read-only discovery of the WorkBuddy desktop app's own saved sign-ins (local app-data only; no credential copies are kept). Upstream traffic goes only to Tencent WorkBuddy / CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin runs and that accepts exactly one credential: this run's per-process secret, compared in constant time. A missing, empty, forged or previous-run bearer is refused with a bare 401, and the secret never appears in a response body or a log; /healthz answers liveness only. No telemetry, no third-party server.",
+  "safetyNotes": "Read-only discovery of the WorkBuddy desktop app's own saved sign-ins (local app-data only; no copies of its tokens are kept). Upstream traffic goes only to Tencent WorkBuddy / CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin runs and that accepts exactly two credentials, both compared in constant time: this run's per-process secret, and a persistent token kept with mode 0600 in this plugin's own data directory (shim-token.txt) whose contents the user pastes once into this provider's API key so the host can authenticate. A missing, empty, forged, truncated or previous-run bearer is still refused with a bare 401, and neither token appears in a response body or a log; /healthz answers liveness only. No telemetry, no third-party server.",
   "ui": {
     "panel": "renderer/index.html",
     "title": {

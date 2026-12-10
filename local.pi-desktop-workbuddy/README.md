@@ -61,6 +61,13 @@ pwsh -File tools/pack.ps1     # 产出 dist/local.pi-desktop-workbuddy-<版本>.
 1. **模型选择器**里会出现两个分组：`pi-desktop-workbuddy（国内版）` 与 `pi-desktop-workbuddy（国际版）`；
 2. 打开 **插件 → pi-desktop-workbuddy** 面板，可以看到池健康状态、每个账号的令牌有效期 / 积分包 / 签到 / 冷却；
 3. 面板「模型」页勾选你想要的模型后点「保存」——回环端点随即只对宿主发布这些模型，模型选择器会跟着更新（无需重载插件）。
+4. **一次性接上 provider（本版必做）**：插件把宿主用的**持久令牌**写在
+   `<插件数据目录>/shim-token.txt`——首次加载时以 `0600` 生成，之后每次运行都复用，卸载时也不删除。
+   把这个文件的**内容**粘贴到 PI-Desktop 里本插件的 provider **API key** 字段：
+   *设置 → 模型 → `pi-desktop-workbuddy（国内版）` 或 `pi-desktop-workbuddy（国际版）` → API key*
+   （Windows 用 `Get-Content <路径>` 或 `type <路径>` 读取，macOS/Linux 用 `cat`）。
+   面板页脚与「连接检查」里的 `host-credential` 一行都会显示这个文件的**完整路径**。
+   粘贴之前宿主的请求不带任何凭据，回环端点会按设计返回 `401`（无响应体）。
 
 ### 池里怎么多账号？
 
@@ -134,9 +141,9 @@ WorkBuddy 桌面 App 登录文件（只读）
 ## 6. 权限与数据边界
 
 - **只读发现**：只读取 WorkBuddy 桌面 App 自己的登录文件，不另行发起登录；
-- **不复制凭据**：插件不在自己的数据目录里另存令牌副本（数据目录只写 `doctor.txt` 诊断报告）；
+- **不复制上游凭据**：插件不在自己的数据目录里另存 WorkBuddy 令牌副本（数据目录只写 `doctor.txt` 诊断报告与 `shim-token.txt` 这个本机托管令牌）；
 - **令牌不外流**：仅作为 `Authorization: Bearer` 发往腾讯 WorkBuddy / CodeBuddy 自己的接口；
-- **回环端点**：只监听 `127.0.0.1`，校验 `Host`/`Origin` 必须是回环，并且**只接受本次运行生成的一次性密钥**（`token()`，常量时间比较）；缺失 header、空 bearer、上一轮的密钥、宿主的 `pi-desktop-no-auth` 哨兵以及任何伪造 bearer 一律 **401 且无响应体**。密钥本身不会出现在任何响应体、响应头或日志里；
+- **回环端点**：只监听 `127.0.0.1`，校验 `Host`/`Origin` 必须是回环，并且**只接受两枚凭据**——本次运行生成的一次性密钥（`token()`，插件自用）与 `shim-token.txt` 里的持久令牌（宿主用，粘贴到本插件的 provider API key 字段），两者都用常量时间比较（定长缓冲、`timingSafeEqual`）。缺失 header、空 bearer、上一轮的密钥、宿主的 `pi-desktop-no-auth` 哨兵、以及任何错误 / 截短 / 加长的 bearer 一律 **401 且无响应体**（`Content-Length: 0`），拿不到任何关于端点状态的信息；令牌本身不会出现在任何响应体、响应头或日志里。`shim-token.txt` 在插件卸载时**不会**被删除——它是宿主的凭据，删掉就等于把 provider 断开，直到再粘贴一次；
 - **无遥测、无第三方服务器**。
 
 `manifest.json` 的 `contributes.providers` 由插件在加载时**写进它自己的包内**（这是宿主暴露给插件的唯一 provider 通道），不改动这个包以外的任何文件。模型列表本身则由宿主从本插件的回环端点 `/v1/models` 读取，因此保存后立即生效。
@@ -147,9 +154,13 @@ WorkBuddy 桌面 App 登录文件（只读）
 
 - **模型列表按你的选择发布**：本插件的回环端点在对宿主返回 `/v1/models` 时只列出你在「模型」页勾选的模型
   （以及图片输入、上下文上限），因此**保存后模型选择器会跟着变**，不需要重启应用。
-- **回环端点需要本次运行的密钥**：除 `/healthz` 之外（它只回 `{ok: true}` 存活信号，不含任何池状态），
-  任何请求都必须带 `Authorization: Bearer <本次运行的 token()>`，比较按常量时间进行；其余取值一律 401 且无响应体。
-  宿主的 `authKind: "none"` 调用会把 `pi-desktop-no-auth` 哨兵从请求里剥掉，因此宿主必须通过带密钥的方式才能访问本端点；
+- **回环端点要凭据**：除 `/healthz` 之外（它只回 `{ok: true}` 存活信号，不含任何池状态），
+  任何请求都必须带 `Authorization: Bearer <本次运行的 token() 或 shim-token.txt 里的持久令牌>`，
+  两者都按常量时间比较，其余取值一律 401 且无响应体。
+  本插件的 provider 现在声明为 `authKind: "api_key"`：宿主对 `"none"` 会在发送前把凭据剥掉，
+  于是请求到达时没有 header、只能拿到 401。改成 API key 后，宿主会把它存的那把 key
+  以 `Authorization: Bearer` 发过来——那把 key 就是 `shim-token.txt` 的内容，粘贴一次即可；
+  这一条不会每轮都变，因为文件在卸载与重载之间保持不变。
 - **保存是即时的**：面板「模型」页点「保存」会写入插件设置文件并立刻生效；若写入失败，面板会明确报错，
   不会假装成功。
 - **宿主设置页改的模型选择也会生效**：宿主在保存后会推送 `plugin:settingsChanged`，插件收到后立即重新应用，
