@@ -28,6 +28,32 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
 const MAX_NAME_LENGTH = 60;
 
+
+/**
+ * Why a base URL may not be published, or null when it may.
+ *
+ * A row's `base_url` ends up in `manifest.json` verbatim — a file that ships with
+ * the plugin and that anyone can read. `https://user:token@host/v1` therefore
+ * publishes its credential with the plugin, and it would also make the probe
+ * authenticate twice. The authority is checked directly as well as through `URL`:
+ * `https://@host/` parses to an empty userinfo, but the `@` still means somebody
+ * meant to put something there.
+ */
+function baseUrlProblem(url) {
+  const raw = String(url ?? "").trim();
+  const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0];
+  if (authority.includes("@")) return "base URL contains credentials";
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return "base URL is not a URL";
+  }
+  if (parsed.username || parsed.password) return "base URL contains credentials";
+  if (!parsed.hostname) return "base URL has no host";
+  return null;
+}
+
 /** Compare endpoints ignoring a trailing slash and case, which vendors vary on. */
 function normalizeBaseUrl(url) {
   return String(url ?? "")
@@ -88,6 +114,7 @@ function entryFromRow(row) {
   if (row.owner_plugin_id) return null;
   const baseUrl = String(row.base_url || "").trim();
   if (!/^https?:\/\//i.test(baseUrl)) return null;
+  if (baseUrlProblem(baseUrl)) return null;
   const id = poolIdForRow(row);
   if (!id) return null;
   const models = modelsForRow(row);
@@ -262,20 +289,56 @@ function mergeCatalogue(curated, synced, options) {
   return merged;
 }
 
-/** The provider block that goes into the manifest, from a merged catalogue. */
+/**
+ * The provider block that goes into the manifest, from a merged catalogue.
+ *
+ * A declaration is published — the manifest ships with the plugin and is world
+ * readable — so an endpoint that carries credentials stops the write instead of
+ * travelling into it. Failing loudly is the point: a manifest with a silently
+ * missing provider is a support ticket, a manifest with a key in it is an incident.
+ */
 function providerDeclarations(entries) {
-  return (Array.isArray(entries) ? entries : []).map((preset) => ({
-    id: preset.id,
-    name: preset.name,
-    category: preset.category || "Key Pool",
-    description: `Rotating key pool for ${String(preset.name).replace(/\s*key pool$/i, "")}. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.`,
-    vendorKey: preset.vendorKey,
-    baseUrl: preset.baseUrl,
-    apiStyle: preset.apiStyle,
-    authKind: "oauth",
-    oauth: { loginLabel: "Connect key pool" },
-    models: (preset.models || []).map((model) => ({ ...model })),
-  }));
+  return (Array.isArray(entries) ? entries : []).map((preset) => {
+    const problem = baseUrlProblem(preset.baseUrl);
+    if (problem) {
+      throw new Error(`Refusing to declare ${preset.id}: ${problem}. The manifest is published with the plugin.`);
+    }
+    return {
+      id: preset.id,
+      name: preset.name,
+      category: preset.category || "Key Pool",
+      description: `Rotating key pool for ${String(preset.name).replace(/\s*key pool$/i, "")}. Add one or more API keys in the Key Pool panel, then connect this provider; every request draws the next healthy key.`,
+      vendorKey: preset.vendorKey,
+      baseUrl: preset.baseUrl,
+      apiStyle: preset.apiStyle,
+      authKind: "oauth",
+      oauth: { loginLabel: "Connect key pool" },
+      models: (preset.models || []).map((model) => ({ ...model })),
+    };
+  });
+}
+
+/**
+ * The bare hostnames a provider list talks to, for `net.domains`.
+ *
+ * `net.domains` was empty while `net.anyHost` was true, so the manifest declared
+ * nothing about the hosts this plugin reaches. Declaring the known endpoints does
+ * not narrow anything on its own (`anyHost` stays, because a provider the operator
+ * adds later must still work) — it makes the outbound set auditable.
+ */
+function providerDomains(entries) {
+  const hosts = new Set();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const raw = String((entry && entry.baseUrl) || "").trim();
+    if (!raw) continue;
+    try {
+      const hostname = new URL(raw).hostname.toLowerCase();
+      if (hostname) hosts.add(hostname);
+    } catch {
+      /* an entry without a usable URL cannot contribute a domain */
+    }
+  }
+  return [...hosts].sort();
 }
 
 /**
@@ -289,6 +352,8 @@ function skipReason(row) {
   if (row.enabled === 0 || row.enabled === false) return "disabled in PI-Desktop";
   if (row.owner_plugin_id) return `owned by ${row.owner_plugin_id}`;
   if (!/^https?:\/\//i.test(String(row.base_url || "").trim())) return "no base URL";
+  const problem = baseUrlProblem(row.base_url);
+  if (problem) return problem.charAt(0).toUpperCase() + problem.slice(1);
   if (!poolIdForRow(row)) return "unusable provider id";
   if (modelsForRow(row).length === 0) return "no models bound";
   return null;
@@ -326,9 +391,15 @@ function rowModelCount(row) {
 }
 
 /**
- * A cheap fingerprint of the app's provider table: provider ids, their
- * `updated_at` and how many models each row binds, hashed.
+ * A cheap fingerprint of the app's provider table — everything the catalogue is
+ * built from, hashed: ids, `updated_at`, name, endpoint, API style, whether the row
+ * is enabled, who owns it, and how many models it binds.
  *
+ * The endpoint and the flags are the point. They were missing, so editing a base
+ * URL in Settings left the fingerprint identical, the sync was skipped, and the
+ * manifest kept declaring the old endpoint — every request then went to a host the
+ * operator had already replaced. A disabled provider (or one a plugin has taken
+ * over) has the same problem in the other direction: its card stayed in the pool.
  * This is what lets a sync run often — from every panel poll and on a timer —
  * without rewriting the manifest: when the fingerprint is unchanged the whole
  * sync is skipped, so nothing touches the disk. A read error is part of the
@@ -343,10 +414,15 @@ function providerFingerprint(rows, error) {
     .map((row) => [
       String((row && row.id) || ""),
       String((row && row.updated_at) ?? ""),
+      String((row && row.name) || ""),
+      String((row && row.base_url) || ""),
+      String((row && row.api_style) || ""),
+      row && (row.enabled === 0 || row.enabled === false) ? 0 : 1,
+      String((row && row.owner_plugin_id) || ""),
       rowModelCount(row),
     ])
     // Row order is not part of the table's meaning: an unordered SELECT must not
-    // look like a change.
+    // look like a change. Ids are unique, so the id is the whole sort key.
     .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
   return crypto
     .createHash("sha256")
@@ -409,5 +485,7 @@ module.exports = {
   mergeCatalogue,
   mergeModels,
   MAX_MERGED_MODELS,
+  baseUrlProblem,
   providerDeclarations,
+  providerDomains,
 };

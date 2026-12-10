@@ -137,10 +137,14 @@ applies, capped at six hours:
 | `server` | 5xx | 10 s |
 | `network` | no response | 15 s |
 
-A `Retry-After` header wins when it is longer than the local guess, but never
-shortens the floor — otherwise a server answering "retry in 1s" would keep the
-pool in a hot loop. A successful probe clears the cooldown and the backoff level.
-Re-enabling a key clears them too, because that is you overriding the guess.
+A `Retry-After` header wins when it is longer than the local guess — including when
+it is longer than the six-hour cap, which is this plugin's guess and not the
+provider's — but never shortens the floor, otherwise a server answering "retry in
+1s" would keep the pool in a hot loop. A header beyond a **seven-day safety
+ceiling** is not a window anyone can plan around (a year, an overflowed
+millisecond count), so the six-hour maximum applies instead of an unusable value. A
+successful probe clears the cooldown and the backoff level. Re-enabling a key clears
+them too, because that is you overriding the guess.
 
 ## When a probe result is thrown away
 
@@ -207,12 +211,16 @@ guess which file holds the newest bytes.
 A pool file is written under `<provider>.json.lock`. The lock names its owner: a
 random token minted for that acquisition, the writing pid, and the host. If a writer
 crashes inside that critical section the lock stays behind, and the next reader
-reclaims it — but only when the pid it names is not running, and that removal is
-reported. **Elapsed time is never the reason**: a writer paused for an hour inside a
-slow `fsync` still owns its lock, and dispossessing it is how one pool file gets two
-writers and one lost save. If a crashed writer's pid was reused by an unrelated
-process the lock looks live and the plugin refuses rather than guessing: check that
-the writer is stopped and remove the file by hand.
+reclaims it — but only when the record names this host and a pid that is not running
+here, and that removal is reported.
+**Elapsed time is never the reason**: a writer paused for an hour inside a slow
+`fsync` still owns its lock, and dispossessing it is how one pool file gets two
+writers and one lost save. A record that names another host is not judged at all —
+this process cannot ask another machine whether its pid is running — and neither is
+a pid-only record, which is what a build before the token existed left behind: a pid
+number identifies nobody on its own. Those are left for you. If a crashed writer's
+pid was reused by an unrelated process the lock looks live and the plugin refuses
+rather than guessing: check that the writer is stopped and remove the file by hand.
 
 Reclaiming and releasing are both ownership-aware. Neither deletes a lock at a path
 it merely checked — an identity check followed by `unlink` is racy, because the path

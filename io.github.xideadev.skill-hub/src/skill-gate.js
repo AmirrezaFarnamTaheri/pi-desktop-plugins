@@ -54,6 +54,20 @@ function gate(candidates, query, options) {
 
   const floor = Math.max(minScore, RELATIVE_FLOOR * topScore);
 
+  // Absolute relevance answers a different question than the relative floor:
+  // "is the best hit about this turn at all?". Without it the gate can only tell
+  // that one candidate is less bad than the others, and it always keeps one.
+  // `rank.isRelevant` and `DEFAULTS.relevanceFloor` were exported, tested and
+  // never called by the router or by this gate.
+  const relevanceFloor = Number.isFinite(Number(opts.relevanceFloor)) ? Number(opts.relevanceFloor) : null;
+  const withRelevance = list.filter((entry) => Number.isFinite(Number(entry.candidate.relevance)));
+  if (relevanceFloor !== null && withRelevance.length > 0) {
+    const best = withRelevance.reduce((top, entry) =>
+      Number(entry.candidate.relevance) > Number(top.candidate.relevance) ? entry : top,
+    );
+    if (!rank.isRelevant(best.candidate, { relevanceFloor })) return [];
+  }
+
   return list
     .filter((entry) => {
       if (entry.score < floor) return false;

@@ -118,30 +118,45 @@ function userProfileExtension(pi) {
     /* ignore */
   }
 
-  pi.registerTool({
-    name: "memory",
-    label: "Memory",
-    description:
-      "Save or update durable facts in the local user profile. action=inspect|add|replace|remove. target=user (name, communication style, stable habits) or memory (environment, project conventions, tool quirks). Inspect returns redacted facts, IDs, provenance and a revision. Prefer entry_id plus expected_revision for replace/remove; legacy old_text must uniquely identify one entry. Do not store secrets, one-off tasks, or procedures (those belong in skills). Do not use MCP memory/create_entities for those facts. Over-limit writes are rejected; consolidate with replace/remove, then retry add.",
-    parameters: buildParameters(),
-    async execute(_id, params) {
-      try {
-        const root = currentRoot();
-        const cfg = currentConfig(root);
-        const result = store.applyAction(root, cfg, params || {});
-        return textResult(result);
-      } catch (err) {
-        return textResult({ success: false, error: String(err && err.message ? err.message : err) });
-      }
-    },
-  });
+  // Tool registration lives on the agent facade (host: `agent.registerTool`,
+  // gated by `agent.tool.register`). A build without it must not throw — the
+  // prompt injection is still the main job.
+  const registerTool = typeof pi.agent?.registerTool === "function" ? pi.agent.registerTool.bind(pi.agent) : null;
+  if (registerTool) {
+    Promise.resolve(
+      registerTool({
+        name: "memory",
+        label: "Memory",
+        description:
+          "Save or update durable facts in the local user profile. action=inspect|add|replace|remove. target=user (name, communication style, stable habits) or memory (environment, project conventions, tool quirks). Inspect returns redacted facts, IDs, provenance and a revision. Prefer entry_id plus expected_revision for replace/remove; legacy old_text must uniquely identify one entry. Do not store secrets, one-off tasks, or procedures (those belong in skills). Do not use MCP memory/create_entities for those facts. Over-limit writes are rejected; consolidate with replace/remove, then retry add.",
+        parameters: buildParameters(),
+        async execute(_id, params) {
+          try {
+            const root = currentRoot();
+            const cfg = currentConfig(root);
+            const result = store.applyAction(root, cfg, params || {});
+            return textResult(result);
+          } catch (err) {
+            return textResult({ success: false, error: String(err && err.message ? err.message : err) });
+          }
+        },
+      }),
+    ).catch(() => {
+      /* the host refused the registration; nothing else depends on it */
+    });
+  }
 
-  function noteTool(event) {
-    const id = String((event && (event.toolCallId || event.id)) || "");
-    const name = String((event && (event.toolName || event.name)) || "");
-    const key = id || `${name}:${Date.now()}`;
-    if (seenToolIds.has(key)) return;
-    seenToolIds.add(key);
+  // One call reaches this extension twice: `tool_call` when it starts and
+  // `tool_execution_end` when it finishes, and only some host builds carry a
+  // `toolCallId` on both. Keying the second event on `name:Date.now()` counted
+  // every call twice and nudged the model to write memory far too often, so a
+  // call is counted at its start and the matching end event is recognised as
+  // the same call: by id when the host has one, otherwise by the number of
+  // calls of that tool that are still open. An end event with no matching start
+  // is still counted, so a build that only emits tool_execution_end works.
+  const openCalls = new Map();
+
+  function countTool(name) {
     try {
       store.bumpToolCount(currentRoot(), currentConfig(currentRoot()), name);
     } catch {
@@ -149,13 +164,40 @@ function userProfileExtension(pi) {
     }
   }
 
+  function toolIdentity(event) {
+    return {
+      id: String((event && (event.toolCallId || event.id)) || ""),
+      name: String((event && (event.toolName || event.name)) || ""),
+    };
+  }
+
+  function noteToolStart(event) {
+    const { id, name } = toolIdentity(event);
+    if (id) {
+      if (seenToolIds.has(id)) return;
+      seenToolIds.add(id);
+    }
+    openCalls.set(name, (openCalls.get(name) || 0) + 1);
+    countTool(name);
+  }
+
+  function noteToolEnd(event) {
+    const { id, name } = toolIdentity(event);
+    const open = openCalls.get(name) || 0;
+    if (open > 0) openCalls.set(name, open - 1);
+    if (id && seenToolIds.has(id)) return;
+    if (open > 0) return;
+    if (id) seenToolIds.add(id);
+    countTool(name);
+  }
+
   pi.on("tool_call", (event) => {
-    noteTool(event);
+    noteToolStart(event);
     return undefined;
   });
 
   pi.on("tool_execution_end", (event) => {
-    noteTool(event);
+    noteToolEnd(event);
     try {
       const outcomeRoot = currentRoot();
       // Disabled means disabled: no recall state, no repair file, matching
@@ -173,6 +215,7 @@ function userProfileExtension(pi) {
   pi.on("before_agent_start", async (event) => {
     try {
       seenToolIds.clear();
+      openCalls.clear();
       if (grokEnhanceOwnsPrompt()) return undefined;
       const root = currentRoot();
       const cfg = currentConfig(root);

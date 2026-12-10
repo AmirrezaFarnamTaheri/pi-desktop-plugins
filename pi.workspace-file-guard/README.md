@@ -106,7 +106,26 @@ worse than none, and its runtime contract should be confirmed against a live hos
 `Remove-Item`/`ri`/`Clear-Content` are on the deny list next to `rm`, because
 PowerShell is the default shell on Windows and a POSIX-only verb list let a
 recursive delete through as merely unknown. `Set-Content`/`Out-File`/`New-Item`
-stay `ask`: writing a file is what this plugin exists to route, not to forbid.
+and their aliases (`sc`, `ac`, `ni`, `mi`, `clc`) deny too: they create or
+truncate a file just as effectively as `Remove-Item` removes one, and
+`explicit`-shaped writes are what this plugin exists to route, not to bless
+silently. The interpreter family (`node`, `python`, `perl`, `ruby`, `php`,
+`deno`, `wsl`, `busybox`, `mshta`, `rundll32`) and `.NET` calls such as
+`[System.IO.Directory]::Delete(…)` deny as well: a one-liner deletes whatever
+the deny table would have caught as `rm`.
+
+Two boundary rules make the deny tier what it claims to be:
+
+- **Normalise before matching.** The deny table is matched against the line as
+  the shell reassembles it, not as it was typed: quote splices (`r""m`),
+  backslash splices (`r\m`), ANSI-C words (`$'\x72m'`), `${IFS}` and a Win32
+  trailing dot (`rm.`) all read as `rm`. `ask` is not blocked in `deny` mode,
+  so an unmatched obfuscation used to *be* the bypass.
+- **Unwrap wrappers, and fail closed at the limits.** `sudo`/`env`/`nohup`/
+  `nice`/`time`/`command`/`xargs`/`parallel` are peeled to the command they run
+  before anything is judged. A line over the length limit (8192 characters) or
+  with more than 128 leaves is `deny`, not `ask`, for the same reason: an
+  unassessed line must not escape the only blocking tier.
 
 ## Known gaps
 

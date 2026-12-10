@@ -317,99 +317,11 @@ function retireable(entries, now, options) {
   return evictionOrder(entries, now, options).filter((item) => item.cold || item.pastHorizon);
 }
 
-/** A keep token is a short piece of residue, not a paragraph. */
-const KEEP_TOKEN_LIMIT = 48;
-const KEEP_TOKEN_MIN = 2;
-const KEEP_TOKEN_MAX = 128;
-
-const SOURCE_EXTENSIONS = [
-  "js", "cjs", "mjs", "jsx", "ts", "tsx", "json", "md", "mdx",
-  "py", "rs", "go", "java", "kt", "kts", "c", "h", "cpp", "hpp", "cs",
-  "rb", "php", "swift", "sh", "ps1", "bat", "cmd", "toml", "yaml", "yml",
-  "ini", "cfg", "conf", "sql", "html", "css", "scss", "less", "vue",
-  "svelte", "lua", "pl", "r", "scala", "dart", "ex", "exs", "erl", "hs",
-  "clj", "zig", "nim",
-].join("|");
-
-/** POSIX errno *names* — what tool output carries, unlike the numeric return codes. */
-const ERRNO_NAMES = [
-  "ENOENT", "EACCES", "EPERM", "EEXIST", "EISDIR", "ENOTDIR", "ENOSPC", "EBUSY",
-  "EMFILE", "ENFILE", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "ECONNABORTED",
-  "EADDRINUSE", "EADDRNOTAVAIL", "EPIPE", "EAGAIN", "EINTR", "EINVAL", "EIO",
-  "ELOOP", "ENAMETOOLONG", "ENOTEMPTY", "EROFS", "ESPIPE", "ESRCH", "EXDEV",
-  "EHOSTUNREACH", "ENETUNREACH", "ENODEV", "ENXIO", "EOVERFLOW",
-].join("|");
-
-/**
- * Ordered pattern list: earlier patterns describe the most specific residue, so
- * they win a token before a looser pattern can claim part of it.
- */
-const KEEP_PATTERNS = [
-  { id: "url", re: /\b(?:https?|ftp|file):\/\/[^\s<>"'`)\]]+/gi },
-  { id: "windows-path", re: /\b[A-Za-z]:\\[^\s<>"'`|]+/g },
-  { id: "path", re: /(?<![\w.-])(?:\.{1,2}\/|\/)[\w.@%+~-]+(?:\/[\w.@%+~-]+)*\/?/g },
-  { id: "filename", re: new RegExp(`\\b[\\w.-]+\\.(?:${SOURCE_EXTENSIONS})\\b`, "gi") },
-  { id: "errno", re: /\bE\d{2,4}\b/g },
-  // Numeric errnos are the POSIX *return* codes; the names (`ENOENT`, `EACCES`)
-  // are what tool output and this plugin's own failure recall actually carry, so
-  // they are matched from a closed list rather than by a loose `E[A-Z]+` shape.
-  { id: "errno-name", re: new RegExp(`\\b(?:${ERRNO_NAMES})\\b`, "g") },
-  { id: "http-status", re: /\bHTTP[ /]?\d{3}\b/gi },
-  { id: "code-span", re: /`([^`\n]{1,160})`/g, group: 1 },
-  { id: "upper-snake", re: /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g },
-  { id: "snake", re: /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g },
-  { id: "camel", re: /\b[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*\b/g },
-];
-
-/**
- * The residue a fact needs when the prose around it is dropped: URLs, paths,
- * filenames, error codes, HTTP statuses, inline code spans and identifiers.
- *
- * Port of the *idea* behind `mine_keep_tokens` (ai-memory, MIT). First occurrence
- * wins, duplicates collapse, a token already contained in a kept token is
- * skipped (the container carries it), tokens shorter than 2 or longer than 128
- * characters are dropped, and the list is capped at 48.
- */
-function keepTokens(text) {
-  const source = typeof text === "string" ? text : String(text == null ? "" : text);
-  const kept = [];
-  const seen = new Set();
-
-  const push = (raw) => {
-    if (raw == null) return;
-    const token = String(raw).trim().replace(/[.,;:!?]+$/, "");
-    if (token.length < KEEP_TOKEN_MIN || token.length > KEEP_TOKEN_MAX) return;
-    if (seen.has(token)) return;
-    for (const already of kept) if (already.includes(token)) return;
-    seen.add(token);
-    kept.push(token);
-  };
-
-  for (const pattern of KEEP_PATTERNS) {
-    if (kept.length >= KEEP_TOKEN_LIMIT) break;
-    const re = new RegExp(pattern.re.source, pattern.re.flags);
-    let match = re.exec(source);
-    while (match !== null) {
-      push(pattern.group ? match[pattern.group] : match[0]);
-      if (kept.length >= KEEP_TOKEN_LIMIT) break;
-      // A zero-length match would spin forever; step past it instead.
-      if (match.index === re.lastIndex) re.lastIndex += 1;
-      match = re.exec(source);
-    }
-  }
-
-  return kept.slice(0, KEEP_TOKEN_LIMIT);
-}
-
 module.exports = {
   DEFAULTS,
   SALIENCE_MIN,
   SALIENCE_MAX,
-  KEEP_TOKEN_LIMIT,
-  KEEP_TOKEN_MIN,
-  KEEP_TOKEN_MAX,
   retentionScore,
   evictionOrder,
   retireable,
-  keepTokens,
 };

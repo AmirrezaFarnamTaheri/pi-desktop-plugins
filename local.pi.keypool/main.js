@@ -484,6 +484,27 @@ async function probeOne(providerId, keyId) {
   return { ok: true, probed: results.length, results, pool: pool.poolView(latest, Date.now()) };
 }
 
+/**
+ * The one key a fully benched pool is worth probing, or an empty list.
+ *
+ * A key is benched by either gate — a cooldown, or a quota reset still in the
+ * future — and it only becomes usable when the later of the two has passed, which
+ * is `pool.recoveryDeadline`. At most one key comes back: this runs on a one-minute
+ * timer and is a courtesy to a credential that may have been benched in error, not
+ * a way to keep hammering a provider.
+ */
+function soonestRecovering(providerPool, now) {
+  const enabled = providerPool.keys.filter((key) => key.enabled);
+  if (enabled.length === 0) return [];
+  if (enabled.some((key) => pool.isEligible(key, now))) return [];
+  return [...enabled]
+    .sort(
+      (left, right) =>
+        pool.recoveryDeadline(left, now) - pool.recoveryDeadline(right, now) ||
+        left.id.localeCompare(right.id),
+    )
+    .slice(0, 1);
+}
 /** Probe the keys that have never been checked or have gone stale. */
 async function autoProbeTick() {
   if (autoProbeRunning) return;
@@ -507,7 +528,13 @@ async function autoProbeTick() {
         const at = key.lastOutcome && Number(key.lastOutcome.at);
         return !Number.isFinite(at) || now - at >= pool.PROBE_STALE_MS;
       });
-      for (const key of stale.slice(0, budget)) {
+      // Nothing stale, but every enabled key is benched: a partly wrong probe
+      // result then stands forever, because the refusal in `assignKey` keeps
+      // requests away from the pool and this tick used to skip cooling keys. One
+      // probe of the key that recovers soonest is what lets a good credential
+      // come back without the operator's "Clear bench".
+      const targets = stale.length > 0 ? stale : soonestRecovering(providerPool, now);
+      for (const key of targets.slice(0, budget)) {
         budget -= 1;
         try {
           await probeOne(id, key.id);
@@ -1104,6 +1131,26 @@ function addKeyBatch(providerId, text, options = {}) {
   };
 }
 
+/**
+ * The audit line for a reveal.
+ *
+ * A reveal hands key material to the caller, so it is always recorded — but "at
+ * the operator's request" is a claim about a person, and the caller has to make
+ * it. It used to be written unconditionally, so the panel's old habit of asking
+ * for every key on every render put that sentence in the log twice a minute with
+ * nobody at the keyboard: the trail described a timer as an operator, which is
+ * exactly the line an incident report would quote. `operator: true` is sent by
+ * the panel and the dock from the click handler that started the call.
+ */
+function auditReveal(what, providerId, operator) {
+  log(
+    "warn",
+    operator
+      ? `revealed ${what} of ${providerId} at the operator's request`
+      : `revealed ${what} of ${providerId} unattended: the caller did not confirm an operator action`,
+  );
+}
+
 async function onPanelInvoke(channel, payload = {}) {
   // Any panel or dock call counts as "on screen": it also sets the sync cadence.
   panelSeenAt = Date.now();
@@ -1213,9 +1260,10 @@ async function onPanelInvoke(channel, payload = {}) {
         const providerPool = readPool(providerId);
         const key = providerPool.keys.find((entry) => entry.id === String(payload.keyId));
         if (!key) throw new Error("Unknown key.");
-        // The one place a secret leaves the pool: an explicit click. The audit line
-        // records that it happened without ever containing the key.
-        log("warn", `revealed ${providerId}/${key.id} at the operator's request`);
+        // A secret leaves the pool here. The audit line records that it happened,
+        // never the key — and only calls the reveal an operator's request when the
+        // caller says a person made it.
+        auditReveal(`key ${key.id}`, providerId, payload.operator === true);
         return { ok: true, data: { secret: key.secret } };
       }
 
@@ -1235,8 +1283,8 @@ async function onPanelInvoke(channel, payload = {}) {
         const secrets = {};
         for (const key of providerPool.keys) secrets[key.id] = key.secret;
         // One audited call per card beats an unlock per row. The log records the
-        // request, never a value.
-        log("warn", `revealed ${providerPool.keys.length} key(s) of ${providerId} at the operator's request`);
+        // request, never a value, and only names an operator when the caller did.
+        auditReveal(`${providerPool.keys.length} key(s)`, providerId, payload.operator === true);
         return { ok: true, data: { secrets } };
       }
 

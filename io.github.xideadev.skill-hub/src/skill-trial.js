@@ -429,11 +429,44 @@ function buildArm(description, opts) {
   return { skillId: opts.skillId, docs, index: rank.buildIndex(docs) };
 }
 
-/** A query triggers when the skill under test ranks first against the corpus. */
+/**
+ * How much each field counts in the fusion.
+ *
+ * A description is the only field the router ever sees, so a candidate whose
+ * description matches every query term has to beat a distractor whose *name*
+ * matches one token. Unweighted RRF gave both exactly the same score (rank 0 in
+ * one field), and the tie broke by ascending id — the skill under test is
+ * `~under-test`, which sorts last — so the candidate lost every tie. Trials
+ * therefore measured "identical behaviour" and drifted to Inconclusive.
+ */
+const FIELD_WEIGHTS = { name: 1, description: 2, body: 1 };
+
+/** A query triggers when the skill under test wins the weighted fusion. */
 function triggers(arm, text) {
   try {
-    const ranked = rank.rankSkills(arm.docs, text, { limit: 1, index: arm.index });
-    return Boolean(ranked.length) && ranked[0].id === arm.skillId;
+    const limit = Math.max(arm.docs.length, 12);
+    const lists = rank.FIELD_NAMES.map((field) => rank.bm25(arm.index, text, field, { limit }));
+    if (lists.every((list) => list.length === 0)) return false;
+
+    const scores = new Map();
+    rank.FIELD_NAMES.forEach((field, fieldIndex) => {
+      for (const [position, entry] of lists[fieldIndex].entries()) {
+        const weight = FIELD_WEIGHTS[field] * (1 / (60 + position + 1));
+        scores.set(entry.id, (scores.get(entry.id) || 0) + weight);
+      }
+    });
+
+    let bestId = "";
+    let best = -Infinity;
+    for (const [id, score] of scores) {
+      // A tie goes to the skill under test: it is the arm being measured, and the
+      // question is whether its description earned the match.
+      if (score > best || (score === best && id === arm.skillId)) {
+        best = score;
+        bestId = id;
+      }
+    }
+    return bestId === arm.skillId;
   } catch {
     return false;
   }
@@ -557,36 +590,44 @@ function runTrial(input) {
   const heldOut = summarize(heldOutRecords, opts);
   const overall = summarize(records, opts);
 
+  // Minimum dataset first: one query cannot compare two descriptions, so it must
+  // not reach the hard gates — a single accident used to hard-Reject a proposal
+  // (and annotateWithLedger then spent a strike on a comparison that never
+  // happened).
+  const sufficient = records.length >= 2;
+
   // Hard gates: named, checked before any statistics are trusted.
   const gates = [];
   const noTriggerOverall = overall.groups.noTrigger;
   const triggerOverall = overall.groups.trigger;
-  const falseTriggerRise =
-    noTriggerOverall.incumbentRate !== null && noTriggerOverall.candidateRate !== null
-      ? noTriggerOverall.candidateRate - noTriggerOverall.incumbentRate
-      : 0;
-  const trueTriggerDrop =
-    triggerOverall.incumbentRate !== null && triggerOverall.candidateRate !== null
-      ? triggerOverall.incumbentRate - triggerOverall.candidateRate
-      : 0;
+  if (sufficient) {
+    const falseTriggerRise =
+      noTriggerOverall.incumbentRate !== null && noTriggerOverall.candidateRate !== null
+        ? noTriggerOverall.candidateRate - noTriggerOverall.incumbentRate
+        : 0;
+    const trueTriggerDrop =
+      triggerOverall.incumbentRate !== null && triggerOverall.candidateRate !== null
+        ? triggerOverall.incumbentRate - triggerOverall.candidateRate
+        : 0;
 
-  if (falseTriggerRise > opts.falseTriggerTolerance) {
-    gates.push({
-      gate: "false-trigger",
-      detail:
-        `candidate fires on ${noTriggerOverall.candidateRate.toFixed(3)} of no-trigger queries ` +
-        `vs ${noTriggerOverall.incumbentRate.toFixed(3)} for the incumbent ` +
-        `(rise ${falseTriggerRise.toFixed(3)} > tolerance ${opts.falseTriggerTolerance})`,
-    });
-  }
-  if (trueTriggerDrop > opts.regressionTolerance) {
-    gates.push({
-      gate: "regression",
-      detail:
-        `candidate loses true triggers: ${triggerOverall.candidateRate.toFixed(3)} of trigger queries ` +
-        `vs ${triggerOverall.incumbentRate.toFixed(3)} for the incumbent ` +
-        `(drop ${trueTriggerDrop.toFixed(3)} > tolerance ${opts.regressionTolerance})`,
-    });
+    if (falseTriggerRise > opts.falseTriggerTolerance) {
+      gates.push({
+        gate: "false-trigger",
+        detail:
+          `candidate fires on ${noTriggerOverall.candidateRate.toFixed(3)} of no-trigger queries ` +
+          `vs ${noTriggerOverall.incumbentRate.toFixed(3)} for the incumbent ` +
+          `(rise ${falseTriggerRise.toFixed(3)} > tolerance ${opts.falseTriggerTolerance})`,
+      });
+    }
+    if (trueTriggerDrop > opts.regressionTolerance) {
+      gates.push({
+        gate: "regression",
+        detail:
+          `candidate loses true triggers: ${triggerOverall.candidateRate.toFixed(3)} of trigger queries ` +
+          `vs ${triggerOverall.incumbentRate.toFixed(3)} for the incumbent ` +
+          `(drop ${trueTriggerDrop.toFixed(3)} > tolerance ${opts.regressionTolerance})`,
+      });
+    }
   }
 
   let verdict;
@@ -594,14 +635,14 @@ function runTrial(input) {
   if (split.truncation.conflictingQueries > 0) {
     verdict = "Inconclusive";
     reason = "Conflicting labels for equivalent queries; reconcile the dataset before claiming improvement.";
-  } else if (gates.length) {
-    verdict = "Reject";
-    reason = `hard gate ${gates[0].gate} failed: ${gates[0].detail}`;
-  } else if (records.length < 2) {
+  } else if (!sufficient) {
     verdict = "Inconclusive";
     reason = split.queries.length
       ? `only ${records.length} usable query: a paired comparison needs at least 2`
       : "no usable labelled queries: pass [{ text, expect: \"trigger\" | \"no-trigger\" }]";
+  } else if (gates.length) {
+    verdict = "Reject";
+    reason = `hard gate ${gates[0].gate} failed: ${gates[0].detail}`;
   } else if (split.truncation.truncated || split.truncation.droppedInvalid > 0 ||
       textOf(payload.incumbent).length > MAX_DESCRIPTION_CHARS || textOf(payload.candidate).length > MAX_DESCRIPTION_CHARS) {
     verdict = "Inconclusive";

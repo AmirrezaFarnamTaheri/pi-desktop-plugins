@@ -462,22 +462,24 @@ function evictionAdvice(store, options) {
 /**
  * Should this entry be written?
  *
- * Returns `{ admit, reason }`. A rejection always names the entry it collides with
- * or the budget it would break — "rejected" with no reason teaches nothing, and the
- * caller then retries blind. An over-budget rejection additionally returns
- * `{ candidates, suggestion }`, so the answer to "consolidate" is a named entry;
- * a cluster rejection additionally returns `{ cluster }`, so "three copies already
- * exist" is a list of indices rather than a claim.
+ * Returns `{ admit, reason }`. A rejection always names the entry it collides
+ * with — "rejected" with no reason teaches nothing, and the caller then retries
+ * blind. A cluster rejection additionally returns `{ cluster }`, so "three copies
+ * already exist" is a list of indices rather than a claim.
  *
- * `entries` accepts strings or records (see `entryText`); records are what make the
- * candidate list meaningful, since an entry with no timestamps and no access count
- * legitimately scores as fresh. The cluster check needs nothing but text.
+ * Size is deliberately not decided here. The store owns the budget and measures
+ * it over the serialized document; a second, differently-derived opinion in this
+ * module could only disagree with it (and nothing called it), so `evictionAdvice`
+ * is the one place that answers "which entry should go first".
+ *
+ * `entries` accepts strings or records (see `entryText`); records are what make
+ * `evictionAdvice` meaningful, since an entry with no timestamps and no access
+ * count legitimately scores as fresh. The cluster check needs nothing but text.
  */
 function evaluate(candidate, entries, options) {
   const opts = options && typeof options === "object" ? options : {};
   const text = String(candidate == null ? "" : candidate).trim();
   const store = Array.isArray(entries) ? entries : [];
-  const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0 ? Number(opts.limit) : 0;
 
   // The control token is checked first: it is not a short entry, it is not an entry
   // at all, and reporting it as "too short" would hide the real reason.
@@ -498,18 +500,6 @@ function evaluate(candidate, entries, options) {
       return {
         admit: false,
         reason: `near-duplicate of entry ${index + 1} (${Math.round(score * 100)}% overlap); replace that entry instead of adding a second`,
-      };
-    }
-  }
-
-  if (limit > 0) {
-    const used = store.reduce((total, entry) => total + entryText(entry).length + 3, 0);
-    if (used + text.length + 3 > limit) {
-      return {
-        admit: false,
-        reason: `over budget (${used}/${limit}); consolidate with replace or remove before adding`,
-        // The verdict above never changes; only the wording after it gains an order.
-        ...evictionAdvice(store, opts),
       };
     }
   }

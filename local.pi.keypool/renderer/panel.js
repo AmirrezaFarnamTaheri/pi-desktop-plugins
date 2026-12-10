@@ -30,7 +30,11 @@ const state = {
   hash: "",
   status: "loading",
   busy: false,
-  prefs: { theme: "auto", revealKeys: true, collapsedPools: [] },
+  prefs: { theme: "auto", revealKeys: false, collapsedPools: [] },
+  // providerId → { keyId: secret } for the cards the operator chose to reveal.
+  // Secrets live here and nowhere else in the page: never on a DOM node, so a
+  // re-render cannot carry them along and nothing can read them back as data.
+  revealed: new Map(),
   pollTimer: null,
   tickTimer: null,
   darkQuery: window.matchMedia("(prefers-color-scheme: dark)"),
@@ -53,6 +57,27 @@ function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+/* --------------------------------------------------------- card fold state */
+
+/**
+ * Which cards are folded, kept in the stored preference so a re-render does not
+ * pop every card open again. Both the card builder and the delegated click
+ * handler need them; while these two names had no definition, the first card the
+ * panel ever built threw `isPoolCollapsed is not defined`, and `refresh` swallowed
+ * that into the status line — an empty panel with an error nobody could act on.
+ */
+function isPoolCollapsed(providerId) {
+  return state.prefs.collapsedPools.includes(String(providerId));
+}
+
+function setPoolCollapsed(providerId, collapsed) {
+  const id = String(providerId);
+  const ids = state.prefs.collapsedPools.filter((entry) => entry !== id);
+  if (collapsed) ids.push(id);
+  state.prefs.collapsedPools = ids.slice(-200);
+  writePrefs();
+}
+
 /* ----------------------------------------------------- key list visibility */
 
 /**
@@ -62,19 +87,27 @@ function clear(node) {
  */
 
 
+/**
+ * The stored preferences, with a default that never reveals anything.
+ *
+ * `revealKeys` used to default to true, and `parsed.revealKeys !== false` kept it
+ * true for every panel that had never been clicked — so the first render of a
+ * fresh install asked the plugin for every key of every pool. Only an explicit
+ * `true` in the stored object turns the switch on now.
+ */
 function readPrefs() {
   try {
     const raw = window.localStorage.getItem(PREFS_KEY);
-    if (!raw) return { theme: "auto", revealKeys: true, collapsedPools: [] };
+    if (!raw) return { theme: "auto", revealKeys: false, collapsedPools: [] };
     const parsed = JSON.parse(raw);
     const ids = (value) => (Array.isArray(value) ? value.filter((id) => typeof id === "string").slice(0, 200) : []);
     return {
       theme: ["auto", "light", "dark"].includes(parsed.theme) ? parsed.theme : "auto",
-      revealKeys: parsed.revealKeys !== false,
+      revealKeys: parsed.revealKeys === true,
       collapsedPools: ids(parsed.collapsedPools),
     };
   } catch {
-    return { theme: "auto", revealKeys: true, collapsedPools: [] };
+    return { theme: "auto", revealKeys: false, collapsedPools: [] };
   }
 }
 
@@ -378,22 +411,11 @@ function providerCard(provider) {
     empty.hidden = view.total !== 0;
     for (const row of view.keys) rows.appendChild(keyRow(provider, row, { onEdit: showEdit }));
 
-    // Keys are shown by default: one bulk call per card, not an unlock per row.
-    if (state.prefs.revealKeys && view.total > 0) {
-      void call("keypool.revealAll", { providerId: provider.providerId })
-        .then((result) => {
-          const secrets = (result.data && result.data.secrets) || {};
-          for (const [keyId, secret] of Object.entries(secrets)) {
-            const cell = card.querySelector(`.key-value[data-key-id="${keyId}"]`);
-            if (!cell) continue;
-            cell.textContent = secret;
-            cell.dataset.secret = secret;
-          }
-        })
-        .catch(() => {
-          /* a failed reveal leaves the fingerprint in place */
-        });
-    }
+    // No reveal here, deliberately. `render` runs from the two-second poll, and
+    // asking for every key from a poll put the plaintext on screen (and an
+    // "at the operator's request" line in the plugin's audit log) twice a minute
+    // with nobody pressing anything. `revealVisibleKeys` is the only caller of
+    // `keypool.revealAll`, and it runs from the click on the keys switch.
   }
 
   form.addEventListener("submit", (event) => {
@@ -449,12 +471,17 @@ function keyRow(provider, row, handlers = {}) {
 
   tr.querySelector(".key-label").textContent = row.label || row.id;
 
-  // The key itself is shown when the panel's reveal switch is on; the masked form is
-  // the fallback until the bulk reveal lands (or when keys are hidden).
+  // The key only ever reaches the DOM as the text of this cell, and only while
+  // the operator has the reveal switch on. It is never stored on the node — not
+  // in `dataset`, not in an attribute — because a copy of the secret in a data
+  // attribute survives re-renders and is readable by anything that can read the
+  // page. The masked digest is what every other state shows.
   const value = tr.querySelector(".key-value");
   value.dataset.keyId = row.id;
-  value.textContent = state.prefs.revealKeys ? row.masked : row.masked;
-  if (!state.prefs.revealKeys) value.classList.add("is-hidden-value");
+  const revealedFor = state.prefs.revealKeys ? state.revealed.get(provider.providerId) : null;
+  const secret = revealedFor && Object.hasOwn(revealedFor, row.id) ? String(revealedFor[row.id] || "") : "";
+  value.textContent = secret || row.masked;
+  if (!secret) value.classList.add("is-hidden-value");
 
   const badge = tr.querySelector(".badge");
   const badgeText = tr.querySelector(".badge-text");
@@ -527,9 +554,14 @@ function keyRow(provider, row, handlers = {}) {
   copyBtn.addEventListener("click", () => {
     void (async () => {
       try {
-        const known = value.dataset.secret;
-        const secret = known || (await call("keypool.revealKey", { providerId: provider.providerId, keyId: row.id })).data.secret;
-        const ok = await copyText(secret);
+        // Click-time fetch, one key at a time: the value is not cached on the node
+        // any more, so a copy is always attributable to the click that asked for it.
+        const result = await call("keypool.revealKey", {
+          providerId: provider.providerId,
+          keyId: row.id,
+          operator: true,
+        });
+        const ok = await copyText(result.data.secret);
         notify(ok ? "Key copied." : "Could not access the clipboard.", ok ? "info" : "error");
       } catch (cause) {
         notify(cause instanceof Error ? cause.message : String(cause), "error");
@@ -808,6 +840,31 @@ function applyKeysLabel() {
     : "Keys are masked. Click to show them.";
 }
 
+/**
+ * Ask the plugin for the keys of every card, once, because the operator just
+ * clicked the switch that shows them.
+ *
+ * This is the only caller of `keypool.revealAll`. It is deliberately not called
+ * from `render()`: a render happens on every poll, and a poll has never been an
+ * operator action. What comes back is kept in `state.revealed` for the rest of
+ * the session, so a re-render while the switch is on does not ask again (which
+ * would put one audit line per card per poll into the plugin's log).
+ */
+async function revealVisibleKeys() {
+  const overview = state.overview;
+  if (!overview) return;
+  for (const provider of overview.providers) {
+    if (!provider.pool || provider.pool.total === 0) continue;
+    if (state.revealed.has(provider.providerId)) continue;
+    try {
+      const result = await call("keypool.revealAll", { providerId: provider.providerId, operator: true });
+      state.revealed.set(provider.providerId, (result.data && result.data.secrets) || {});
+    } catch {
+      /* a failed reveal leaves the digest in place, which is the safe default */
+    }
+  }
+}
+
 function bindEvents() {
   el("refreshBtn").addEventListener("click", () => void refresh(true));
 
@@ -815,7 +872,18 @@ function bindEvents() {
     state.prefs.revealKeys = !state.prefs.revealKeys;
     writePrefs();
     applyKeysLabel();
-    render();
+    if (state.prefs.revealKeys) {
+      // The click is the permission, and it is the only thing that is.
+      void revealVisibleKeys().then(
+        () => render(),
+        () => render(),
+      );
+    } else {
+      // Masking drops the plaintext entirely instead of leaving it in the DOM
+      // behind a CSS class.
+      state.revealed.clear();
+      render();
+    }
   });
 
   // One delegated handler owns expand/collapse. Attaching a listener per card meant a

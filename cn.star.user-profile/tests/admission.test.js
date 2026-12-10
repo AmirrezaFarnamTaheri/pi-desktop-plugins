@@ -38,11 +38,6 @@ describe("evaluate", () => {
     assert.equal(result.admit, false);
     assert.match(result.reason, /near-duplicate|duplicate/);
   });
-
-  it("reports the budget only when a limit is supplied", () => {
-    assert.equal(admission.evaluate("User reviews PRs on Fridays", store, { limit: 20 }).admit, false);
-    assert.equal(admission.evaluate("User reviews PRs on Fridays", store).admit, true);
-  });
 });
 
 /**

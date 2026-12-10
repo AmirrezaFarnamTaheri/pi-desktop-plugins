@@ -49,6 +49,19 @@ const BASE_COOLDOWN_MS = {
 
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 
+/**
+ * The longest cooldown a *server-supplied* window may impose.
+ *
+ * `MAX_COOLDOWN_MS` is this plugin's own guess about how long a failure should bench a
+ * key, and a provider that answers "retry in ten hours" knows better than the guess
+ * does: truncating the header at six hours handed the same throttled key back to the
+ * host long before the provider would serve it. The header is therefore honoured as
+ * given up to this safety ceiling. Beyond a week it is not a window an operator can
+ * plan around — a year, or a millisecond timestamp that overflowed into a huge number
+ * — so the documented six-hour maximum applies instead of an unusable value.
+ */
+const MAX_ADVERTISED_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
+
 /** The largest timestamp an ECMAScript `Date` can represent (ECMA-262 20.4.1.1). */
 const MAX_DATE_MS = 8.64e15;
 
@@ -409,6 +422,22 @@ function isCoolingDown(key, now) {
 function isEligible(key, now) {
   return key.enabled && !isCoolingDown(key, now) && !quotaExhausted(key, now);
 }
+/**
+ * When a benched key can serve again, as one timestamp.
+ *
+ * A key is benched while *either* gate holds — a cooldown, or a quota reset in the
+ * future — so it recovers when the later of the two has passed. The degraded pick
+ * in `selectKey` and the "next recovery" in `recoveryOutlook` both need this, and
+ * they used to disagree: the pick sorted on `cooldownUntil` alone, so a key cooling
+ * for a minute while out of budget until tomorrow was presented as the soonest to
+ * recover, and the refusal that quoted the outlook named a different deadline than
+ * the key on the card.
+ */
+function recoveryDeadline(key, now) {
+  const cooling = isCoolingDown(key, now) ? Number(key.cooldownUntil) || 0 : 0;
+  const overBudget = quotaExhausted(key, now) ? Number(key.quota.resetAt) || 0 : 0;
+  return Math.max(cooling, overBudget);
+}
 
 /* ---------------------------------------------------------------- selection */
 
@@ -449,8 +478,20 @@ function pickRoundRobin(pool, candidates) {
   );
   if (!pool.cursor) return ordered[0];
   const index = ordered.findIndex((key) => key.id === pool.cursor);
-  if (index === -1) return ordered[0];
-  return ordered[(index + 1) % ordered.length];
+  if (index !== -1) return ordered[(index + 1) % ordered.length];
+  // The cursor exists but is not eligible (benched, out of budget, disabled or
+  // removed). Resuming at `ordered[0]` restarted the rotation from the top every
+  // time a key in the middle was benched, so the first keys were served again and
+  // again while the later ones waited. Resume after the cursor's place in the full
+  // rotation instead, and wrap only when nothing sorts after it.
+  const rotation = [...pool.keys].sort(
+    (left, right) => left.createdAt - right.createdAt || compareKeyIds(left.id, right.id),
+  );
+  const cursorIndex = rotation.findIndex((key) => key.id === pool.cursor);
+  if (cursorIndex === -1) return ordered[0];
+  const eligibleIds = new Set(ordered.map((key) => key.id));
+  const next = rotation.slice(cursorIndex + 1).find((key) => eligibleIds.has(key.id));
+  return next || ordered[0];
 }
 
 function pickLowestScore(candidates, score) {
@@ -501,8 +542,11 @@ function selectKey(pool, now, options) {
 
   const eligible = enabled.filter((key) => isEligible(key, at));
   if (eligible.length === 0) {
+    // Same deadline as `recoveryOutlook`: when every gate counts, a key that is
+    // merely cooling is not "the soonest to recover" while another is out of
+    // budget until tomorrow.
     const soonest = [...enabled].sort(
-      (left, right) => left.cooldownUntil - right.cooldownUntil || left.id.localeCompare(right.id),
+      (left, right) => recoveryDeadline(left, at) - recoveryDeadline(right, at) || left.id.localeCompare(right.id),
     )[0];
     return { key: soonest, degraded: true, reason: "all_benched" };
   }
@@ -567,7 +611,6 @@ function noteResult(pool, keyId, result, now) {
   const status = Number(source.status);
   const ok = source.ok === true;
 
-  key.lastUsedAt = key.lastUsedAt || null;
   key.lastOutcome = {
     at,
     ok,
@@ -590,11 +633,19 @@ function noteResult(pool, keyId, result, now) {
   const base = BASE_COOLDOWN_MS[kind] || BASE_COOLDOWN_MS.unknown;
   const hinted = Number(source.retryAfterMs);
   key.backoffLevel = Math.min(8, key.backoffLevel + 1);
-  // The advertised retry window wins over the local guess, but the exponential
-  // floor still applies so a server that keeps saying "retry in 1s" cannot
-  // pin the pool into a hot retry loop.
+  // The advertised retry window wins over the local guess — including when it is
+  // longer than the six-hour backoff ceiling, which is this plugin's guess and not
+  // the provider's — but the floor still applies, so a server that keeps saying
+  // "retry in 1s" cannot pin the pool into a hot retry loop. Only a header beyond
+  // the safety ceiling (see `MAX_ADVERTISED_COOLDOWN_MS`) is treated as unusable
+  // input and falls back to the documented maximum.
   const backoff = base * 2 ** (key.backoffLevel - 1);
-  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  const advertised = !Number.isFinite(hinted) || hinted <= 0
+    ? 0
+    : hinted > MAX_ADVERTISED_COOLDOWN_MS
+      ? MAX_COOLDOWN_MS
+      : Math.max(hinted, 1_000);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), advertised);
   key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   if (kind === "auth") {
     // An auth failure will not heal by waiting a few seconds: hold it until an
@@ -730,7 +781,9 @@ function recoveryOutlook(pool, now) {
     if (!overBudget && !benched) continue;
     if (overBudget) exhausted += 1;
     if (benched) cooling += 1;
-    const candidate = Math.max(benched ? key.cooldownUntil : 0, overBudget ? Number(key.quota.resetAt) || 0 : 0);
+    // The same function the degraded pick sorts on, so the deadline the refusal
+    // quotes is the deadline that key was chosen by.
+    const candidate = recoveryDeadline(key, at);
     if (candidate > at) nextAt = nextAt === null ? candidate : Math.min(nextAt, candidate);
   }
   return {
@@ -763,6 +816,7 @@ module.exports = {
   normalizePool,
   normalizeKey,
   normalizeQuota,
+  recoveryDeadline,
   addKey,
   adoptKey,
   parseKeyBatch,

@@ -267,10 +267,28 @@ function posixSystemRoots() {
   ];
 }
 
+/**
+ * Directories whose contents run at sign-in. A write here is logon persistence,
+ * not junk: `%APPDATA%\...\Start Menu\Programs\Startup\x.cmd` is a command and
+ * `~/.config/autostart/x.desktop` is an autostart entry.
+ */
+function persistenceRoots() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu"),
+    process.env.APPDATA && path.join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu"),
+    path.join(h, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"),
+    path.join(h, ".config", "autostart"),
+    path.join(h, "Library", "LaunchAgents"),
+    path.join(h, "Library", "LaunchDaemons"),
+  ]);
+}
+
 function junkRoots() {
   const h = home();
   const roots = [
     ...userMediaRoots(h),
+    ...persistenceRoots(),
     os.tmpdir(),
     path.join(h, "AppData", "Local", "Temp"),
     path.join(h, "Library", "Caches"),
@@ -446,6 +464,12 @@ function safeScratchCandidate(input) {
     return junkInfo.ok && isRelativeTo(info.path, junkInfo.path);
   });
   if (blocked) return null;
+  // A candidate that *is* a reserved root, or would contain the home directory, is
+  // not a scratch directory: `PI_SCRATCH_DIR=%USERPROFILE%` made every path under
+  // home "inside PI scratch", including `AppData\Roaming`. Reserved roots are
+  // refused as project roots for the same reason they are refused here.
+  if (isReservedRoot(resolved) || isReservedRoot(info.path)) return null;
+  if (isRelativeTo(home(), info.path)) return null;
   // A credential store is not a scratch directory either: with `PI_SCRATCH_DIR`
   // pointing at `~/.ssh` (or `secrets/`) every temp file the tools write would
   // land in a private-key store. Refuse the candidate and fall back to the
@@ -459,14 +483,33 @@ function safeRelativeTo(target, root) {
   return info.ok && isRelativeTo(target, info.path);
 }
 
+/**
+ * The one allowed exception is the plugin's own directory: it may rewrite its own
+ * files. The list used to also bless `~/.codex/AGENTS.md`, `config.toml`,
+ * `~/.pi/agent` and the whole `plugins` directory, which makes `explicit:true` a
+ * self-asserted write to the agent's instructions and to another plugin's code.
+ */
 function allowedExceptions() {
-  return uniquePaths([
-    path.join(piHome(), "plugins"),
-    path.join(piAgentHome(), "agent"),
-    path.join(codexHome(), "skills"),
-    path.join(codexHome(), "config.toml"),
+  return uniquePaths([path.resolve(__dirname)]);
+}
+
+const PLUGIN_DIR_NAME = path.basename(path.resolve(__dirname));
+
+/** Agent instructions and another plugin's code: `explicit` cannot lift these. */
+function isProtectedToolPath(target) {
+  const resolved = resolvePath(target);
+  const configFiles = uniquePaths([
     path.join(codexHome(), "AGENTS.md"),
+    path.join(codexHome(), "config.toml"),
+    path.join(piAgentHome(), "AGENTS.md"),
+    path.join(piAgentHome(), "config.toml"),
+    path.join(piAgentHome(), "agent", "AGENTS.md"),
   ]);
+  if (configFiles.some((file) => compareKey(file) === compareKey(resolved))) return true;
+  const plugins = path.join(piHome(), "plugins");
+  if (!isRelativeTo(resolved, plugins)) return false;
+  const owner = path.relative(resolvePath(plugins), resolved).split(/[\\/]+/)[0];
+  return compareKey(owner) !== compareKey(PLUGIN_DIR_NAME);
 }
 
 function isToolInternal(target) {
@@ -516,6 +559,31 @@ function credentialFiles() {
   ]);
 }
 
+/** One path component as Win32 resolves it: no `:stream` suffix, no trailing dots. */
+function sanitizeComponent(part) {
+  return String(part).replace(/:[^\\/]*$/, "").replace(/[. ]+$/, "");
+}
+
+/**
+ * The path with every component sanitised, for comparison only.
+ *
+ * `.npmrc:ads` is an alternate data stream of `.npmrc` (proven to create and read
+ * in this runtime), and Win32 strips a trailing dot before it resolves a name, so
+ * `.netrc.` is the directory `.netrc`. Comparing canonical paths alone let both of
+ * those walk past the credential-file list.
+ */
+function sanitizedPath(target) {
+  const resolved = resolvePath(target);
+  const parsed = path.parse(resolved);
+  const parts = resolved
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map(sanitizeComponent);
+  if (!parts.length) return resolved;
+  return path.join(parsed.root || path.sep, ...parts);
+}
+
 /** The credential store that contains this path, or null. */
 function credentialStoreOf(target) {
   const info = canonicalPath(target);
@@ -527,6 +595,21 @@ function credentialStoreOf(target) {
   for (const file of credentialFiles()) {
     const fileInfo = canonicalPath(file);
     if (fileInfo.ok && compareKey(fileInfo.path) === compareKey(info.path)) return fileInfo.path;
+  }
+  // The same names reached through a rewrite: an ADS suffix, a trailing dot, or a
+  // credential *file* used as a directory (`.netrc./x`). Node's own fs answers
+  // ENOENT for the dotted forms, but a shell resolves them, so refuse on the
+  // string rather than on what this process can open.
+  const sanitized = sanitizedPath(target);
+  for (const root of credentialRoots()) {
+    const rootInfo = canonicalPath(root);
+    const rootPath = rootInfo.ok ? sanitizedPath(rootInfo.path) : sanitizedPath(root);
+    if (isRelativeTo(sanitized, rootPath)) return rootPath;
+  }
+  for (const file of credentialFiles()) {
+    const fileInfo = canonicalPath(file);
+    const filePath = fileInfo.ok ? sanitizedPath(fileInfo.path) : sanitizedPath(file);
+    if (isRelativeTo(sanitized, filePath)) return filePath;
   }
   return null;
 }
@@ -748,10 +831,23 @@ function classify(inputPath, projectRoot, options = {}) {
     }
   }
 
+  // Logon persistence and self-asserted writes to the agent's own instructions or
+  // to another plugin's code: `explicit` cannot lift these, because the claim is
+  // the model's and the effect outlives the session. Lexical on purpose — the
+  // Startup folder may not exist yet, and a shell resolves the dotted forms.
+  if (persistenceRoots().some((persist) => isRelativeTo(canonicalTarget, persist))) {
+    reasons.push("logon-persistence path: Startup/autostart entries run at sign-in");
+  }
+  if (isProtectedToolPath(canonicalTarget)) {
+    reasons.push("agent instructions or another plugin's code: refused, explicit cannot lift it");
+  }
+
   const blockedByPolicy = reasons.some(
     (reason) =>
       reason.startsWith("system/user junk path") ||
-      reason.includes("internal temp/log/visualization")
+      reason.includes("internal temp/log/visualization") ||
+      reason.startsWith("logon-persistence path") ||
+      reason.startsWith("agent instructions")
   );
 
   if (options.explicit && !blockedByPolicy) {

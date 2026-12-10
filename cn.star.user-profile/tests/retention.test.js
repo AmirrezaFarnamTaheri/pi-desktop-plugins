@@ -186,78 +186,23 @@ describe("evictionOrder and retireable", () => {
   });
 });
 
-describe("keepTokens", () => {
-  it("keeps the residue a fact needs and drops the prose", () => {
-    const tokens = retention.keepTokens(
-      "Build failed with ENOENT while reading /Users/dev/app/src/index.cjs from " +
-        "loadConfigForUser after HTTP 503 — see https://ci.example.com/build/42",
-    );
-    assert.ok(tokens.includes("ENOENT"), "error code");
-    assert.ok(tokens.includes("/Users/dev/app/src/index.cjs"), "slash path");
-    assert.ok(tokens.includes("loadConfigForUser"), "camelCase identifier");
-    assert.ok(tokens.includes("HTTP 503"));
-    assert.ok(tokens.includes("https://ci.example.com/build/42"));
-    assert.equal(tokens.some((token) => token === "from"), false, "prose is dropped");
-    assert.equal(tokens.some((token) => token === "failed"), false, "prose is dropped");
-
-    const codes = retention.keepTokens("saw E42 and TOOL_TIMEOUT at ./src/main.py");
-    assert.ok(codes.includes("E42"));
-    assert.ok(codes.includes("TOOL_TIMEOUT"));
-    assert.ok(codes.includes("./src/main.py"));
-
-    const spans = retention.keepTokens("run `npm run build` first");
-    assert.deepEqual(spans, ["npm run build"], "an inline code span is kept whole");
-  });
-
-  it("dedupes while keeping first-occurrence order", () => {
-    assert.deepEqual(retention.keepTokens("foo_bar then baz_qux then foo_bar"), [
-      "foo_bar",
-      "baz_qux",
-    ]);
-  });
-
-  it("caps the list and drops tokens outside the length window", () => {
-    const many = Array.from({ length: 70 }, (_, i) => `/p/${i}`).join(" ");
-    assert.equal(retention.keepTokens(many).length, retention.KEEP_TOKEN_LIMIT);
-    assert.equal(retention.KEEP_TOKEN_LIMIT, 48);
-    assert.deepEqual(retention.keepTokens("x"), [], "one character is too short");
-    assert.deepEqual(retention.keepTokens(`/${"a".repeat(200)}`), [], "over 128 chars is dropped");
-  });
-
-  it("survives non-string input", () => {
-    assert.deepEqual(retention.keepTokens(null), []);
-    assert.deepEqual(retention.keepTokens(undefined), []);
-    assert.deepEqual(retention.keepTokens(42), []);
-  });
-});
-
-describe("admission: the budget branch names a candidate", () => {
+describe("admission: evictionAdvice names the candidate to retire", () => {
   const store = [
     { id: "u1", text: "User prefers terse release notes", createdAt: daysAgo(210) },
     { id: "u2", text: "Deep work block starts at 09:00", createdAt: daysAgo(3) },
   ];
-  const used = store.reduce((total, entry) => total + entry.text.length + 3, 0);
 
-  it("keeps the over-budget reason and adds an order", () => {
-    const verdict = admission.evaluate("Writes changelog entries before tagging", store, {
-      limit: 30,
-      now: NOW,
-    });
+  it("names a cold entry past the horizon with its score", () => {
+    const advice = admission.evictionAdvice(store, { now: NOW });
 
-    assert.equal(verdict.admit, false);
-    assert.equal(
-      verdict.reason,
-      `over budget (${used}/30); consolidate with replace or remove before adding`,
-    );
-
-    assert.equal(verdict.candidates.length, 1);
-    assert.equal(verdict.candidates[0].id, "u1");
-    assert.equal(typeof verdict.candidates[0].score, "number");
-    assert.equal(verdict.candidates[0].reason, "past the 180-day horizon");
-    assert.match(verdict.suggestion, /^Replace "User prefers terse release notes"/);
-    assert.match(verdict.suggestion, /past the 180-day horizon/);
+    assert.equal(advice.candidates.length, 1);
+    assert.equal(advice.candidates[0].id, "u1");
+    assert.equal(typeof advice.candidates[0].score, "number");
+    assert.equal(advice.candidates[0].reason, "past the 180-day horizon");
+    assert.match(advice.suggestion, /^Replace "User prefers terse release notes"/);
+    assert.match(advice.suggestion, /past the 180-day horizon/);
     // Cold as well as ancient, so the sentence reports the score, not the age.
-    assert.match(verdict.suggestion, /it scores 0\.02 against a threshold of 0\.2/);
+    assert.match(advice.suggestion, /it scores 0\.02 against a threshold of 0\.2/);
   });
 
   it("explains a horizon-only candidate by its age, not its score", () => {
@@ -270,27 +215,22 @@ describe("admission: the budget branch names a candidate", () => {
         lastAccessAt: iso(NOW),
       },
     ];
-    const verdict = admission.evaluate("Something entirely new and durable", oldButUsed, {
-      limit: 10,
-      now: NOW,
-    });
-    assert.deepEqual(verdict.candidates.map((c) => c.id), ["h1"]);
-    assert.equal(verdict.candidates[0].reason, "past the 180-day horizon");
-    assert.match(verdict.suggestion, /cannot be kept indefinitely/);
-    assert.match(verdict.suggestion, /it is 200 days old/);
+    const advice = admission.evictionAdvice(oldButUsed, { now: NOW });
+    assert.deepEqual(advice.candidates.map((c) => c.id), ["h1"]);
+    assert.equal(advice.candidates[0].reason, "past the 180-day horizon");
+    assert.match(advice.suggestion, /cannot be kept indefinitely/);
+    assert.match(advice.suggestion, /it is 200 days old/);
   });
+
   it("names a cold entry with its age and score", () => {
     const coldStore = [
       { id: "c1", text: "Ships on Fridays", createdAt: daysAgo(100) },
       { id: "c2", text: "Reviews pull requests twice a day", createdAt: daysAgo(1) },
     ];
-    const verdict = admission.evaluate("Some other durable fact", coldStore, {
-      limit: 20,
-      now: NOW,
-    });
-    assert.deepEqual(verdict.candidates.map((c) => c.id), ["c1"]);
-    assert.equal(verdict.candidates[0].reason, "never re-accessed");
-    assert.match(verdict.suggestion, /it scores 0\.14 against a threshold of 0\.2/);
+    const advice = admission.evictionAdvice(coldStore, { now: NOW });
+    assert.deepEqual(advice.candidates.map((c) => c.id), ["c1"]);
+    assert.equal(advice.candidates[0].reason, "never re-accessed");
+    assert.match(advice.suggestion, /it scores 0\.14 against a threshold of 0\.2/);
   });
 
   it("caps the candidate list at five", () => {
@@ -299,30 +239,24 @@ describe("admission: the budget branch names a candidate", () => {
       text: `Legacy note number ${i}`,
       createdAt: daysAgo(100 + i),
     }));
-    const verdict = admission.evaluate("A brand new durable fact", many, { limit: 10, now: NOW });
-    assert.equal(verdict.candidates.length, admission.CANDIDATE_LIMIT);
+    const advice = admission.evictionAdvice(many, { now: NOW });
+    assert.equal(advice.candidates.length, admission.CANDIDATE_LIMIT);
     assert.equal(admission.CANDIDATE_LIMIT, 5);
   });
 
   it("says so honestly when nothing is retireable", () => {
     const freshStore = [{ id: "f1", text: "Uses pnpm workspaces", createdAt: daysAgo(1) }];
-    const verdict = admission.evaluate("A durable new fact to keep", freshStore, {
-      limit: 10,
-      now: NOW,
-    });
-    assert.equal(verdict.admit, false);
-    assert.deepEqual(verdict.candidates, []);
-    assert.match(verdict.suggestion, /Nothing in this store is retireable yet/);
+    const advice = admission.evictionAdvice(freshStore, { now: NOW });
+    assert.deepEqual(advice.candidates, []);
+    assert.match(advice.suggestion, /Nothing in this store is retireable yet/);
 
     // Plain strings carry no metadata, so nothing can honestly be called cold.
-    const strings = admission.evaluate("A durable new fact to keep", ["Uses pnpm workspaces"], {
-      limit: 10,
-      now: NOW,
-    });
-    assert.deepEqual(strings.candidates, []);
+    assert.deepEqual(admission.evictionAdvice(["Uses pnpm workspaces"], { now: NOW }).candidates, []);
   });
+});
 
-  it("leaves every pre-existing verdict unchanged", () => {
+describe("evaluate: content only, size belongs to the store", () => {
+  it("leaves every pre-existing verdict byte-identical", () => {
     const plain = ["User prefers TypeScript over JavaScript", "User files tickets in Linear"];
 
     const admitted = admission.evaluate("User reviews PRs on Fridays", plain);
@@ -334,7 +268,7 @@ describe("admission: the budget branch names a candidate", () => {
     const near = admission.evaluate("The user prefers TypeScript over JavaScript", plain);
     assert.equal(near.admit, false);
     assert.match(near.reason, /near-duplicate of entry 1/);
-    assert.equal("candidates" in near, false, "only the budget branch carries candidates");
+    assert.equal("candidates" in near, false, "no verdict carries candidates any more");
 
     const short = admission.evaluate("short", plain);
     assert.match(short.reason, /too short/);
@@ -342,9 +276,11 @@ describe("admission: the budget branch names a candidate", () => {
 
     const sentinel = admission.evaluate("NO_INGEST", plain);
     assert.match(sentinel.reason, /control token/);
+  });
 
-    // A budget that is not exceeded is still admitted, with no candidates tacked on.
-    const roomy = admission.evaluate("User reviews PRs on Fridays", plain, { limit: 5000, now: NOW });
-    assert.deepEqual(roomy, { admit: true, reason: "admitted" });
+  it("ignores a limit, because the store measures the serialized document", () => {
+    const plain = ["User prefers TypeScript over JavaScript", "User files tickets in Linear"];
+    const verdict = admission.evaluate("User reviews PRs on Fridays", plain, { limit: 20, now: NOW });
+    assert.deepEqual(verdict, { admit: true, reason: "admitted" });
   });
 });

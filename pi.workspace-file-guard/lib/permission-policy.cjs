@@ -23,25 +23,37 @@
  * the mode can only change whether the read is blocked — never whether it is
  * reported as acceptable.
  */
+const path = require("node:path");
+const os = require("node:os");
 
 const commandGuard = require("./command-guard.cjs");
 
 const MODES = ["observe", "deny", "strict"];
 const DEFAULT_MODE = "observe";
 
-/** Stores whose contents are credentials, whatever the verb that reads them. */
+/**
+ * Stores whose contents are credentials, whatever the verb that reads them.
+ *
+ * The patterns are matched against *canonicalised* candidates, not the raw line:
+ * `~/.ssh./id_rsa` and `~/.ss""h/id_rsa` are the same file as `~/.ssh/id_rsa`,
+ * and a key copied out of `.ssh` into `~/keys/` is the same secret, so the name
+ * matters as much as the directory. A trailing `:` boundary is an NTFS alternate
+ * data stream, which carries the file's contents under a different name.
+ */
 const CREDENTIAL_PATHS = [
-  /(?:^|[\\/\s'"])\.env(?:\.[\w.-]+)?(?=$|[\\/\s'"])/i,
-  /(?:^|[\\/\s'"])(?:\.netrc|\.pypirc|\.aws|\.docker|\.gnupg|\.kube|(?:secrets?|credentials)(?:\.[\w.-]+)?)(?=$|[\\/\s'"])/i,
-  /(?:^|[\\/\s'"])[\w.-]+\.(?:pem|p12|pfx|key|kdbx)(?=$|[\\/\s'"])/i,
-  /(?:^|[\\/\s'"])(?:~|\$HOME|\$env:USERPROFILE)?[\\/]?\.ssh(?:[\\/]|\s|$)/i,
+  /(?:^|[\\/\s])\.env(?:\.[\w.-]+)?(?=$|[\\/\s:])/i,
+  /(?:^|[\\/\s])(?:\.netrc|\.pypirc|\.aws|\.docker|\.gnupg|\.kube|(?:secrets?|credentials)(?:\.[\w.-]+)?)(?=$|[\\/\s:])/i,
+  /(?:^|[\\/\s])[\w.-]+\.(?:pem|p12|pfx|key|kdbx)(?=$|[\\/\s:])/i,
+  // Private keys are named, not extension-protected, and they are copied around.
+  /(?:^|[\\/\s])id_(?:rsa|ed25519|ecdsa|dsa)(?=$|[\\/\s:])/i,
+  /(?:^|[\\/\s])(?:~|\$HOME|\$env:USERPROFILE|%USERPROFILE%)?[\\/]?\.ssh(?:[\\/]|$|\s)/i,
   /\.aws[\\/]credentials/i,
-  /(?:^|[\\/\s'"])(?:~|\$HOME)?[\\/]?\.gnupg[\\/]/i,
+  /(?:^|[\\/\s])(?:~|\$HOME)?[\\/]?\.gnupg[\\/]/i,
   /\.kube[\\/]config/i,
   /\.docker[\\/]config\.json/i,
-  /(?:^|[\\/\s'"])\.npmrc\b/i,
-  /(?:^|[\\/\s'"])\.pgpass\b/i,
-  /(?:^|[\\/\s'"])\.git-credentials\b/i,
+  /(?:^|[\\/\s])\.npmrc(?=$|[\\/\s:])/i,
+  /(?:^|[\\/\s])\.pgpass(?=$|[\\/\s:])/i,
+  /(?:^|[\\/\s])\.git-credentials\b/i,
   /state\.vscdb\b/i,
   /google_accounts\.json\b/i,
   /oauth_creds\.json\b/i,
@@ -49,8 +61,17 @@ const CREDENTIAL_PATHS = [
   // ~/.config/gcloud as whole directories. These are the files in them that hold
   // tokens, so a read has to be refused too or the two halves disagree about
   // whether the store is ordinary.
-  /(?:^|[\\/\s'"])(?:\.config|config)[\\/]gh[\\/]hosts\.ya?ml\b/i,
-  /(?:^|[\\/\s'"])application_default_credentials\.json\b/i,
+  /(?:^|[\\/\s])(?:\.config|config)[\\/]gh[\\/]hosts\.ya?ml\b/i,
+  /(?:^|[\\/\s])application_default_credentials\.json\b/i,
+  // Account and superuser databases: readable by anyone who can read the file,
+  // and the hashes in them are the passwords.
+  /(?:^|[\\/\s])(?:etc|private[\\/]etc)[\\/](?:shadow|gshadow|shadow-|sudoers|master\.passwd)(?=$|[\\/\s:])/i,
+  // Browser credential stores, which are a cookie jar or a saved-password
+  // database in plain SQLite. The separator is required so that the bare word
+  // "cookies" in an ordinary search does not read as a store.
+  /[\\/](?:Cookies|Login Data|logins\.json|key4\.db|key3\.db|cookies\.sqlite)(?=$|[\\/\s:])/i,
+  // macOS keychains, which hold the same classes of secret.
+  /[\w.-]+\.keychain-db(?=$|[\\/\s:])/i,
 ];
 
 // No read-verb table lives here on purpose: the credential tier fires on the path
@@ -58,16 +79,94 @@ const CREDENTIAL_PATHS = [
 // are not the risk — the file is. A read-verb allow list was exported but never
 // called, which read as if the policy depended on one.
 
+/**
+ * The configured mode, or an explicit error.
+ *
+ * Any unknown value used to fall open to `observe`, so a single typo in the
+ * settings silently disabled the only blocking tier. NFKC first, because a
+ * look-alike character in a settings file must not change the mode either.
+ */
 function normalizeMode(value) {
-  const mode = String(value == null ? "" : value).trim().toLowerCase();
-  return MODES.includes(mode) ? mode : DEFAULT_MODE;
+  const mode = String(value == null ? "" : value).normalize("NFKC").trim().toLowerCase();
+  if (!mode) return DEFAULT_MODE;
+  if (MODES.includes(mode)) return mode;
+  throw new Error(
+    `unknown commandPolicy value: ${JSON.stringify(String(value))}; expected one of ${MODES.join(", ")}`
+  );
+}
+
+/** `~`, `$HOME` and `%USERPROFILE%` name the same directory a shell would open. */
+function expandCandidate(text) {
+  let out = String(text ?? "").trim();
+  out = out.replace(/^~(?=$|[\\/])/, () => os.homedir());
+  out = out.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (all, name) => process.env[name] ?? all);
+  out = out.replace(/\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*)/gi, (all, name) => process.env[name] ?? all);
+  return out;
+}
+
+/** One path component as the filesystem resolves it: no ADS, no trailing dots. */
+function sanitizeComponent(part) {
+  return String(part).replace(/:[^\\/]*$/, "").replace(/[. ]+$/, "");
+}
+
+/**
+ * The path a token names, component by component.
+ *
+ * `~/.ssh./id_rsa`, `~\\.ssh.\\id_rsa` and `C:\\Users\\x\\.ssh\\id_rsa` all open the
+ * same file on Win32, which strips a trailing dot before it resolves a name.
+ * Matching the raw text let every one of those read as an ordinary path.
+ */
+function canonicalCandidate(text) {
+  const expanded = expandCandidate(text);
+  let resolved;
+  try {
+    resolved = path.resolve(expanded);
+  } catch {
+    return expanded;
+  }
+  const parsed = path.parse(resolved);
+  const parts = resolved
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map(sanitizeComponent);
+  return path.join(parsed.root || "/", ...parts);
+}
+
+/**
+ * Every reading of the line the credential patterns are matched against: the raw
+ * text, the text the shell reassembles, the path-safe reading (backslashes are
+ * separators there, not splices), each with Win32's trailing dots removed, plus
+ * every token as a resolved path.
+ */
+function credentialCandidates(command) {
+  const raw = String(command ?? "");
+  const candidates = new Set();
+  const push = (value) => {
+    const text = String(value ?? "").trim();
+    if (text) candidates.add(text);
+  };
+  const stripTrailingDots = (text) => text.replace(/\.(?=[\\/\s]|$)/g, "");
+  const reassembled = commandGuard.normalizeForMatching(raw);
+  const pathSafe = raw.replace(/["'`]/g, "");
+  push(raw);
+  push(stripTrailingDots(pathSafe));
+  push(reassembled);
+  push(stripTrailingDots(reassembled));
+  for (const token of reassembled.split(/[\s;|&<>(){}]+/)) {
+    push(token);
+    if (/[\\/]/.test(token) || /^[A-Za-z]:/.test(token) || token.startsWith("~")) push(canonicalCandidate(token));
+  }
+  return [...candidates];
 }
 
 /** The first credential store a command line appears to read, or null. */
 function credentialRead(command) {
-  const text = String(command || "");
-  for (const pattern of CREDENTIAL_PATHS) {
-    if (pattern.test(text)) return text.match(pattern)[0].trim();
+  for (const candidate of credentialCandidates(command)) {
+    for (const pattern of CREDENTIAL_PATHS) {
+      const hit = pattern.exec(candidate);
+      if (hit) return hit[0].trim() || candidate;
+    }
   }
   return null;
 }

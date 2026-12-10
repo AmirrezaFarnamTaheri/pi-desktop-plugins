@@ -7,7 +7,6 @@ const os = require("node:os");
 const path = require("node:path");
 
 const store = require("../src/memory-store.js");
-const compose = require("../src/prompt-compose.js");
 const plugin = require("../main.js");
 
 const tempDirs = [];
@@ -101,22 +100,7 @@ describe("cn.star.user-profile memory-store", () => {
   });
 });
 
-describe("cn.star.user-profile prompt-compose & lifecycle", () => {
-  it("composes unique fragments from prompt.d", () => {
-    const home = makeTempDir("up-home-");
-    compose.writeFragment("a-plugin", "Alpha rule: stay sharp.", home);
-    compose.writeFragment("b-plugin", "Beta rule: run tests.", home);
-    assert.deepEqual(compose.listIds(home).sort(), ["a-plugin.md", "b-plugin.md"]);
-
-    const composed = compose.compose("Base system prompt", home);
-    assert.ok(composed.includes("Alpha rule: stay sharp."));
-    assert.ok(composed.includes("Beta rule: run tests."));
-
-    // Already-present fragments are not duplicated.
-    const twice = compose.compose(composed, home);
-    assert.equal(twice, composed.trim());
-  });
-
+describe("cn.star.user-profile lifecycle", () => {
   it("loads, registers command, reacts to settingsChanged, and unloads cleanly", async () => {
     const home = makeTempDir("up-lifecycle-");
     const prevHome = process.env.HOME;

@@ -324,3 +324,119 @@ describe("pi.workspace-file-guard tool argument contract", () => {
     });
   });
 });
+
+describe("pi.workspace-file-guard explicit destination escapes", () => {
+  it("refuses a logon-persistence path even with explicit", () => {
+    // AppData\Roaming is a reserved *project root*, but as an explicit write
+    // target it was blessed: Start Menu\Programs\Startup\x.cmd is run at logon.
+    const projectRoot = makeTempDir("wfg-startup-");
+    const scratch = makeTempDir("wfg-startup-scratch-");
+    const home = os.homedir();
+    const targets = [
+      path.join(home, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "x.cmd"),
+      path.join(home, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "x.lnk"),
+      path.join(home, ".config", "autostart", "x.desktop"),
+      path.join(home, "Library", "LaunchAgents", "x.plist"),
+    ];
+    for (const target of targets) {
+      const result = guard.classify(target, projectRoot, { scratch, explicit: true });
+      assert.equal(result.allowed, false, target);
+      assert.match(result.reasons.join("; "), /persistence/i, target);
+    }
+  });
+
+  it("refuses a credential file reached through an ADS suffix or a trailing dot", () => {
+    // `.npmrc:ads` is an alternate data stream of `.npmrc`; Win32 also strips a
+    // trailing dot, so `.netrc.` is the directory `.netrc`.
+    const projectRoot = makeTempDir("wfg-ads-");
+    const scratch = makeTempDir("wfg-ads-scratch-");
+    const home = os.homedir();
+    const targets = [
+      path.join(home, ".npmrc:ads"),
+      path.join(home, ".npmrc."),
+      path.join(home, ".netrc.", "x"),
+      path.join(home, ".git-credentials:ads"),
+      path.join(home, ".ssh.", "x"),
+      path.join(home, ".ssh", "id_rsa."),
+    ];
+    for (const target of targets) {
+      for (const options of [{ scratch }, { scratch, explicit: true }]) {
+        const result = guard.classify(target, projectRoot, options);
+        assert.equal(result.allowed, false, `${target} explicit=${Boolean(options.explicit)}`);
+        assert.match(result.reasons.join("; "), /credential/i, target);
+      }
+    }
+    // The suffix rule must not claim ordinary files.
+    assert.equal(guard.classify("notes.txt:2", projectRoot, { scratch }).allowed, true);
+  });
+
+  it("refuses an AppData\\Roaming target reached through a scratch override", () => {
+    // PI_SCRATCH_DIR=%USERPROFILE% made every path under home "inside PI scratch".
+    const projectRoot = makeTempDir("wfg-scratch-own-");
+    const result = guard.classify(path.join(os.homedir(), "AppData", "Roaming", "x"), projectRoot, {
+      scratch: os.homedir(),
+    });
+    assert.equal(result.allowed, false);
+    assert.doesNotMatch(result.reasons.join("; "), /inside PI scratch/);
+  });
+
+  it("does not lift agent instructions or another plugin's code with explicit", () => {
+    const projectRoot = makeTempDir("wfg-agent-");
+    const scratch = makeTempDir("wfg-agent-scratch-");
+    const home = os.homedir();
+    const targets = [
+      path.join(home, ".codex", "AGENTS.md"),
+      path.join(home, ".codex", "config.toml"),
+      path.join(home, ".pi", "agent", "AGENTS.md"),
+      path.join(home, ".pi-desktop", "plugins", "pi.some-other-plugin", "x.js"),
+    ];
+    for (const target of targets) {
+      const result = guard.classify(target, projectRoot, { scratch, explicit: true });
+      assert.equal(result.allowed, false, target);
+    }
+  });
+});
+
+describe("pi.workspace-file-guard assess_command argument contract", () => {
+  async function withSettings(settings, run) {
+    const prevPi = globalThis.pi;
+    const projectRoot = makeTempDir("wfg-assess-");
+    const tools = new Map();
+    globalThis.pi = {
+      workspace: { get: async () => ({ path: projectRoot }) },
+      plugin: { getSettings: async () => settings },
+      agent: {
+        registerTool: async (t) => tools.set(t.name, t),
+        unregisterTool: async (name) => tools.delete(name),
+      },
+    };
+    try {
+      await plugin.onLoad();
+      return await run(tools);
+    } finally {
+      await plugin.onUnload();
+      globalThis.pi = prevPi;
+    }
+  }
+
+  it("rejects a non-string command instead of assessing an empty line", async () => {
+    await withSettings({}, async (tools) => {
+      for (const bad of [["rm", "-rf", "/"], 42, null, { command: "rm -rf /" }]) {
+        const result = await tools.get("assess_command").execute({ command: bad });
+        assert.equal(result.ok, false, JSON.stringify(bad));
+        assert.match(result.error, /command must be a string/, JSON.stringify(bad));
+      }
+      const denied = await tools.get("assess_command").execute({ command: "rm -rf build" });
+      assert.equal(denied.ok, true);
+      assert.equal(denied.decision, "deny");
+    });
+  });
+
+  it("reports an unknown commandPolicy instead of falling open to observe", async () => {
+    await withSettings({ commandPolicy: "bogus" }, async (tools) => {
+      const result = await tools.get("assess_command").execute({ command: "rm -rf build" });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /commandPolicy/);
+    });
+  });
+});

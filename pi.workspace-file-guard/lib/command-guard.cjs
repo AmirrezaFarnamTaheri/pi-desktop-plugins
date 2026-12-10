@@ -30,6 +30,15 @@ const DENY = [
   { re: /^(?:reg|schtasks|crontab|systemctl)$/i, why: "changes system state or persistence" },
   { re: /^(?:taskkill|kill|killall|stop-process)$/i, why: "terminates processes" },
   { re: /^(?:net|useradd|usermod|passwd|chpasswd)$/i, why: "changes accounts or passwords" },
+  // Interpreters make the rest of the line code, not arguments: a one-liner can
+  // delete anything the classifier would have caught as `rm`.
+  { re: /^(?:node|nodejs|python|python2|python3|py|perl|ruby|php|deno|bun|wsl|busybox|mshta|rundll32|regsvr32|cscript|wscript)$/i, why: "runs an interpreter, so the rest of the line is code" },
+  // Wrappers and the parallel-executors run a command they are handed; that
+  // command is unwrapped below, and the wrapper itself is never read-only.
+  { re: /^(?:xargs|parallel)$/i, why: "runs the command it is handed, which the raw text does not show as a leaf" },
+  // PowerShell also has write aliases next to its delete ones, and they create or
+  // truncate a file just as effectively as `Remove-Item` removes one.
+  { re: /^(?:clc|set-content|ac|add-content|sc|out-file|ni|new-item|mi|move-item|rni|rename-item|si|set-item|sp|set-itemproperty|remove-itemproperty)$/i, why: "creates, writes or truncates a file (PowerShell)" },
 ];
 
 // Deliberately small, reviewable allow lists. A new option is unknown until
@@ -37,6 +46,26 @@ const DENY = [
 // aliases, executable lookup, environment and Git configuration remain ambient.
 const MAX_COMMAND_CHARS = 8192;
 const MAX_LEAVES = 128;
+/**
+ * Calls that delete or move by API rather than by verb: `[System.IO.Directory]::Delete`
+ * has no command name for the deny table to match, and the runtime calls inside an
+ * interpreter one-liner read as ordinary arguments.
+ */
+const DENY_PATTERNS = [
+  { re: /\[(?:system\.)?io\.(?:directory|directoryinfo|file|fileinfo)\]::(?:delete|move|replace)\b/i, why: ".NET API call deletes, moves or replaces a path" },
+  { re: /\b(?:rmSync|rmdirSync|unlinkSync|rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir)\s*\(/i, why: "runtime API call deletes a path" },
+];
+/**
+ * Wrappers whose real command is the first command-looking token after them:
+ * `sudo rm -rf /` is a deletion with a prefix, and reading only the prefix said
+ * "unknown". Unwrapping is what turns those back into the leaf that decides.
+ */
+const WRAPPERS = new Set(["sudo", "doas", "env", "nohup", "nice", "time", "command", "exec", "setsid", "timeout", "builtin", "watch", "start", "strace", "runas"]);
+/** Wrapper options that consume the next token, so it is not mistaken for the command. */
+const WRAPPER_VALUE_OPTIONS = new Set(["-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-h", "--host", "-n", "--adjustment", "-r", "--role", "-t", "--type", "-U", "-T", "--chdir", "-D", "-o", "-e"]);
+/** Depth cap: a wrapper chain past this is not assessed, so it is denied. */
+const MAX_WRAPPER_DEPTH = 4;
+const DECISION_RANK = { allow: 0, ask: 1, deny: 2 };
 const flags = (short, long = []) => ({ short: new Set(short), long: new Set(long) });
 const GIT_FLAGS = {
   status: flags("sb", ["--short", "--branch", "--porcelain", "--long", "--no-ahead-behind", "--untracked-files", "--ignored"]),
@@ -104,6 +133,93 @@ function splitArguments(leaf) {
 }
 
 /**
+ * Decode a bash ANSI-C word (`$'\x72m'`) into the text the shell would run.
+ * Bash, zsh and PowerShell all accept some form of it; only bash expands `$'…'`
+ * as C escapes, and an unknown escape is the character itself.
+ */
+function decodeAnsiC(text) {
+  return String(text ?? "").replace(/\$'((?:[^'\\]|\\.)*)'/g, (all, body) => {
+    return body.replace(/\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[\s\S])/g, (escape, code) => {
+      if (code[0] === "x" || code[0] === "X") return String.fromCharCode(parseInt(code.slice(1), 16));
+      if (/^[0-7]{1,3}$/.test(code)) return String.fromCharCode(parseInt(code, 8));
+      const table = { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", f: "\f", v: "\v", e: "\x1b", "\\": "\\", "'": "'", '"': '"' };
+      return Object.hasOwn(table, code) ? table[code] : code;
+    });
+  });
+}
+
+/**
+ * The line as the shell reassembles it before the command runs.
+ *
+ * `r""m` and `r\m` are both the word `rm`, `$'\x72m'` is `rm`, `${IFS}` splits
+ * into whitespace, and Win32 drops a trailing run of dots or spaces when it
+ * resolves a name (`rm.` is `rm`). Matching the deny table against the raw text
+ * made every one of those a different, unknown command — and `ask` is not blocked
+ * in `deny` mode, so the obfuscation *was* the bypass. Matching the reassembled
+ * text is what closes it.
+ */
+function normalizeForMatching(text) {
+  let out = decodeAnsiC(String(text ?? "").replace(/\r/g, ""));
+  out = out.replace(/\$\{IFS(?::[^}]*)?\}|\$IFS\b/gi, " ");
+  out = out.replace(/["'`]/g, "");
+  out = out.replace(/\\([\s\S])/g, "$1");
+  return out;
+}
+
+/** The command name after reassembly: first word, no path, no `.exe`, no trailing dots. */
+function normalizedCommandName(leaf) {
+  const normalised = normalizeForMatching(leaf).trim();
+  const token = normalised.split(/\s+/)[0] || "";
+  const base = token.split(/[\\/]/).pop() || token;
+  return base.replace(/[. ]+$/, "").replace(/\.exe$/i, "").replace(/[. ]+$/, "").toLowerCase();
+}
+
+/** Index of the `)` that closes the `(` at `openIndex`, or -1. */
+function matchParen(text, openIndex) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote) {
+      if (char === quote && text[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The command a wrapper is actually asked to run, one candidate per plausible
+ * split point. Option values (`sudo -u root`) and `VAR=value` assignments are
+ * skipped, and a leading duration (`timeout 5`) is not a command.
+ */
+function wrapperCandidates(leaf) {
+  const tokens = splitArguments(leaf).slice(1).map((token) => token.value);
+  const candidates = [];
+  for (let i = 0; i < tokens.length && candidates.length < 8; i += 1) {
+    const token = tokens[i];
+    if (!token || token === "--") continue;
+    if (/^-[A-Za-z]/.test(token) || /^--/.test(token)) {
+      if (WRAPPER_VALUE_OPTIONS.has(token) && i + 1 < tokens.length && !/^-/.test(tokens[i + 1])) i += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+    if (/^\d+(?:\.\d+)?[smhd]?$/.test(token)) continue;
+    candidates.push(tokens.slice(i).join(" "));
+  }
+  return candidates;
+}
+
+/**
  * True when the line holds a glob the shell would expand before the command runs.
  * Only unquoted metacharacters count: a quoted pattern is passed through intact.
  */
@@ -164,7 +280,6 @@ function decompose(command) {
   const text = raw.replace(/\r/g, "");
   const leaves = [];
   let current = "";
-  let depth = 0;
   let quote = null;
 
   for (let i = 0; i < text.length; i += 1) {
@@ -182,14 +297,17 @@ function decompose(command) {
       continue;
     }
     if (char === "(" && text[i - 1] === "$") {
-      depth += 1;
-      current += char;
-      continue;
-    }
-    if (char === ")" && depth > 0) {
-      depth -= 1;
-      current += char;
-      continue;
+      // `$( … )` is a subshell, so its contents are commands too. Hiding a
+      // deletion inside a leaf whose name is `echo` reported the line as an
+      // unparsed construct; surfacing the contents lets the deny table see it.
+      const close = matchParen(text, i);
+      if (close > i) {
+        leaves.push(...decompose(text.slice(i + 1, close)));
+        current = current.replace(/\$$/, "");
+        current += " ";
+        i = close;
+        continue;
+      }
     }
     if (char === "`") {
       // Backtick substitution is a subshell too; surface its contents.
@@ -201,8 +319,7 @@ function decompose(command) {
         continue;
       }
     }
-    const isSeparator = depth === 0
-      && ((char === "&" && next === "&") || (char === "|" && next === "|") || char === ";" || char === "|" || char === "\n");
+    const isSeparator = (char === "&" && next === "&") || (char === "|" && next === "|") || char === ";" || char === "|" || char === "\n";
     if (isSeparator) {
       if (current.trim()) leaves.push(current.trim());
       current = "";
@@ -215,52 +332,91 @@ function decompose(command) {
   return leaves;
 }
 
-/** First token of a leaf, lower-cased, without a path and without `.exe`. */
+/** First token of a leaf, lower-cased, without a path, without `.exe`, without trailing dots. */
 function commandName(leaf) {
   const token = String(leaf || "").trim().split(/\s+/)[0] || "";
   const base = token.split(/[\\/]/).pop() || token;
-  return base.replace(/\.exe$/i, "").toLowerCase();
+  // Win32 drops a trailing run of dots or spaces before it resolves a name.
+  return base.replace(/[. ]+$/, "").replace(/\.exe$/i, "").replace(/[. ]+$/, "").toLowerCase();
 }
 
 function argumentsOf(leaf) {
   return String(leaf || "").trim().split(/\s+/).slice(1);
 }
 
-function classifyLeaf(leaf) {
+/**
+ * One leaf, with the names the shell would actually use and every wrapper peeled.
+ *
+ * `depth` bounds the unwrapping: a chain of wrappers that cannot be resolved is
+ * not assessed, so it denies rather than falling through to `ask`.
+ */
+function classifyLeaf(leaf, depth = 0) {
   const name = commandName(leaf);
   if (!name) return { decision: "ask", reason: "empty command" };
+  const normalised = normalizeForMatching(leaf);
+  const reassembled = normalizedCommandName(leaf);
+  const names = reassembled && reassembled !== name ? [name, reassembled] : [name];
+  const has = (candidate) => names.includes(candidate);
+  if (depth > MAX_WRAPPER_DEPTH) {
+    return { decision: "deny", reason: "wrapper nesting exceeds the assessment depth", command: leaf };
+  }
 
-  for (const rule of DENY) {
-    if (rule.re.test(name)) return { decision: "deny", reason: `${name}: ${rule.why}`, command: leaf };
+  // The deny table is matched against both readings: the raw first token and the
+  // token as the shell reassembles it. Either one matching is enough, which is
+  // what turns `r""m`, `r\m`, `$'\x72m'` and `rm.` back into `rm`.
+  for (const candidate of names) {
+    for (const rule of DENY) {
+      if (rule.re.test(candidate)) return { decision: "deny", reason: `${candidate}: ${rule.why}`, command: leaf };
+    }
+  }
+  for (const rule of DENY_PATTERNS) {
+    if (rule.re.test(normalised)) return { decision: "deny", reason: rule.why, command: leaf };
+  }
+
+  // A wrapper is not the command: `sudo rm -rf /` is a deletion, and the leaf
+  // that decides is the one the wrapper was handed.
+  const wrapper = names.find((candidate) => WRAPPERS.has(candidate));
+  if (wrapper) {
+    const inner = wrapperCandidates(leaf);
+    if (inner.length) {
+      const worst = inner
+        .map((candidate) => classifyLeaf(candidate, depth + 1))
+        .reduce((best, result) => (DECISION_RANK[result.decision] > DECISION_RANK[best.decision] ? result : best));
+      if (worst.decision === "deny") return { decision: "deny", reason: `${wrapper}: ${worst.reason}`, command: leaf };
+      // Running something through a wrapper is never evidence that what it runs
+      // is read-only, so the wrapper itself cannot reach `allow`.
+      return { decision: "ask", reason: `${wrapper}: ${worst.reason || "runs the command it is handed"}`, command: leaf };
+    }
   }
 
   // `find`, `git` and `sort` are read-only only in their ordinary forms: `find . -delete`
-  // deletes, `git branch -D` drops a branch and `sort -o` writes a file.
-  if (name === "find" && /(?:^|\s)-(?:delete|exec|execdir|fprint|fprintf|fls|ok|okdir)\b/i.test(leaf)) {
+  // deletes, `git branch -D` drops a branch and `sort -o` writes a file. The
+  // reassembled name counts here too, so `fi""nd . -delete` cannot slip past.
+  if (has("find") && /(?:^|\s)-(?:delete|exec|execdir|fprint|fprintf|fls|ok|okdir)\b/i.test(leaf)) {
     return { decision: "deny", reason: "find: destructive or executing option", command: leaf };
   }
-  if (name === "git" && /\s(?:-[A-Za-z]*[Ddf]|clean|reset|checkout|restore|stash|push|branch\s+-[Dd])\b/.test(leaf)) {
+  if (has("git") && /\s(?:-[A-Za-z]*[Ddf]|clean|reset|checkout|restore|stash|push|branch\s+-[Dd])\b/.test(leaf)) {
     return { decision: "ask", reason: "git: sub-command mutates state or is destructive", command: leaf };
   }
-  if (name === "sed" && /(?:^|\s)-i\b|--in-place/i.test(leaf)) {
+  if (has("sed") && /(?:^|\s)-i\b|--in-place/i.test(leaf)) {
     return { decision: "ask", reason: "sed: -i rewrites the file in place", command: leaf };
   }
-  if (name === "awk" && /system\s*\(|\|\s*(?:sh|bash)\b/i.test(leaf)) {
+  if (has("awk") && /system\s*\(|\|\s*(?:sh|bash)\b/i.test(leaf)) {
     return { decision: "deny", reason: "awk: executes a shell command", command: leaf };
   }
-  if (/^(?:chmod|chown|dd|mkfifo|tee)$/i.test(name)) {
+  if (names.some((candidate) => /^(?:chmod|chown|dd|mkfifo|tee)$/i.test(candidate))) {
     return { decision: "ask", reason: `${name}: writes, replaces or changes permissions`, command: leaf };
   }
-  if (name === "tar" && /(?:^|\s)(?:-x|x|--extract)/i.test(leaf)) {
+  if (has("tar") && /(?:^|\s)(?:-x|x|--extract)/i.test(leaf)) {
     return { decision: "ask", reason: "tar: extracts a tree over the filesystem", command: leaf };
   }
-  if (name === "sort" && /(?:^|\s)-o\b/i.test(leaf)) {
+  if (has("sort") && /(?:^|\s)-o\b/i.test(leaf)) {
     return { decision: "ask", reason: "sort: -o writes a file", command: leaf };
   }
 
   // Subcommands with read and write forms need a conservative argument policy.
   const args = argumentsOf(leaf);
-  if (name === "git") {
+  if (has("git")) {
     const [sub, ...rest] = args;
     if (["branch", "tag", "remote"].includes(sub) && rest.length &&
         !(sub === "remote" && rest.length === 1 && rest[0] === "-v")) {
@@ -270,7 +426,7 @@ function classifyLeaf(leaf) {
       return { decision: "ask", reason: "git: output or external execution option", command: leaf };
     }
   }
-  if (name === "sort" && args.some(arg => /^-o|^--output(?:=|$)/.test(arg))) {
+  if (has("sort") && args.some(arg => /^-o|^--output(?:=|$)/.test(arg))) {
     return { decision: "ask", reason: "sort: output option writes a file", command: leaf };
   }
   if (knownReadOnly(name, leaf, args)) {
@@ -289,9 +445,16 @@ function assess(command) {
   const raw = String(command || "");
   if (!raw.trim()) return { decision: "ask", reasons: ["empty command line"], leaves: [] };
 
-  if (raw.length > MAX_COMMAND_CHARS) return { decision: "ask", reasons: ["command length exceeds assessment limit"], leaves: [] };
+  // Fail closed at the boundary: a line that is too long or has too many leaves
+  // was never assessed, and `ask` is not blocked in `deny` mode, so padding a
+  // command with spaces used to escape the only blocking tier. Deny instead.
+  if (raw.length > MAX_COMMAND_CHARS) {
+    return { decision: "deny", reasons: ["command length exceeds assessment limit, so the line cannot be assessed"], leaves: [] };
+  }
   const leaves = decompose(raw);
-  if (leaves.length > MAX_LEAVES) return { decision: "ask", reasons: ["command count exceeds assessment limit"], leaves: [] };
+  if (leaves.length > MAX_LEAVES) {
+    return { decision: "deny", reasons: ["command count exceeds assessment limit, so the line cannot be assessed"], leaves: [] };
+  }
   const results = leaves.map((leaf) => classifyLeaf(leaf));
   const reasons = results.map((result) => `${result.decision}: ${result.reason}`);
 
@@ -331,4 +494,4 @@ function assess(command) {
   return { decision: worst, reasons, leaves };
 }
 
-module.exports = { decompose, commandName, classifyLeaf, assess };
+module.exports = { decompose, commandName, classifyLeaf, assess, normalizeForMatching };

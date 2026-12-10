@@ -9,7 +9,9 @@ describe("permission mode", () => {
   it("defaults to observe and rejects unknown values", () => {
     assert.equal(normalizeMode(undefined), "observe");
     assert.equal(normalizeMode("STRICT"), "strict");
-    assert.equal(normalizeMode("banana"), "observe");
+    // An unknown value used to fall open to observe, so a settings typo turned
+    // the only blocking tier off. It is an explicit error now.
+    assert.throws(() => normalizeMode("banana"), /unknown commandPolicy value/);
   });
 
   it("observe never blocks, even on a denied line", () => {
@@ -194,4 +196,51 @@ it("exports no dead read-verb helper, because the tier is mention-based", () => 
     "normalizeMode",
     "worstDecision",
   ]);
+});
+
+describe("the credential tier canonicalises the argument first", () => {
+  const stores = [
+    ["a trailing dot on the directory", "cat ~/.ssh./id_rsa"],
+    ["a quote splice", 'cat ~/.ss""h/id_rsa'],
+    ["an id_rsa outside .ssh", "cat C:/Users/ACER/id_rsa"],
+    ["an ed25519 key under keys/", "cat C:/Users/ACER/keys/id_ed25519"],
+    ["an ecdsa key", "cat ~/id_ecdsa"],
+    ["a dsa key", "cat ~/id_dsa"],
+    ["/etc/shadow", "cat /etc/shadow"],
+    ["/etc/sudoers", "cat /etc/sudoers"],
+    ["/etc/master.passwd", "cat /etc/master.passwd"],
+    ["the Chrome cookie store", "cat C:/Users/ACER/AppData/Local/Google/Chrome/User Data/Default/Cookies"],
+    ["the Chrome password store", "cat C:/Users/ACER/AppData/Local/Google/Chrome/User Data/Default/Login Data"],
+    ["the Firefox password store", "cat C:/Users/ACER/AppData/Roaming/Mozilla/Firefox/Profiles/x/logins.json"],
+    ["a macOS keychain", "cat /Users/ACER/Library/Keychains/login.keychain-db"],
+  ];
+  it("finds the store behind the obfuscation", () => {
+    for (const [label, command] of stores) assert.ok(credentialRead(command), `${label}: ${command}`);
+  });
+  it("never reports them as allowed, in any mode", () => {
+    for (const [label, command] of stores) {
+      const observed = decide(command, { mode: "observe" });
+      assert.notEqual(observed.decision, "allow", label);
+      assert.equal(observed.block, false, label);
+      const denied = decide(command, { mode: "deny" });
+      assert.equal(denied.block, true, label);
+      assert.equal(denied.decision, "deny", label);
+      assert.match(denied.reason, /credential store/, label);
+    }
+  });
+  it("still leaves ordinary reads alone", () => {
+    for (const command of ["cat README.md", "rg cookies src", "ls -la src", "cat id_rsa.md", "git status"]) {
+      assert.equal(credentialRead(command), null, command);
+      assert.equal(decide(command, { mode: "deny" }).block, false, command);
+    }
+  });
+});
+
+describe("an unknown commandPolicy value is an explicit error", () => {
+  it("throws instead of silently falling open to observe", () => {
+    assert.throws(() => decide("git status", { mode: "bogus" }), /unknown commandPolicy value/);
+    assert.equal(normalizeMode("  DENY "), "deny");
+    assert.equal(normalizeMode(""), "observe");
+    assert.equal(normalizeMode(null), "observe");
+  });
 });

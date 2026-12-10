@@ -125,15 +125,26 @@ const permissionPolicy = require("./lib/permission-policy.cjs");
  * so a long line cannot make the answer grow without limit.
  */
 async function toolAssessCommand(args) {
-  const command = args && typeof args.command === "string" ? args.command : "";
+  // A number or an array would be coerced into "" or "rm,-rf,/", classified as if
+  // the caller had meant it, and answered "empty command line" — so a destructive
+  // command submitted as an array was never denied. Reject the shape instead.
+  if (typeof args?.command !== "string") return { ok: false, error: "command must be a string" };
+  const command = args.command;
   const result = commandGuard.assess(command);
-  let policy;
+  let settings = null;
   try {
-    const settings = await pi.plugin.getSettings();
-    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+    settings = await pi.plugin.getSettings();
   } catch {
     // No settings surface: still explain the decision, in the default mode.
-    policy = permissionPolicy.decide(command);
+    settings = null;
+  }
+  let policy;
+  try {
+    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+  } catch (error) {
+    // An unknown commandPolicy is an explicit error, not a silent fall-through to
+    // observe: a typo in the settings must not disable the only blocking tier.
+    return { ok: false, error: `unknown commandPolicy: ${error.message}` };
   }
   // The classifier alone would label `cat C:/Users/x/.ssh/id_rsa` "allow", because
   // `cat` is a supported read-only form. The policy knows the path argument is a

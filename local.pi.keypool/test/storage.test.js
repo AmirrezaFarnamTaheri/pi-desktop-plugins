@@ -137,16 +137,29 @@ test("a lock left by a writer that died is cleared instead of disabling the pool
   const file = store.file("anthropic");
   fs.writeFileSync(file, JSON.stringify({ version: 1, providerId: "anthropic", keys: [{ id: "k1", secret: "sk-live-1" }] }));
 
-  // pid 999999 is not a running process: before this, the pool was locked forever
-  // and `onProviderOAuth` rejected every request for that provider.
-  fs.writeFileSync(`${file}.lock`, "999999", "utf8");
+  // A record that names this host and a pid that is not running is provably
+  // abandoned: before this, the pool was locked forever and every request for the
+  // provider was rejected.
+  fs.writeFileSync(
+    `${file}.lock`,
+    JSON.stringify({ v: 1, token: "t-dead", pid: 999999, host: require("node:os").hostname() }),
+    "utf8",
+  );
   const read = store.read("anthropic");
   assert.equal(read.keys.length, 1, "the pool is readable again");
   assert.equal(fs.existsSync(`${file}.lock`), false, "and the abandoned lock is gone");
   assert.ok(
-    reports.some((report) => report.source === "lock" && /pid 999999/.test(report.reason)),
+    reports.some((report) => report.source === "lock" && /999999/.test(report.reason)),
     "the removal is reported, not silent",
   );
+
+  // A bare pid with no token and no host is a legacy record from a store that may
+  // be shared or roaming: the same pid can be free here and live on the other
+  // machine, so it is left for the operator instead of guessed at.
+  fs.writeFileSync(`${file}.lock`, "999999", "utf8");
+  assert.throws(() => store.read("anthropic"), /Store locked by another writer/);
+  assert.equal(fs.existsSync(`${file}.lock`), true, "an unjudgeable record is left alone");
+  fs.rmSync(`${file}.lock`, { force: true });
 
   // A lock held by a live process is still an error, however long it has been held:
   // age is not evidence that a writer stopped (test/lock.test.js drives the
