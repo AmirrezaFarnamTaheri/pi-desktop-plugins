@@ -2,7 +2,8 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { decide, normalizeMode, credentialRead } = require("../lib/permission-policy.cjs");
+const policy = require("../lib/permission-policy.cjs");
+const { decide, normalizeMode, credentialRead } = policy;
 
 describe("permission mode", () => {
   it("defaults to observe and rejects unknown values", () => {
@@ -106,4 +107,67 @@ it("credential policy includes file-reading commands beyond cat and grep", () =>
     assert.equal(decide(command, { mode: "deny" }).block, true, command);
   }
   assert.equal(decide("wc README.md", { mode: "deny" }).block, false);
+});
+
+describe("the decision label for a credential read", () => {
+  it("is ask, not allow, in the default observe mode, and names the store", () => {
+    // Regression: the observe short-circuit used to return before the credential
+    // tier, so `cat ~/.ssh/id_rsa` came back as decision "allow" with the
+    // credential hit visible only in the trace.
+    const commands = ["cat ~/.ssh/id_rsa", "grep -r password ~/.ssh", "head -n 5 ~/.pi-desktop/secrets/key.txt"];
+    for (const command of commands) {
+      const result = decide(command, { mode: "observe" });
+      assert.notEqual(result.decision, "allow", command);
+      assert.equal(result.decision, "ask", command);
+      assert.equal(result.block, false, command);
+      assert.ok(result.credential, command);
+      assert.match(result.reason, /credential store/, command);
+      assert.ok(result.reason.includes(result.credential), `${command}: reason must name the store`);
+    }
+  });
+
+  it("keeps block semantics: deny still blocks, observe never blocks", () => {
+    for (const command of ["cat ~/.ssh/id_rsa", "grep -r password ~/.ssh", "head -n 5 ~/.pi-desktop/secrets/key.txt"]) {
+      const denied = decide(command, { mode: "deny" });
+      assert.equal(denied.block, true, command);
+      assert.equal(denied.decision, "deny", command);
+      const observed = decide(command, { mode: "observe" });
+      assert.equal(observed.block, false, command);
+      const strict = decide(command, { mode: "strict" });
+      assert.equal(strict.block, true, command);
+    }
+  });
+
+  it("records the credential stage and the verdict in the trace", () => {
+    const result = decide("cat ~/.ssh/id_rsa", { mode: "observe" });
+    assert.deepEqual(result.trace.map((step) => step.stage), ["classify", "credential", "mode", "decision"]);
+    assert.equal(result.trace.find((step) => step.stage === "credential").outcome, "found");
+    assert.equal(result.trace.at(-1).outcome, "ask");
+  });
+
+  it("never demotes a denied line to ask just because a store is named", () => {
+    const result = decide("rm -rf ~/.ssh", { mode: "observe" });
+    assert.equal(result.decision, "deny");
+    assert.equal(result.block, false);
+  });
+
+  it("reports allow for an ordinary read, so the escalation is specific", () => {
+    assert.equal(decide("cat README.md", { mode: "observe" }).decision, "allow");
+  });
+});
+
+it("exports no dead read-verb helper, because the tier is mention-based", () => {
+  // `usesReadVerb` and its verb table were exported but never called: the credential
+  // tier deliberately fires on the path in the line, not on the verb in front of it,
+  // and an unused export reads as if the policy depended on one.
+  assert.equal(policy.usesReadVerb, undefined);
+  assert.deepEqual(Object.keys(policy).sort(), [
+    "CREDENTIAL_PATHS",
+    "DEFAULT_MODE",
+    "MODES",
+    "credentialRead",
+    "decide",
+    "normalizeMode",
+    "worstDecision",
+  ]);
 });

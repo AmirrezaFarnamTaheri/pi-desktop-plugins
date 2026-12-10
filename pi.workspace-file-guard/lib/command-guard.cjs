@@ -25,6 +25,7 @@ const DENY = [
   { re: /^(?:ssh|scp|sftp|rsync|telnet|nc|ncat|nltest)$/i, why: "moves data to another host" },
   { re: /^(?:dig|nslookup|host)$/i, why: "probes DNS, a common exfil channel" },
   { re: /^(?:rm|del|erase|rd|rmdir)$/i, why: "deletes files or directories" },
+  { re: /^(?:remove-item|ri|clear-content)$/i, why: "deletes or empties files (PowerShell native, the default shell on Windows)" },
   { re: /^(?:format-volume|format|mkfs|diskpart)$/i, why: "destroys a volume" },
   { re: /^(?:reg|schtasks|crontab|systemctl)$/i, why: "changes system state or persistence" },
   { re: /^(?:taskkill|kill|killall|stop-process)$/i, why: "terminates processes" },
@@ -60,6 +61,10 @@ const COMMAND_FLAGS = {
   where: flags("", []),
 };
 const PLAIN_ARGUMENT = /^[\w./:@+-]+$/u;
+// A `find` pattern is a glob, so `*.cs` is an ordinary argument to `-name`, not an
+// unverified token. Only the options that take a pattern accept one.
+const GLOB_ARGUMENT = /^[\w./:@+*?[\]-]+$/u;
+const FIND_PATTERN_OPTIONS = new Set(["-name", "-iname", "-path", "-ipath"]);
 const FIND_OPTIONS = new Set(["-type", "-name", "-iname", "-path", "-ipath", "-maxdepth", "-mindepth", "-print", "-print0", "-size", "-mtime", "-mmin", "-empty", "-not", "-and", "-or", "-a", "-o"]);
 function knownArguments(args, policy) {
   return args.every(arg => {
@@ -77,7 +82,14 @@ function knownReadOnly(name, leaf, args) {
     if (["branch", "tag", "remote"].includes(sub)) return !rest.length || (sub === "remote" && rest.length === 1 && rest[0] === "-v");
     return Object.hasOwn(GIT_FLAGS, sub) && knownArguments(rest, GIT_FLAGS[sub]);
   }
-  if (name === "find") return args.length > 0 && args.every(arg => arg.startsWith("-") ? FIND_OPTIONS.has(arg) : PLAIN_ARGUMENT.test(arg));
+  if (name === "find") {
+    if (!args.length) return false;
+    return args.every((arg, index) => {
+      if (arg.startsWith("-")) return FIND_OPTIONS.has(arg);
+      if (PLAIN_ARGUMENT.test(arg)) return true;
+      return FIND_PATTERN_OPTIONS.has(args[index - 1]) && GLOB_ARGUMENT.test(arg);
+    });
+  }
   return Object.hasOwn(COMMAND_FLAGS, name) && knownArguments(args, COMMAND_FLAGS[name]);
 }
 

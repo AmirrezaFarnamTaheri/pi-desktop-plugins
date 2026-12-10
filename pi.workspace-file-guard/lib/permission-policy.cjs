@@ -9,15 +9,19 @@
  *
  * Three modes, mirroring the harness we took the idea from:
  *
- *   observe — never block. The default, because a guard that misfires is worse
- *             than no guard and this one runs in front of every tool call.
+ *   observe — never blocks. The default, because a guard that misfires is worse
+ *             than no guard and this one runs in front of every tool call. It
+ *             still refuses to call a credential read "allow": the decision is
+ *             "ask", because nothing about `cat ~/.ssh/id_rsa` is allowed.
  *   deny    — block a denied leaf (interpreter, remote fetch, deletion, …) and
  *             block reads of a credential store.
  *   strict  — deny, plus block anything the classifier could only answer "ask".
  *
  * The credential tier exists because a deny list of verbs cannot see intent: `cat`
  * is read-only right up until the file is `~/.ssh/id_rsa`. Paths are the one thing
- * that tells you what a read is actually for.
+ * that tells you what a read is actually for. It runs before the mode branch, so
+ * the mode can only change whether the read is blocked — never whether it is
+ * reported as acceptable.
  */
 
 const commandGuard = require("./command-guard.cjs");
@@ -43,8 +47,10 @@ const CREDENTIAL_PATHS = [
   /oauth_creds\.json\b/i,
 ];
 
-/** Verbs that read a path, and therefore make the path argument meaningful. */
-const READ_VERBS = /^(?:cat|type|gc|get-content|head|tail|less|more|strings|grep|rg|findstr|select-string|cp|copy|scp|rsync)$/i;
+// No read-verb table lives here on purpose: the credential tier fires on the path
+// mentioned in the line, not on the verb in front of it, because `cat` and `less`
+// are not the risk — the file is. A read-verb allow list was exported but never
+// called, which read as if the policy depended on one.
 
 function normalizeMode(value) {
   const mode = String(value == null ? "" : value).trim().toLowerCase();
@@ -58,17 +64,6 @@ function credentialRead(command) {
     if (pattern.test(text)) return text.match(pattern)[0].trim();
   }
   return null;
-}
-
-/** Does any leaf of this line use a read verb? Broad on purpose: a false positive here only asks. */
-function usesReadVerb(command) {
-  for (const leaf of commandGuard.decompose(command)) {
-    const name = commandGuard.commandName(leaf);
-    if (!name) continue;
-    if (READ_VERBS.test(name)) return true;
-    if (leaf.includes("/") || leaf.includes("\\")) return true; // an explicit path argument
-  }
-  return false;
 }
 
 /**
@@ -99,6 +94,18 @@ function traceSink(limit) {
 }
 
 /**
+ * The stricter of two verdicts. A staged decision can only ever escalate: finding
+ * a credential store cannot turn a denied line into an allowed one, and the
+ * observe mode cannot demote "ask" back to "allow".
+ */
+const DECISION_RANK = { allow: 0, ask: 1, deny: 2 };
+function worstDecision(a, b) {
+  const left = Object.hasOwn(DECISION_RANK, a) ? a : "ask";
+  const right = Object.hasOwn(DECISION_RANK, b) ? b : "ask";
+  return DECISION_RANK[right] > DECISION_RANK[left] ? right : left;
+}
+
+/**
  * The decision for one command line.
  * Returns `{ block, reason, mode, decision, credential, trace, traceTruncated }`;
  * `block` is what the tool_call hook should return, and `reason` is written for
@@ -116,23 +123,41 @@ function decide(command, options) {
   const store = credentialRead(command);
   // A classifier cannot prove that a command mentioning a protected path only
   // accesses harmless metadata. Treat explicit protected paths conservatively.
-  const reads = store !== null;
+  const reads = store !== null && opts.allowCredentialRead !== true;
   trace.record("credential", store ? "found" : "none", store || "");
 
   const base = { mode, decision: assessment.decision, credential: store, leaves: assessment.leaves };
-  const finish = (block, reason) => {
-    trace.record("decision", block ? "block" : "allow", reason);
-    return { ...base, block, reason, trace: trace.stages(), traceTruncated: trace.truncated() };
+  const finish = (block, reason, decision = assessment.decision) => {
+    // The trace names the verdict it actually reached: a credential read in
+    // observe mode is not a block, but it is also not an "allow".
+    trace.record("decision", block ? "block" : decision, reason);
+    return { ...base, decision, block, reason, trace: trace.stages(), traceTruncated: trace.truncated() };
   };
+
+  // The credential tier runs before the mode branch. Observe can only decide not
+  // to *block* the read; it must not report the read as allowed, because nothing
+  // about `cat ~/.ssh/id_rsa` is an allowed read.
+  if (reads) {
+    const named = `reads a credential store (${store})`;
+    if (mode === "observe") {
+      trace.record("mode", "observe", "never blocks; a credential read still asks");
+      return finish(
+        false,
+        `${named}. Not blocked in observe mode, but this is ask, not allow: ask the user for the value, or rephrase so no credential file is touched.`,
+        worstDecision(assessment.decision, "ask")
+      );
+    }
+    trace.record("mode", mode, "credential read without allowCredentialRead");
+    return finish(
+      true,
+      `${named}. Ask the user for the value you need instead of reading it, or rephrase so no credential file is touched.`,
+      worstDecision(assessment.decision, "deny")
+    );
+  }
 
   if (mode === "observe") {
     trace.record("mode", "observe", "never blocks");
     return finish(false, assessment.reasons.join("; "));
-  }
-
-  if (reads && opts.allowCredentialRead !== true) {
-    trace.record("mode", mode, "credential read without allowCredentialRead");
-    return finish(true, `reads a credential store (${store}). Ask the user for the value you need instead of reading it, or rephrase so no credential file is touched.`);
   }
 
   if (assessment.decision === "deny") {
@@ -142,11 +167,11 @@ function decide(command, options) {
 
   if (mode === "strict" && assessment.decision === "ask") {
     trace.record("mode", mode, "unclassified command");
-    return finish(true, `unclassified command (${assessment.reasons.join("; ")}). State exactly what you need to run and why, or use a read-only form.`);
+    return finish(true, `unclassified command (${assessment.reasons.join("; ")}). State exactly what you need to run and why, or use a read-only form.`, "deny");
   }
 
   trace.record("mode", mode, "no blocking stage matched");
   return finish(false, assessment.reasons.join("; "));
 }
 
-module.exports = { MODES, DEFAULT_MODE, CREDENTIAL_PATHS, normalizeMode, credentialRead, usesReadVerb, decide };
+module.exports = { MODES, DEFAULT_MODE, CREDENTIAL_PATHS, normalizeMode, credentialRead, worstDecision, decide };

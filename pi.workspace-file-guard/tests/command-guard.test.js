@@ -85,3 +85,28 @@ it("bounds oversized command assessments and refuses opaque syntax", () => {
     assert.notEqual(guard.assess(line).decision, "allow", line);
   }
 });
+
+it("denies PowerShell's native delete, the same way as rm", () => {
+  // Windows defaults to PowerShell, so a deny list of POSIX verbs alone let
+  // `Remove-Item -Recurse -Force` through as merely unknown.
+  for (const command of [
+    "Remove-Item -Recurse -Force C:\\Users\\ACER\\Documents",
+    "remove-item -force C:\\Windows\\x.txt",
+    "ri -r C:\\Users\\ACER\\Downloads",
+    "Get-ChildItem . | Remove-Item -Recurse",
+    "Clear-Content C:\\Windows\\x.txt",
+  ]) assert.equal(guard.assess(command).decision, "deny", command);
+  for (const command of ["Get-ChildItem -Recurse src", "Get-Content .\\README.md", "Test-Path .\\src"]) {
+    assert.notEqual(guard.assess(command).decision, "deny", command);
+  }
+});
+
+it("allows a plain find pattern instead of asking about the glob", () => {
+  // `*.cs` is an ordinary argument to `-name`; treating it as unverifiable syntax
+  // made the sanctioned read-only form ask.
+  assert.equal(guard.assess("find . -name *.cs").decision, "allow");
+  assert.equal(guard.assess("find src -iname *.CS").decision, "allow");
+  // A glob is only accepted where an option expects a pattern.
+  assert.notEqual(guard.assess("find . -unknown *.cs").decision, "allow");
+  assert.notEqual(guard.assess("find *.cs").decision, "allow");
+});

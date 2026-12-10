@@ -42,6 +42,21 @@ function isAbsolutePath(target) {
   return false;
 }
 
+/**
+ * A UNC share (`\\server\share\x`) or a Windows device path (`\\?\C:\x`).
+ *
+ * The guard must refuse these before it touches the filesystem: `lstatSync` on a
+ * UNC path is a synchronous SMB round-trip, so an unreachable or black-holed host
+ * blocks the whole tool call for seconds, and the probe itself contacts a host the
+ * user never named. Look at the string, not at the disk.
+ */
+function isNetworkPath(target) {
+  const raw = String(target ?? "").trim();
+  if (!raw) return false;
+  const expanded = expandEnv(raw);
+  return expanded.startsWith("\\\\") || expanded.startsWith("//");
+}
+
 function resolvePath(input, base) {
   const expanded = expandUser(input);
   try {
@@ -379,14 +394,36 @@ function owningProjectFromTemp(target) {
   return found;
 }
 
+function requireDirectory(target) {
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    return "project root does not exist";
+  }
+  return stat.isDirectory() ? null : "project root is not a directory";
+}
+
 function validateProjectRoot(input) {
   const expanded = expandUser(input);
   if (!isAbsolutePath(expanded)) {
     return { ok: false, error: "project root must be an absolute path" };
   }
+  if (isNetworkPath(expanded)) {
+    return { ok: false, error: "project root must be a local path, not a UNC/network share" };
+  }
   const resolved = resolvePath(expanded);
+  // A root that does not exist cannot own anything: canonicalPath() used to
+  // canonicalize the nearest existing ancestor and return the candidate anyway,
+  // which blessed `C:\no\such\dir` as a project root.
+  const missing = requireDirectory(resolved);
+  if (missing) return { ok: false, error: missing };
   const owner = owningProjectFromTemp(resolved);
   const candidate = owner || resolved;
+  if (candidate !== resolved) {
+    const ownerProblem = requireDirectory(candidate);
+    if (ownerProblem) return { ok: false, error: ownerProblem };
+  }
   const info = canonicalPath(candidate);
   if (!info.ok || info.hadSymlink) {
     return { ok: false, error: "project root cannot be safely canonicalized" };
@@ -400,6 +437,7 @@ function validateProjectRoot(input) {
 function safeScratchCandidate(input) {
   const expanded = expandUser(input);
   if (!isAbsolutePath(expanded)) return null;
+  if (isNetworkPath(expanded)) return null; // never stat a share to find out
   const resolved = resolvePath(expanded);
   const info = canonicalPath(resolved);
   if (!info.ok || info.hadSymlink || isFilesystemRoot(info.path)) return null;
@@ -437,6 +475,54 @@ function isToolInternal(target) {
     path.join(piHome(), "cache"),
   ]);
   return roots.some((root) => safeRelativeTo(target, root));
+}
+
+/**
+ * Credential stores: whole directories whose contents are secret, and single files
+ * that always are. Project output has no business there, and neither has a write
+ * the model merely *claims* the user asked for — `explicit` is unverifiable, so it
+ * cannot lift a credential store. This is also the write-side mirror of the read
+ * policy in `lib/permission-policy.cjs`, which refuses `cat ~/.ssh/id_rsa`; the two
+ * halves must not disagree about whether `.ssh` is ordinary.
+ */
+function credentialRoots() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, ".ssh"),
+    path.join(h, ".aws"),
+    path.join(h, ".gnupg"),
+    path.join(h, ".kube"),
+    path.join(h, ".docker"),
+    path.join(h, ".config", "gh"),
+    path.join(h, ".config", "gcloud"),
+    path.join(piHome(), "secrets"),
+  ]);
+}
+
+function credentialFiles() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, ".netrc"),
+    path.join(h, ".pypirc"),
+    path.join(h, ".npmrc"),
+    path.join(h, ".pgpass"),
+    path.join(h, ".git-credentials"),
+  ]);
+}
+
+/** The credential store that contains this path, or null. */
+function credentialStoreOf(target) {
+  const info = canonicalPath(target);
+  if (!info.ok) return null;
+  for (const root of credentialRoots()) {
+    const rootInfo = canonicalPath(root);
+    if (rootInfo.ok && isRelativeTo(info.path, rootInfo.path)) return rootInfo.path;
+  }
+  for (const file of credentialFiles()) {
+    const fileInfo = canonicalPath(file);
+    if (fileInfo.ok && compareKey(fileInfo.path) === compareKey(info.path)) return fileInfo.path;
+  }
+  return null;
 }
 
 function defaultProjectRoot({ workspace, explicit } = {}) {
@@ -534,11 +620,23 @@ function formatEnv(mapping, shell) {
 
 function classify(inputPath, projectRoot, options = {}) {
   const root = resolvePath(projectRoot);
-  const rootPolicy = validateProjectRoot(projectRoot);
   const scratch = options.scratch
     ? safeScratchCandidate(options.scratch) || scratchRoot()
     : scratchRoot();
   const target = resolvePath(inputPath, root);
+  // A UNC/device path is refused on the string alone, before any fs call: stat-ing
+  // a share is a synchronous SMB round-trip that can block the tool call for
+  // seconds and contacts a host the user never named.
+  if (isNetworkPath(inputPath) || isNetworkPath(target)) {
+    return {
+      path: target,
+      projectRoot: root,
+      scratch,
+      allowed: false,
+      reasons: ["UNC/network path: refused without contacting the share"],
+    };
+  }
+  const rootPolicy = validateProjectRoot(projectRoot);
   if (!rootPolicy.ok) {
     return {
       path: target,
@@ -591,6 +689,24 @@ function classify(inputPath, projectRoot, options = {}) {
       scratch,
       allowed: true,
       reasons: ["inside PI scratch"],
+    };
+  }
+
+  // Checked before the `explicit` branches below, and before the tool-home
+  // exception: `explicit` is the model's own claim about the user's intent, which
+  // this tool cannot verify, so it can lift an ordinary outside-project destination
+  // but never a credential store.
+  const credential = credentialStoreOf(canonicalTarget);
+  if (credential) {
+    return {
+      path: target,
+      projectRoot: root,
+      scratch,
+      allowed: false,
+      reasons: [
+        `credential store ${credential} is never writable through this tool, even with explicit:true`,
+        "outside project root",
+      ],
     };
   }
 
@@ -657,11 +773,14 @@ function classify(inputPath, projectRoot, options = {}) {
 module.exports = {
   TMP_DIRNAME,
   classify,
+  credentialRoots,
+  credentialStoreOf,
   defaultProjectRoot,
   defaultShell,
   driveOf,
   envAssignments,
   formatEnv,
+  isNetworkPath,
   isRelativeTo,
   isReservedRoot,
   junkRoots,
