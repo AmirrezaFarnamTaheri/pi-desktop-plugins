@@ -104,7 +104,7 @@ test("the scan yields to the event loop instead of blocking it", async () => {
     assert.equal(fired, true, "a macrotask ran before the scan finished: the loop was not wedged");
     assert.match(MAIN, /await buildGraphAsync\(root\)/, "the panel path uses the yielding builder");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -127,7 +127,7 @@ test("the working-tree read is cached by tree signature, not by a short clock", 
     assert.ok(spawns.async > afterFirst, "a tree that changed asks git again");
   } finally {
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -152,7 +152,7 @@ test("an idle tree is not re-read by git on the next poll", async () => {
   } finally {
     Date.now = realNow;
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -172,7 +172,7 @@ test("excluded directories are named instead of vanishing from the graph", () =>
     assert.deepEqual(graph.exclusions.dotDirs, [".hidden"]);
     assert.equal(graph.partial, false, "an expected exclusion is not evidence loss");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -192,8 +192,8 @@ test("a symlinked source file is counted, not dropped silently", (t) => {
     assert.ok(graph.scanDiagnostics.symlinkFiles >= 1, `counted (${graph.scanDiagnostics.symlinkFiles})`);
     assert.deepEqual(graph.exclusions.symlinks, ["linked.js"]);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -211,7 +211,7 @@ test("citations.docs counts documents scanned, not documents attempted", () => {
     assert.equal(graph.citations.docsScanned, 1, "only the readable one was scanned");
     assert.equal(graph.citations.docsUnread, 1, "and the one that could not be read is counted");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -236,8 +236,8 @@ test("partial is graded into named reasons", () => {
     );
     assert.ok(limited.partialReasons.every((entry) => typeof entry.reason === "string"), "graded, not a boolean");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(tight, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(tight, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -301,7 +301,7 @@ test("a body line that looks like a chunk header is defused, and ids carry the p
       assert.equal(fake.escapedBodyLines, 1, "and the escape is counted");
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

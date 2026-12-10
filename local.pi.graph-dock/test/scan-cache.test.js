@@ -92,7 +92,7 @@ test("an older scan that finishes last does not overwrite the newer cache entry"
     parked = [];
     Date.now = realNow;
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -121,6 +121,6 @@ test("a later scan still replaces the entry once it is genuinely newer", async (
   } finally {
     Date.now = realNow;
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -60,7 +60,10 @@ test("the manifest is published with the plugin's atomic writer", () => {
 });
 
 test("the version is declared once in the manifest builder", () => {
-  const declarations = SOURCE.split("\n").filter((line) => /^\s+version: VERSION,$/.test(line));
+  // Line endings differ between a Windows and a Linux checkout, so split on both
+  // and tolerate the optional carriage return: this is a source-shape check, not a
+  // byte check.
+  const declarations = SOURCE.split(/\r?\n/).filter((line) => /^\s*version: VERSION,?\s*$/.test(line));
   assert.equal(declarations.length, 1, "a duplicate key in an object literal is a line that silently loses");
 });
 

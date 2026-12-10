@@ -30,7 +30,7 @@ test("a file importing itself reaches cycle analysis", () => {
     assert.equal(cycles.count, 1);
     assert.deepEqual(cycles.components, [["a.js"]]);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -48,7 +48,7 @@ test("a later exact match upgrades an earlier inferred confidence", () => {
     const summary = analysis.confidenceSummary(graph.edges);
     assert.equal(summary.INFERRED, 0, "no inferred edge left for that pair");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

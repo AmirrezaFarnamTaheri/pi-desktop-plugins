@@ -99,7 +99,7 @@ async function settle(root) {
   await plugin.onUnload();
   delete globalThis.pi;
   tools.clear();
-  if (root) fs.rmSync(root, { recursive: true, force: true });
+  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 
 /* ------------------------------------------------------------------ the tool */
@@ -190,7 +190,7 @@ test("a closed workspace says so in the same words as the tool", async () => {
     assert.match(stale.error, /Workspace changed or closed/);
   } finally {
     await settle(root);
-    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -218,7 +218,7 @@ test("the panel reader opens with the same no-follow guard as the scan reader", 
     await assert.rejects(() => __internals.readContextFile(link), /ELOOP|symbolic link/i);
   } finally {
     await settle(root);
-    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -275,7 +275,7 @@ test("a repeated working-tree read inside the short window spawns nothing", asyn
     assert.deepEqual(second, first);
   } finally {
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -292,6 +292,6 @@ test("the async reading agrees with the shared synchronous one", async () => {
     assert.equal(asyncReading.errorCode || null, syncReading.errorCode || null);
   } finally {
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

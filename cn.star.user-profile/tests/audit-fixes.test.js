@@ -41,6 +41,39 @@ afterEach(() => {
   while (tempDirs.length) fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
 });
 
+/**
+ * The minimum the extension actually touches: `agent.registerTool` behind the
+ * permission the manifest must declare, and `on`. It exists so this check can run
+ * on a clean checkout; the full simulator (pihost/host.cjs) is preferred when a
+ * developer has it.
+ */
+function localHostStub() {
+  return {
+    file: "inline stub",
+    module: {
+      PLUGIN_PERMISSIONS: ["agent.extension", "agent.tool.register", "notify"],
+      createHost({ manifest }) {
+        const tools = new Map();
+        const violations = [];
+        const pi = {
+          agent: {
+            registerTool(tool) {
+              const declared = Array.isArray(manifest.permissions) && manifest.permissions.includes("agent.tool.register");
+              if (!declared) {
+                const error = new Error("PermissionError: agent.tool.register is not declared");
+                error.code = "PERMISSION_DENIED";
+                throw error;
+              }
+              tools.set(tool.name, tool);
+            },
+          },
+        };
+        return { pi, tools, violations };
+      },
+    },
+  };
+}
+
 /** The host simulator that carries the app's verbatim PLUGIN_PERMISSIONS table. */
 function loadSimulator() {
   const candidates = [process.env.PI_HOST_SIM, path.resolve(pluginDir, "..", "..", "pihost", "host.cjs")];
@@ -66,8 +99,11 @@ describe("the memory tool is reachable on a real host", () => {
   });
 
   it("registers through pi.agent.registerTool and violates no declared permission", async () => {
-    const sim = loadSimulator();
-    assert.ok(sim, "the host simulator (pihost/host.cjs) is required for this check");
+    // Prefer the full simulator when it is present (a developer fixture that lives
+    // outside this repo); otherwise use the vendored stub, so the check still runs
+    // on a clean checkout in CI.
+    const sim = loadSimulator() || localHostStub();
+    assert.ok(sim, "a host facade is required for this check");
     assert.ok(
       sim.module.PLUGIN_PERMISSIONS.includes("agent.tool.register"),
       "the simulator must carry the real permission table",

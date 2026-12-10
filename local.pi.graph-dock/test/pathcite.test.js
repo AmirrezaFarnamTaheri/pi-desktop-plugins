@@ -69,7 +69,7 @@ test("a backticked path becomes a citation edge, not an import", () => {
     assert.equal(graph.citations.edges, 1);
     assert.deepEqual(graph.unsupportedLanguages, [], "markdown is handled, not unsupported");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -101,7 +101,7 @@ test("a two-segment suffix resolves, a bare ambiguous filename is refused", () =
     assert.equal(one.edges[0].to, "src/net/retry.rs");
     assert.equal(one.edges[0].resolution, "name");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -134,7 +134,7 @@ test("`:12-18` and `#L30-L33` suffixes are stripped from the path and reported",
     assert.equal(scan.references[0].line, 12);
     assert.equal(scan.references[0].endLine, 18);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -150,7 +150,7 @@ test("a reference that names no file is counted, never dropped in silence", () =
     assert.ok(graph.citations.references >= 2);
     assert.equal(graph.citations.resolved, 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -191,7 +191,7 @@ test("a reference inside a fenced code block is weaker than the same one in pros
     assert.equal(pathcite.confidenceFor(0.4), "INFERRED");
     assert.equal(pathcite.confidenceFor(0.3), "AMBIGUOUS");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -209,7 +209,7 @@ test("markdown links resolve relative paths and ignore external ones", () => {
     assert.equal(edges[0].strength, 0.7);
     assert.equal(edges[0].confidence, "INFERRED", "one rung under a backticked path");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -242,7 +242,7 @@ test("an angle-bracket link destination resolves like a plain one and is counted
     assert.equal(plain.counters.angleBracketed, 0);
     assert.equal(plain.edges.length, 1);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -290,7 +290,7 @@ test("a destination that is not one path does not resolve to its prefix", () => 
       assert.equal(one.counters.unresolved, 0, `${form} is not counted unresolved`);
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -327,7 +327,7 @@ test("documentation edges stay out of cycles, godNodes, communities, levels and 
     assert.deepEqual(report.dependencies, []);
     assert.deepEqual(impact.impactOf(graph, "README.md").dependencies, [], "a doc has no code dependencies");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -353,7 +353,7 @@ test("a document that names nothing is a node with no edges, and the payload cou
     assert.equal(data.citations.edges, 0);
     assert.deepEqual(data.analysis.documentation, { docs: 1, edges: 0, unresolved: 0, ambiguous: 0 });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -368,7 +368,7 @@ test("a document citing itself produces no edge and is counted", () => {
     assert.ok(graph.citations.selfCitations >= 1, "and it is reported");
     assert.equal(citationEdges(graph, "README.md").length, 1, "the other README still resolves");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -412,6 +412,6 @@ test("hostile markdown does not throw", () => {
     assert.equal(pathcite.resolve(pathcite.indexOf([]), "src/a.ts").status, "miss");
     assert.equal(pathcite.resolve(pathcite.indexOf([]), "a.ts").status, "noise");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

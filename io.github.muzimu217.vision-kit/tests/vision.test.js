@@ -404,7 +404,7 @@ describe("io.github.muzimu217.vision-kit MIME sniffing", () => {
   });
 });
 describe("io.github.muzimu217.vision-kit paths", () => {
-  it("strips an upper-case workspace prefix on Windows instead of echoing the absolute path", async () => {
+  it("strips an upper-case workspace prefix on Windows instead of echoing the absolute path", { skip: process.platform !== "win32" && "case folding only applies on Windows" }, async () => {
     installHost({ files: { "assets/logo.png": makePngHeader(128, 96) }, workspace: "/repo" });
 
     const res = await plugin.executeImageInfo({ action: "info", path: "/REPO/assets/logo.png" });
