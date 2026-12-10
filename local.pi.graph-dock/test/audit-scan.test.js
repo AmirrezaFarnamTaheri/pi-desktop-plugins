@@ -131,6 +131,20 @@ test("the working-tree read is cached by tree signature, not by a short clock", 
   }
 });
 
+/** Windows keeps a directory busy while a just-exited git still holds it as cwd. */
+async function removeTree(dir) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (!["EBUSY", "EPERM", "ENOTEMPTY"].includes(error.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  // A leftover temp directory is not a test failure: the assertions already ran.
+}
+
 test("an idle tree is not re-read by git on the next poll", async () => {
   const root = repoFixture();
   const realNow = Date.now;
@@ -152,7 +166,7 @@ test("an idle tree is not re-read by git on the next poll", async () => {
   } finally {
     Date.now = realNow;
     await plugin.onUnload();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTree(root);
   }
 });
 
