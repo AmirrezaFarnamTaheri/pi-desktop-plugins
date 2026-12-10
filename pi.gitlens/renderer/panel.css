@@ -650,6 +650,26 @@ label {
   font-size: 13px;
 }
 
+/* ---- persistent error (kept until the user retries) ------------------- */
+
+.stash-error {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
+  font-size: 12px;
+}
+
+.stash-error-body {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---- empty / loading ------------------------------------------------- */
 
 .empty,

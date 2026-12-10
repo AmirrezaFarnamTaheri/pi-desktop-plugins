@@ -44,6 +44,31 @@ agent tools.
   as a panel window (sandboxed page, per-plugin partition) but no detached
   window chrome.
 
+## Safety decisions (why some operations are refused)
+
+There is no CHANGELOG for this plugin, so the calls that had to be made are
+recorded here.
+
+- **A commit is refused, not isolated, when the index holds changes outside the
+  open project.** `git commit` always commits the whole index, so staging and
+  committing the project alone would require rewriting the index around the
+  commit (stash/unstage the outside entries, commit, restore them) — a sequence
+  that can lose the user's staged work if anything fails in between. The plugin
+  therefore refuses with the offending paths and leaves the index untouched;
+  the user commits or unstages those files themselves first.
+- **A stash that touches paths outside the open project is refused for both
+  `pop` and `drop`.** Popping it would write files the user did not open, and
+  dropping it would destroy those changes, which is the same edit to state
+  outside the project. The refusal names the stash sha so it can be handled in
+  a terminal.
+- **A stale stash index plus a disagreeing sha is refused.** Rows carry the
+  stash commit sha; `stash@{n}` is only a position, so when a caller sends both
+  and they disagree the plugin refuses instead of guessing which one it means.
+- **Mutations revalidate the repository instead of trusting the 30 s cache.**
+  A repository created inside the project (or the project becoming its own
+  repository) would otherwise make a commit or a stash land in the parent
+  repository the user never opened.
+
 ## Permissions
 
 | Permission | Why |

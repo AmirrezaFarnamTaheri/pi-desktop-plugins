@@ -507,3 +507,494 @@ describe("command effects are visible", () => {
     assert.match(rendererSource, /runStash\("drop"/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// review follow-ups: prefix fidelity, project-boundary checks, stash identity,
+// NUL-delimited numstat, git runner error codes, and the stash panel's failure
+// states
+// ---------------------------------------------------------------------------
+
+const vm = require("node:vm");
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** A DOM node stub with the handful of members the panel renderer touches. */
+function domNode(tag) {
+  let text = "";
+  const node = {
+    tagName: tag,
+    className: "",
+    hidden: false,
+    type: "",
+    placeholder: "",
+    value: "",
+    disabled: false,
+    children: [],
+    listeners: {},
+    appendChild(child) {
+      node.children.push(child);
+      return child;
+    },
+    append(...kids) {
+      for (const kid of kids) node.children.push(kid);
+    },
+    insertBefore(child) {
+      node.children.push(child);
+      return child;
+    },
+    remove() {},
+    setAttribute() {},
+    querySelector() {
+      return null;
+    },
+    addEventListener(name, handler) {
+      if (!node.listeners[name]) node.listeners[name] = [];
+      node.listeners[name].push(handler);
+    },
+  };
+  Object.defineProperty(node, "textContent", {
+    get() {
+      return text;
+    },
+    set(next) {
+      text = String(next ?? "");
+      node.children.length = 0;
+    },
+  });
+  return node;
+}
+
+function textOf(node, out = []) {
+  if (node.textContent) out.push(node.textContent);
+  for (const child of node.children || []) textOf(child, out);
+  return out;
+}
+
+function findNodes(node, predicate, matches = []) {
+  if (predicate(node)) matches.push(node);
+  for (const child of node.children || []) findNodes(child, predicate, matches);
+  return matches;
+}
+
+/**
+ * Load the panel renderer without its boot call: `init()` needs a real browser
+ * DOM, while the render functions only need the module's own el/emptyState/
+ * grouped/toast/bridge helpers.
+ */
+function loadStashPanel(handler) {
+  const source = fsReal.readFileSync(pathReal.join(__dirname, "..", "renderer", "panel.js"), "utf8");
+  const bootless = source.replace(/\ninit\(\)\.catch\(\(error\) => \{[^}]*\}\);\s*$/, "\n");
+  assert.notEqual(bootless, source, "could not strip the panel boot call from panel.js");
+  const document = {
+    body: domNode("body"),
+    documentElement: domNode("html"),
+    title: "",
+    hidden: false,
+    getElementById: () => null,
+    createElement: (tag) => domNode(tag),
+    querySelector: () => null,
+    addEventListener: () => {},
+  };
+  document.documentElement.dataset = {};
+  const calls = [];
+  const window = {
+    pluginBridge: {
+      invoke: (channel, payload) => {
+        calls.push({ channel, payload });
+        return Promise.resolve(handler(channel, payload || {}));
+      },
+    },
+  };
+  // setTimeout is stubbed so toasts are never torn down mid-assertion.
+  const sandbox = { window, document, console, setTimeout: () => 0 };
+  vm.runInNewContext(bootless, sandbox, { filename: "panel.js" });
+  assert.equal(typeof sandbox.renderStashBox, "function", "panel.js did not define renderStashBox");
+  return { renderStashBox: sandbox.renderStashBox, calls, document };
+}
+
+describe("repository prefix keeps the exact directory name", () => {
+  it("strips only the record terminator, not leading spaces or backslashes", () => {
+    assert.equal(git.normalizeRepoPrefix(" lead/\n"), " lead/");
+    assert.equal(git.normalizeRepoPrefix("a\\b/"), "a\\b/");
+    assert.equal(git.normalizeRepoPrefix("sub\n"), "sub/");
+    assert.equal(git.normalizeRepoPrefix("sub"), "sub/");
+    assert.equal(git.normalizeRepoPrefix("\n"), "");
+    assert.equal(git.normalizeRepoPrefix(""), "");
+  });
+
+  it("scopes status to a project directory whose name starts with a space", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, " lead", "x.txt"), "x\n");
+      writeFile(pathReal.join(repo, "lead", "y.txt"), "y\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, " lead", "x.txt"), "changed\n");
+      fsReal.appendFileSync(pathReal.join(repo, "lead", "y.txt"), "changed\n");
+
+      await withWorkspace(pathReal.join(repo, " lead"), async () => {
+        const status = await plugin.onPanelInvoke("git.status", {});
+        assert.equal(status.project, " lead/");
+        const paths = [...status.staged, ...status.unstaged, ...status.untracked].map((entry) => entry.path);
+        assert.deepEqual(paths, [" lead/x.txt"], "status scoped to the sibling directory");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("numstat parsing", () => {
+  it("reads NUL-delimited rename fields and decodes each path", () => {
+    const files = git.parseNumstat(
+      "1\t0\tarrowX.txt\u00000\t0\t\u0000docs/old name.md\u0000docs/new name.md\u0000",
+    );
+    assert.deepEqual(files[0], { path: "arrowX.txt", origPath: null, additions: 1, deletions: 0, binary: false });
+    assert.deepEqual(files[1], {
+      path: "docs/new name.md",
+      origPath: "docs/old name.md",
+      additions: 0,
+      deletions: 0,
+      binary: false,
+    });
+  });
+
+  it("does not read a plain 'arrow => name.txt' as a rename and unquotes C-quoted paths", () => {
+    const [plain] = git.parseNumstat("1\t2\tarrow => name.txt\u0000");
+    assert.equal(plain.path, "arrow => name.txt");
+    assert.equal(plain.origPath, null);
+    const [quoted] = git.parseNumstat('1\t2\t"docs/\\344\\270\\255.md"\u0000');
+    assert.equal(quoted.path, "docs/中.md");
+  });
+
+  it("keeps rename counts on a real repository through --numstat -z", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "docs", "a b.md"), "one\ntwo\n");
+      writeFile(pathReal.join(repo, "other", "placeholder.txt"), "p\n");
+      commitAll(repo, "init");
+      gitIn(repo, "mv", "docs/a b.md", "other/c d.md");
+      commitAll(repo, "rename");
+
+      await withWorkspace(repo, async () => {
+        const shown = await plugin.onPanelInvoke("git.show", { ref: "HEAD" });
+        const renamed = shown.files.find((file) => file.status === "R");
+        assert.ok(renamed, "the rename was not reported");
+        assert.equal(renamed.path, "other/c d.md");
+        assert.equal(renamed.origPath, "docs/a b.md");
+        assert.equal(typeof renamed.additions, "number", "rename counts were lost");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("git runner error codes", () => {
+  it("reports a missing git executable as GIT_FAILED", async () => {
+    const runner = require("../git-runner.cjs");
+    const empty = fsReal.mkdtempSync(pathReal.join(os.tmpdir(), "gitlens-no-git-"));
+    const savedPath = process.env.PATH;
+    const savedPathCased = process.env.Path;
+    try {
+      process.env.PATH = empty;
+      process.env.Path = empty;
+      await assert.rejects(
+        () => runner.runGit(empty, ["--version"]),
+        (error) => error.name === "GitError" && error.code === "GIT_FAILED",
+      );
+    } finally {
+      if (savedPath !== undefined) process.env.PATH = savedPath;
+      if (savedPathCased !== undefined) process.env.Path = savedPathCased;
+      fsReal.rmSync(empty, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("paths must resolve inside the open project", () => {
+  it("refuses a Changes filter path that names a file outside the project", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "changed\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "changed\n");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        for (const path of ["root.txt", "sub/../root.txt", "subway/a.txt"]) {
+          await assert.rejects(
+            () => plugin.onPanelInvoke("git.status", { path }),
+            (error) => error.code === "INVALID_ARGUMENT" && /inside the open project/.test(error.message),
+            `path ${path} was accepted from the project`,
+          );
+        }
+        const inside = await plugin.onPanelInvoke("git.status", { path: "sub/a.txt" });
+        const paths = [...inside.staged, ...inside.unstaged, ...inside.untracked].map((entry) => entry.path);
+        assert.deepEqual(paths, ["sub/a.txt"]);
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to blame a file outside the project", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        await assert.rejects(
+          () => plugin.onPanelInvoke("git.blame", { path: "root.txt" }),
+          (error) => error.code === "INVALID_ARGUMENT" && /inside the open project/.test(error.message),
+        );
+        const inside = await plugin.onPanelInvoke("git.blame", { path: "sub/a.txt" });
+        assert.equal(inside.ok, true);
+        assert.equal(inside.path, "sub/a.txt");
+      });
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("mutations revalidate the repository they write to", () => {
+  it("commits into the repository initialised inside the project, not the cached parent", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      const workspacePath = pathReal.join(repo, "sub");
+
+      await withWorkspace(workspacePath, async () => {
+        // Warm the 30 s cache while `sub` is still only a directory of the parent.
+        const before = await plugin.onPanelInvoke("git.status", {});
+        assert.equal(before.project, "sub/");
+
+        // A repository now lives inside the project.
+        gitIn(workspacePath, "init", "-q");
+        gitIn(workspacePath, "config", "user.email", "sub@example.com");
+        gitIn(workspacePath, "config", "user.name", "Sub");
+        gitIn(workspacePath, "config", "commit.gpgsign", "false");
+
+        const result = await plugin.onPanelInvoke("git.commit", { message: "nested init", stage: "project" });
+        assert.equal(
+          pathReal.resolve(result.repo).toLowerCase(),
+          pathReal.resolve(workspacePath).toLowerCase(),
+          "the commit used the cached parent repository",
+        );
+        assert.equal(result.project, null);
+      });
+
+      assert.equal(gitIn(repo, "log", "-1", "--format=%s").trim(), "init", "the parent repository was committed to");
+      assert.equal(gitIn(pathReal.join(repo, "sub"), "log", "-1", "--format=%s").trim(), "nested init");
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a commit never carries changes from outside the project", () => {
+  it("refuses to commit while the index holds a staged outside-project file", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "outside\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "inside\n");
+      gitIn(repo, "add", "root.txt");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        for (const stage of ["project", "tracked"]) {
+          await assert.rejects(
+            () => plugin.onPanelInvoke("git.commit", { message: `via ${stage}`, stage }),
+            (error) =>
+              error.code === "INVALID_ARGUMENT" &&
+              /outside the open project/.test(error.message) &&
+              /root\.txt/.test(error.message),
+            `stage: ${stage} committed the whole index`,
+          );
+        }
+      });
+
+      assert.equal(gitIn(repo, "log", "-1", "--format=%s").trim(), "init", "the outside file was committed");
+      assert.ok(
+        gitIn(repo, "diff", "--cached", "--name-only").includes("root.txt"),
+        "the outside file was unstaged by the refusal",
+      );
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a stage path that only looks like it is inside the project", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "outside\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "inside\n");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        await assert.rejects(
+          () => plugin.onPanelInvoke("git.commit", { message: "sneaky", stage: ["sub/../root.txt"] }),
+          (error) => error.code === "INVALID_ARGUMENT" && /inside the open project/.test(error.message),
+        );
+      });
+
+      assert.equal(gitIn(repo, "log", "-1", "--format=%s").trim(), "init");
+      assert.equal(gitIn(repo, "diff", "--cached", "--name-only").trim(), "", "the outside file was staged");
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stash identity and stash scope", () => {
+  it("acts on the stash the renderer named, not on whatever moved into that index", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "outside\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "inside\n");
+
+      let mine = null;
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        const pushed = await plugin.onPanelInvoke("git.stash", { action: "push" });
+        assert.equal(pushed.created, true);
+        mine = pushed.stashes[0];
+        assert.ok(mine.sha, "stash rows carry no sha to identify them");
+
+        // Another terminal pushes a stash: every row index shifts.
+        fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "other terminal\n");
+        gitIn(repo, "stash", "push", "-m", "from terminal");
+
+        const listed = await plugin.onPanelInvoke("git.stash", { action: "list" });
+        assert.equal(listed.stashes.length, 2);
+        assert.notEqual(listed.stashes[0].sha, mine.sha, "the stale index still names our stash");
+
+        // The stale index and the sha disagree: refuse instead of popping the
+        // stash that now happens to sit at index 0.
+        await assert.rejects(
+          () => plugin.onPanelInvoke("git.stash", { action: "pop", index: 0, sha: mine.sha }),
+          (error) => error.code === "INVALID_ARGUMENT" && /stash list changed/.test(error.message),
+        );
+        assert.equal((await plugin.onPanelInvoke("git.stash", { action: "list" })).stashes.length, 2);
+
+        // The identity alone still resolves to the right row.
+        const popped = await plugin.onPanelInvoke("git.stash", { action: "pop", sha: mine.sha });
+        assert.equal(popped.sha, mine.sha);
+        assert.equal(popped.index, 1);
+        assert.equal(popped.stashes.length, 1);
+      });
+
+      assert.match(fsReal.readFileSync(pathReal.join(repo, "sub", "a.txt"), "utf8"), /inside/);
+      assert.match(gitIn(repo, "stash", "list"), /from terminal/, "the other terminal's stash was popped");
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to pop or drop a stash that would restore files outside the project", async () => {
+    const repo = makeRepo();
+    try {
+      writeFile(pathReal.join(repo, "root.txt"), "root\n");
+      writeFile(pathReal.join(repo, "sub", "a.txt"), "a\n");
+      commitAll(repo, "init");
+      fsReal.appendFileSync(pathReal.join(repo, "root.txt"), "outside\n");
+      fsReal.appendFileSync(pathReal.join(repo, "sub", "a.txt"), "inside\n");
+      // A whole-repository stash, as another terminal (or an older build) makes it.
+      gitIn(repo, "stash", "push", "-m", "whole repo");
+
+      await withWorkspace(pathReal.join(repo, "sub"), async () => {
+        const listed = await plugin.onPanelInvoke("git.stash", { action: "list" });
+        const target = listed.stashes[0];
+        for (const action of ["pop", "drop"]) {
+          await assert.rejects(
+            () => plugin.onPanelInvoke("git.stash", { action, sha: target.sha }),
+            (error) =>
+              error.code === "INVALID_ARGUMENT" &&
+              /outside the open project/.test(error.message) &&
+              /root\.txt/.test(error.message),
+            `${action} touched a stash that holds files outside the project`,
+          );
+        }
+      });
+
+      assert.equal(gitIn(repo, "stash", "list").trim().split("\n").length, 1, "the stash was dropped anyway");
+      assert.equal(gitIn(repo, "status", "--porcelain=v1").trim(), "", "the worktree was changed by a refused pop");
+    } finally {
+      fsReal.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stash panel failure states", () => {
+  it("reports a failed stash list with a retry instead of claiming there are none", async () => {
+    let mode = "fail";
+    const panel = loadStashPanel((channel, payload) => {
+      if (payload.action === "list") {
+        return mode === "fail"
+          ? Promise.reject(new Error("stash list failed"))
+          : Promise.resolve({ ok: true, stashes: [] });
+      }
+      return Promise.resolve({ ok: true, stashes: [] });
+    });
+    const pane = domNode("div");
+    panel.renderStashBox(pane, () => {});
+    await tick();
+
+    let text = textOf(pane).join(" | ");
+    assert.doesNotMatch(text, /No stashes\./, "a failed read rendered the empty state");
+    assert.match(text, /stash list failed/, "the failure reason was dropped");
+
+    const retry = findNodes(pane, (node) => node.textContent === "Retry" && (node.listeners.click || []).length)[0];
+    assert.ok(retry, "a failed stash list has no retry control");
+
+    mode = "ok";
+    retry.listeners.click[0]();
+    await tick();
+    text = textOf(pane).join(" | ");
+    assert.match(text, /No stashes\./, "a successful empty read did not render the empty state");
+    assert.doesNotMatch(text, /stash list failed/);
+  });
+
+  it("sends the stash identity, refreshes Changes and keeps the error after a failed pop", async () => {
+    let refreshes = 0;
+    const panel = loadStashPanel((channel, payload) => {
+      if (payload.action === "list") {
+        return Promise.resolve({
+          ok: true,
+          stashes: [{ ref: "stash@{0}", sha: "0123456789abcdef", message: "wip" }],
+        });
+      }
+      if (payload.action === "pop") return Promise.reject(new Error("conflict in sub/a.txt"));
+      return Promise.resolve({ ok: true, stashes: [] });
+    });
+    const pane = domNode("div");
+    panel.renderStashBox(pane, () => {
+      refreshes += 1;
+    });
+    await tick();
+    assert.equal(refreshes, 0);
+
+    const pop = findNodes(pane, (node) => node.textContent === "Pop" && (node.listeners.click || []).length)[0];
+    assert.ok(pop, "no pop button was rendered");
+    pop.listeners.click[0]();
+    await tick();
+    await tick();
+
+    const popCall = panel.calls.filter((call) => call.payload.action === "pop").pop();
+    assert.ok(popCall, "pop was never invoked");
+    assert.equal(popCall.payload.sha, "0123456789abcdef", "the renderer did not send the stash identity");
+    assert.equal(refreshes, 1, "Changes were not refreshed after a failed mutation");
+    const text = textOf(pane).join(" | ");
+    assert.match(text, /conflict in sub\/a\.txt/, "the error did not stay visible on the panel");
+  });
+});

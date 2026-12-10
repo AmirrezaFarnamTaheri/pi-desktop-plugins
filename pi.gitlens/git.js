@@ -39,14 +39,58 @@ async function resolveRepoContext(candidate) {
   return { root, prefix: normalizeRepoPrefix(prefixLine) };
 }
 
-/** "" for the repository root, otherwise a safe "dir/" prefix. */
+/**
+ * "" for the repository root, otherwise a safe "dir/" prefix.
+ *
+ * Only the record terminator is removed: `git rev-parse --show-prefix` prints
+ * the directory name verbatim, so trimming would turn a project directory named
+ * " lead" into "lead" and scope status to the sibling directory, and rewriting
+ * "\\" to "/" would do the same for a name containing a literal backslash.
+ */
 function normalizeRepoPrefix(value) {
-  const raw = String(value || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  const raw = String(value ?? "").replace(/\r?\n$/, "").replace(/^\/+/, "");
   if (!raw) return "";
   if (!isSafeRelativePath(raw)) {
     throw new Error(`git reported an unsafe repository prefix: ${raw}`);
   }
   return raw.endsWith("/") ? raw : `${raw}/`;
+}
+
+/** Fold a "/"-separated relative path, resolving "." and ".."; null if it escapes. */
+function foldRelPath(text) {
+  const parts = [];
+  for (const segment of String(text ?? "").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  return parts.length ? parts.join("/") : null;
+}
+
+/**
+ * Normalise user input to git's repo-relative "/" spelling ("sub/../a.txt" ->
+ * "a.txt"); null when it is empty or escapes the repository root.
+ */
+function normalizeRelPath(value) {
+  return foldRelPath(String(value ?? "").replace(/\\/g, "/"));
+}
+
+/**
+ * True when `rel` really is inside the project prefix directory. The path is
+ * folded first, so "sub/../root.txt" is not "inside sub/" just because the
+ * string starts with it; whole segments are compared, so "sub/" never contains
+ * "subway/a.txt".
+ */
+function isInsidePrefix(rel, prefix) {
+  const folded = foldRelPath(rel);
+  if (!folded) return false;
+  if (!prefix) return true;
+  const base = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+  return folded === base || folded.startsWith(`${base}/`);
 }
 
 /** Resolve the repository root for a candidate directory, or null when it is not a repo. */
@@ -107,9 +151,14 @@ function parseNameStatus(output) {
 
 /**
  * `--name-status` prints a rename as two tab fields ("old.md" / "new.md") while
- * `--numstat` prints one brace-joined path ("docs/{old.md => new.md}"). Split
- * both shapes into the same { path (new), origPath (old) } pair so the counts
- * join on `path`.
+ * newline `--numstat` joins both paths into one field, either brace-wrapped
+ * ("docs/{old.md => new.md}") or bare ("a/old.md => b/new.md"). Split the
+ * brace/bare shapes into the same { path (new), origPath (old) } pair so the
+ * counts join on `path`.
+ *
+ * Only the newline form is ambiguous — a plain file literally called
+ * "arrow => name.txt" is indistinguishable from a bare rename here — so every
+ * real caller parses `--numstat -z` output instead (see parseNumstat).
  */
 function splitNumstatPath(rawPath) {
   const value = String(rawPath ?? "");
@@ -134,9 +183,46 @@ function splitNumstatPath(rawPath) {
   };
 }
 
+/**
+ * `git diff --numstat -z` is NUL-delimited, so paths are separate fields and
+ * never C-quoted as a whole: `<add>\t<del>\t<path>\0` for a change and
+ * `<add>\t<del>\t\0<old>\0<new>\0` for a rename. Decoding each field keeps
+ * rename counts for names git would quote and stops a plain
+ * "arrow => name.txt" from being read as a rename. The newline form is still
+ * accepted for callers that pass it.
+ */
 function parseNumstat(output) {
+  const value = String(output || "");
   const files = [];
-  const lines = String(output || "").split("\n");
+  if (value.includes("\0")) {
+    const fields = value.split("\0");
+    for (let i = 0; i < fields.length; i += 1) {
+      const record = fields[i];
+      if (!record) continue;
+      const firstTab = record.indexOf("\t");
+      const secondTab = firstTab < 0 ? -1 : record.indexOf("\t", firstTab + 1);
+      if (secondTab < 0) continue;
+      const added = record.slice(0, firstTab);
+      const deleted = record.slice(firstTab + 1, secondTab);
+      let rawPath = record.slice(secondTab + 1);
+      let origPath = null;
+      if (!rawPath) {
+        origPath = unquoteGitPath(fields[i + 1] ?? "") || null;
+        rawPath = fields[i + 2] ?? "";
+        i += 2;
+      }
+      if (!rawPath) continue;
+      files.push({
+        path: unquoteGitPath(rawPath),
+        origPath,
+        additions: added === "-" ? null : Number(added),
+        deletions: deleted === "-" ? null : Number(deleted),
+        binary: added === "-" || deleted === "-",
+      });
+    }
+    return files;
+  }
+  const lines = value.split("\n");
   for (const line of lines) {
     if (!line) continue;
     const [added, deleted, ...rest] = line.split("\t");
@@ -235,6 +321,11 @@ function parseBranchList(output) {
   return branches;
 }
 
+/**
+ * Stash rows carry the stash commit sha: `stash@{n}` is only a position in the
+ * list, so a stash pushed from another terminal renumbers every row and a
+ * remembered index then names a different stash. The sha is the stable identity.
+ */
 function parseStashList(output) {
   const stashes = [];
   const parts = String(output || "").split("\x1e");
@@ -243,17 +334,23 @@ function parseStashList(output) {
     const fields = part.replace(/^\r?\n/, "").split("\x1f");
     const ref = String(fields[0] || "").trim();
     if (!ref) continue;
-    stashes.push({ ref, message: fields[1] || "" });
+    const withSha = fields.length >= 3;
+    stashes.push({
+      ref,
+      sha: withSha ? String(fields[1] || "").trim() || null : null,
+      message: String((withSha ? fields[2] : fields[1]) || "").trim(),
+    });
   }
   return stashes;
 }
-
 module.exports = {
   LOG_FORMAT,
   runGit,
   resolveRepoContext,
   resolveRepoRoot,
   normalizeRepoPrefix,
+  normalizeRelPath,
+  isInsidePrefix,
   unquoteGitPath,
   isSafeRelativePath,
   isSafeRef,

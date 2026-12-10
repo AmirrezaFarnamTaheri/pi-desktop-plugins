@@ -33,6 +33,8 @@ const {
   LOG_FORMAT,
   runGit,
   resolveRepoContext,
+  normalizeRelPath,
+  isInsidePrefix,
   isSafeRelativePath,
   isSafeRef,
   isSafeBranchName,
@@ -202,6 +204,11 @@ function requireBranchName(value) {
  * spawn, and the renderer polls git.state every second, so the answer is
  * reused for REPO_CONTEXT_TTL_MS and re-resolved after unload, after an
  * explicit invalidateRepoContext(), or when the rev-parse itself fails.
+ *
+ * Mutations pass { fresh: true }: within the TTL a cached answer can still name
+ * the parent repository after `git init` created a repository inside the project
+ * (or after the project folder became a repository of its own some other way),
+ * and a commit or a stash then lands in a repository the user never opened.
  */
 const repoContextCache = new Map();
 const repoContextStats = { resolves: 0 };
@@ -214,10 +221,10 @@ function invalidateRepoContext(workspacePath) {
   repoContextCache.delete(String(workspacePath));
 }
 
-async function resolveWorkspaceRepo(workspacePath) {
+async function resolveWorkspaceRepo(workspacePath, options = {}) {
   const key = String(workspacePath);
   const cached = repoContextCache.get(key);
-  if (cached) {
+  if (cached && options.fresh !== true) {
     const ttl = cached.root ? REPO_CONTEXT_TTL_MS : REPO_CONTEXT_MISS_TTL_MS;
     if (Date.now() - cached.at < ttl) return cached;
   }
@@ -238,7 +245,7 @@ async function resolveWorkspaceRepo(workspacePath) {
   return entry;
 }
 
-async function getRepoContext() {
+async function getRepoContext(options = {}) {
   const workspace = await pi.workspace.get();
   if (!workspace || !workspace.path) {
     throw fail(
@@ -246,16 +253,39 @@ async function getRepoContext() {
       "No project is open. Open a project folder first, then retry.",
     );
   }
-  const { root, prefix } = await resolveWorkspaceRepo(workspace.path);
+  const { root, prefix } = await resolveWorkspaceRepo(workspace.path, options);
   if (!root) {
     throw fail("NOT_FOUND", `Not a git repository: ${workspace.path}`);
   }
   return { workspace, root, prefix, isRepoRoot: prefix === "" };
 }
 
+/**
+ * Turn a caller-supplied path into the repo-relative pathspec git should use.
+ * The path is folded first and must stay inside the open project: from `sub/`,
+ * both "root.txt" and "sub/../root.txt" name a file the user never opened, and
+ * handing them to `git -- <path>` would widen a read or stage that file.
+ */
+function resolveProjectPath(prefix, rel) {
+  const resolved = normalizeRelPath(rel);
+  if (!resolved) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `path must be a repository-relative path inside the open project; got "${rel}"`,
+    );
+  }
+  if (!isInsidePrefix(resolved, prefix)) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `path must stay inside the open project (${prefix}); got "${rel}"`,
+    );
+  }
+  return resolved;
+}
+
 /** Pathspec limiting a git call to the open project; null = whole repository. */
 function projectPathspec(prefix, rel) {
-  if (rel) return [rel];
+  if (rel) return [resolveProjectPath(prefix, rel)];
   return prefix ? [prefix] : null;
 }
 
@@ -279,8 +309,81 @@ function mergeCounts(nameStatus, numstat) {
 
 async function stashListFor(root) {
   return parseStashList(
-    await runGit(root, ["stash", "list", "--format=%gd%x1f%gs%x1e"]),
+    await runGit(root, ["stash", "list", "--format=%gd%x1f%H%x1f%gs%x1e"]),
   );
+}
+
+/**
+ * Repo-relative paths that are staged in the index but sit outside the open
+ * project. `git commit -m` commits the whole index, so one of these would ride
+ * along with a project commit.
+ */
+async function stagedOutsideProject(root, prefix) {
+  if (!prefix) return [];
+  const status = parseStatusPorcelain(
+    await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]),
+  );
+  const outside = new Set();
+  for (const entry of status.entries) {
+    if (!entry.x || entry.x === " " || entry.x === "?") continue;
+    for (const candidate of [entry.path, entry.origPath]) {
+      if (candidate && !isInsidePrefix(candidate, prefix)) outside.add(candidate);
+    }
+  }
+  return [...outside].sort();
+}
+
+/**
+ * Files a stash would write back into the worktree that sit outside the open
+ * project. `--include-untracked` is NUL-delimited so names git would otherwise
+ * quote survive; git older than 2.28 lacks the flag, so it is retried without.
+ */
+async function stashPathsOutsideProject(root, ref, prefix) {
+  if (!prefix) return [];
+  let output;
+  try {
+    output = await runGit(root, ["stash", "show", "--name-only", "-z", "--include-untracked", ref]);
+  } catch {
+    output = await runGit(root, ["stash", "show", "--name-only", "-z", ref]);
+  }
+  const paths = String(output || "").split("\0").filter(Boolean);
+  return [...new Set(paths.filter((item) => !isInsidePrefix(item, prefix)))].sort();
+}
+
+/**
+ * Resolve the stash the caller means to a live row. `stash@{n}` is only a
+ * position in the list: a stash pushed from another terminal renumbers every
+ * row, so a remembered index then names a different stash. The stash commit sha
+ * is the stable identity; when a caller sends both and they disagree, the
+ * request is refused instead of acting on whichever stash now sits at that
+ * index.
+ */
+async function resolveStashTarget(root, args) {
+  const stashes = await stashListFor(root);
+  const index = clampInt(args?.index, 0, 10_000, -1);
+  const sha = String(args?.sha ?? "").trim().toLowerCase();
+  if (!sha) {
+    const entry = stashes[index];
+    if (!entry) throw fail("NOT_FOUND", `there is no stash@{${index}}; refresh the stash list`);
+    return { stashes, entry, index };
+  }
+  if (!/^[0-9a-f]{4,40}$/.test(sha)) {
+    throw fail("INVALID_ARGUMENT", `sha must be the stash commit id (hex); got "${args.sha}"`);
+  }
+  const found = stashes.findIndex((entry) => entry.sha && entry.sha.toLowerCase().startsWith(sha));
+  if (found < 0) {
+    throw fail(
+      "NOT_FOUND",
+      `stash ${sha} is no longer in the stash list (another window may have popped or dropped it); refresh and retry`,
+    );
+  }
+  if (index >= 0 && index !== found) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `the stash list changed: index ${index} is now ${stashes[index] ? stashes[index].ref : "empty"}, but stash ${sha} sits at stash@{${found}}; refresh and retry`,
+    );
+  }
+  return { stashes, entry: stashes[found], index: found };
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +451,7 @@ async function toolShow(args) {
   let files = nameStatus;
   if (wantStat) {
     const numstat = parseNumstat(
-      await runGit(root, pushScope(["show", "--no-color", "--format=", "--numstat", ref])),
+      await runGit(root, pushScope(["show", "--no-color", "--format=", "--numstat", "-z", ref])),
     );
     files = mergeCounts(nameStatus, numstat);
   }
@@ -393,7 +496,7 @@ async function toolDiff(args) {
   const files = wantStat
     ? mergeCounts(
       nameStatus,
-      parseNumstat(await runGit(root, pushScope(["diff", "--no-color", "--numstat", ...range]))),
+      parseNumstat(await runGit(root, pushScope(["diff", "--no-color", "--numstat", "-z", ...range]))),
     )
     : nameStatus;
 
@@ -417,7 +520,9 @@ async function toolDiff(args) {
 
 async function toolBlame(args) {
   const { root, prefix } = await getRepoContext();
-  const rel = requireRepoPath(args?.path);
+  // `blame -- <path>` is a read of the repository, so it obeys the same boundary
+  // as status/diff/show: the path must resolve inside the opened project.
+  const rel = resolveProjectPath(prefix, requireRepoPath(args?.path));
   const startLine = clampInt(args?.startLine, 1, 1_000_000_000, 0);
   const endLine = clampInt(args?.endLine, 1, 1_000_000_000, 0);
   const limit = clampInt(args?.limit, 1, 5000, MAX_BLAME_LINES);
@@ -447,8 +552,10 @@ async function toolBlame(args) {
 }
 
 async function toolBranch(args) {
-  const { root } = await getRepoContext();
   const action = String(args?.action || "list");
+  // A branch switch/create rewrites the checkout: revalidate the repository it
+  // belongs to instead of trusting a cached root that may be a parent repo.
+  const { root } = await getRepoContext({ fresh: action !== "list" });
 
   async function branchList() {
     const currentRaw = await runGit(root, ["symbolic-ref", "--short", "HEAD"]).catch(() => "");
@@ -497,7 +604,9 @@ async function toolBranch(args) {
 }
 
 async function toolCommit(args) {
-  const { root, prefix, isRepoRoot } = await getRepoContext();
+  // A commit writes to the repository this folder belongs to *now*: a cached
+  // parent-repo answer would commit in a repository the user never opened.
+  const { root, prefix, isRepoRoot } = await getRepoContext({ fresh: true });
   const message = String(args?.message ?? "").trim();
   if (!message) throw fail("INVALID_ARGUMENT", "message is required for git_commit");
   if (message.length > 5000) throw fail("INVALID_ARGUMENT", "message is too long (max 5000 characters)");
@@ -506,7 +615,16 @@ async function toolCommit(args) {
   // Never write outside the folder the user opened: when the project is a
   // repository subdirectory, staging is limited to that prefix.
   const scope = prefix ? ["--", prefix] : [];
-
+  // `git commit -m` commits the whole index, so anything already staged outside
+  // the open project would ride along with this commit. Checked before staging,
+  // so a refusal leaves the index untouched.
+  const alreadyStaged = await stagedOutsideProject(root, prefix);
+  if (alreadyStaged.length) {
+    throw fail(
+      "INVALID_ARGUMENT",
+      `the index already holds changes outside the open project (${prefix}): ${alreadyStaged.join(", ")}. Commit or unstage them yourself first — Git Lens only commits ${prefix}`,
+    );
+  }
   if (stage === "all" || stage === undefined) {
     if (!isRepoRoot) {
       throw fail(
@@ -521,16 +639,9 @@ async function toolCommit(args) {
     await runGit(root, ["add", "-u", ...scope]);
   } else if (Array.isArray(stage)) {
     if (stage.length === 0) throw fail("INVALID_ARGUMENT", "stage array must not be empty");
-    const paths = stage.map((item) => requireRepoPath(item));
-    if (prefix) {
-      const outside = paths.filter((item) => !item.startsWith(prefix));
-      if (outside.length) {
-        throw fail(
-          "INVALID_ARGUMENT",
-          `stage paths must stay inside the open project (${prefix}); got ${outside.join(", ")}`,
-        );
-      }
-    }
+    // Normalise before the boundary check: "sub/../root.txt" is inside the
+    // project string-wise but names a file outside it.
+    const paths = stage.map((item) => resolveProjectPath(prefix, requireRepoPath(item)));
     await runGit(root, ["add", "--", ...paths]);
   } else {
     throw fail("INVALID_ARGUMENT", 'stage must be "all", "project", "tracked" or an array of paths');
@@ -556,10 +667,9 @@ async function toolCommit(args) {
 }
 
 async function toolStash(args) {
-  const { root, prefix } = await getRepoContext();
   const action = String(args?.action || "list");
-  const index = clampInt(args?.index, 0, 10_000, 0);
-  const stashRef = `stash@{${index}}`;
+  // pop/drop write to the worktree, so revalidate the repository first.
+  const { root, prefix } = await getRepoContext({ fresh: action !== "list" });
 
   switch (action) {
     case "list": {
@@ -590,16 +700,29 @@ async function toolStash(args) {
     }
     case "pop":
     case "drop": {
-      await runGit(root, ["stash", action, stashRef]);
+      const target = await resolveStashTarget(root, args);
+      // A pop restores whatever the stash holds: refuse one that would write
+      // paths outside the folder the user opened, and refuse to drop it too —
+      // discarding those changes is just as much a change to state outside the
+      // project. `git stash <action> <sha>` in a terminal is the way out.
+      const escaping = await stashPathsOutsideProject(root, target.entry.ref, prefix);
+      if (escaping.length) {
+        throw fail(
+          "INVALID_ARGUMENT",
+          `${action} ${target.entry.ref} would restore files outside the open project (${prefix}): ${escaping.join(", ")}. Run \`git stash ${action} ${target.entry.sha}\` in a terminal to handle it there`,
+        );
+      }
+      await runGit(root, ["stash", action, target.entry.ref]);
       const stashes = await stashListFor(root);
       return {
         ok: true,
         repo: root,
         project: prefix || null,
         action,
-        index,
-        stashRef,
-        message: `${action} ${stashRef}`,
+        index: target.index,
+        sha: target.entry.sha,
+        stashRef: target.entry.ref,
+        message: `${action} ${target.entry.ref}`,
         stashes,
       };
     }
@@ -796,6 +919,10 @@ module.exports = {
     commandTitle,
     mergeCounts,
     projectPathspec,
+    resolveProjectPath,
+    stagedOutsideProject,
+    stashPathsOutsideProject,
+    resolveStashTarget,
     requireRepoPath,
     invalidateRepoContext,
     repoContextStats,

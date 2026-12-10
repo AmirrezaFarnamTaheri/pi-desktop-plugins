@@ -67,6 +67,8 @@ const STRINGS = {
     noCommits: "No commits found.",
     noBranches: "No local branches.",
     noStashes: "No stashes.",
+    stashListFailed: "Could not read the stash list.",
+    retry: "Retry",
     noBlame: "Enter a file path to blame.",
     openPanelFailed: "Could not open the Git Lens panel.",
     truncated: "showing first {n}",
@@ -142,6 +144,8 @@ const STRINGS = {
     noCommits: "未找到提交记录。",
     noBranches: "没有本地分支。",
     noStashes: "没有贮藏记录。",
+    stashListFailed: "无法读取贮藏列表。",
+    retry: "重试",
     noBlame: "请输入文件路径以查看行级追溯。",
     openPanelFailed: "无法打开 Git Lens 面板。",
     truncated: "仅显示前 {n} 项",
@@ -719,15 +723,44 @@ function renderStashBox(listPane, refreshChanges) {
   const stashBtn = el("button", "button primary", t.pushStash);
   toolbar.append(messageInput, untrackedLabel, stashBtn);
   const listBox = el("div");
-  box.append(toolbar, listBox);
+  // Persistent inline error area: a toast disappears after 2.6 s, and a failed
+  // mutation (a conflicted pop leaves one file conflicted and another staged
+  // while the stash survives) still changes the worktree, so the failure has to
+  // stay on screen next to a retry.
+  const errorBox = el("div", "stash-error");
+  errorBox.hidden = true;
+  box.append(toolbar, errorBox, listBox);
 
   // Keep the composer at the very bottom of the pane.
   const commitBox = listPane.querySelector(".commit-box");
   if (commitBox) listPane.insertBefore(box, commitBox);
   else listPane.appendChild(box);
 
-  const renderList = (stashes) => {
+  const setError = (message) => {
+    errorBox.hidden = false;
+    errorBox.textContent = "";
+    errorBox.appendChild(el("p", "stash-error-body", message));
+    const retryBtn = el("button", "button", t.retry);
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => loadList());
+    errorBox.appendChild(retryBtn);
+  };
+  const clearError = () => {
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+  };
+
+  /**
+   * `failure` is set when the read failed: "No stashes." is only true when the
+   * listing succeeded with no entries.
+   */
+  const renderList = (stashes, failure) => {
     listBox.textContent = "";
+    if (failure) {
+      setError(`${t.stashListFailed} ${failure.message || String(failure)}`.trim());
+      return;
+    }
+    clearError();
     if (!stashes || !stashes.length) {
       listBox.appendChild(emptyState(t.noStashes));
       return;
@@ -741,10 +774,12 @@ function renderStashBox(listPane, refreshChanges) {
       const actions = el("div", "actions");
       const popBtn = el("button", "button", t.popStash);
       popBtn.type = "button";
-      popBtn.addEventListener("click", () => runStash("pop", index, t.popped));
+      // The row index is only its position in this list; the stash sha is what
+      // still identifies the stash after another terminal pushes or pops one.
+      popBtn.addEventListener("click", () => runStash("pop", { index, sha: stash.sha }, t.popped));
       const dropBtn = el("button", "button danger", t.dropStash);
       dropBtn.type = "button";
-      dropBtn.addEventListener("click", () => runStash("drop", index, t.dropped));
+      dropBtn.addEventListener("click", () => runStash("drop", { index, sha: stash.sha }, t.dropped));
       actions.append(popBtn, dropBtn);
       row.appendChild(actions);
       return row;
@@ -752,14 +787,28 @@ function renderStashBox(listPane, refreshChanges) {
     listBox.appendChild(grouped(rows));
   };
 
-  const runStash = async (action, index, okLabel) => {
+  const loadList = () => {
+    bridge("git.stash", { action: "list" })
+      .then((result) => renderList(result ? result.stashes : []))
+      .catch((error) => renderList(null, error || new Error(t.stashListFailed)));
+  };
+
+  const runStash = async (action, stash, okLabel) => {
+    const payload = { action };
+    if (stash && stash.sha) payload.sha = stash.sha;
+    else if (stash && typeof stash.index === "number") payload.index = stash.index;
     try {
-      const result = await bridge("git.stash", { action, index });
+      const result = await bridge("git.stash", payload);
       toast(`${okLabel} ${result.stashRef || ""}`.trim(), "ok");
       renderList(result.stashes);
       if (typeof refreshChanges === "function") refreshChanges();
     } catch (error) {
-      toast(error.message || String(error), "error");
+      const message = error && error.message ? error.message : String(error);
+      // A failed pop/drop can still have changed the worktree; show the new
+      // state and keep the reason visible until the user retries.
+      toast(message, "error");
+      setError(message);
+      if (typeof refreshChanges === "function") refreshChanges();
     }
   };
 
@@ -777,15 +826,16 @@ function renderStashBox(listPane, refreshChanges) {
       renderList(result.stashes);
       if (typeof refreshChanges === "function") refreshChanges();
     } catch (error) {
-      toast(error.message || String(error), "error");
+      const message = error && error.message ? error.message : String(error);
+      toast(message, "error");
+      setError(message);
+      if (typeof refreshChanges === "function") refreshChanges();
     } finally {
       stashBtn.disabled = false;
     }
   });
 
-  bridge("git.stash", { action: "list" })
-    .then((result) => renderList(result.stashes))
-    .catch(() => renderList([]));
+  loadList();
 }
 
 /* ---- view: branches ------------------------------------------------------ */

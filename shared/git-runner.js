@@ -35,7 +35,10 @@ function makeGitError(error, stderr) {
   const message = String(stderr || '').trim() || error.message || 'git failed';
   const gitError = new Error(message);
   gitError.name = 'GitError';
-  gitError.code = error.code === 'ENAMETOOLONG' || error.code === 'ENOENT' ? 'INVALID_ARGUMENT' : 'GIT_FAILED';
+  // Only an over-long argv is our own argument validation leaking into the
+  // spawn. Everything else — a failing command, a bad revision, and a missing
+  // `git` executable (ENOENT) — is a git failure, not a bad caller argument.
+  gitError.code = error.code === 'ENAMETOOLONG' ? 'INVALID_ARGUMENT' : 'GIT_FAILED';
   gitError.exitCode = typeof error.code === 'number' ? error.code : null;
   gitError.stderr = String(stderr || '');
   return gitError;
