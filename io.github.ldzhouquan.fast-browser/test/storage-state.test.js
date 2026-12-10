@@ -386,3 +386,202 @@ test("unconfirmed page storage execution reports possible partial mutation witho
     assert.equal(result.cookies.written, 0);
   }
 });
+
+/* ------------------------------------------------------- audit regressions */
+
+/** Run a page script against a minimal sandbox. */
+function runScript(script, sandbox) {
+  const vm = require("node:vm");
+  return vm.runInNewContext(script, sandbox);
+}
+
+function storageStub(entries) {
+  const keys = Object.keys(entries);
+  return {
+    length: keys.length,
+    key: (index) => keys[index] ?? null,
+    getItem: (key) => (Object.prototype.hasOwnProperty.call(entries, key) ? entries[key] : null),
+    setItem: () => {},
+    clear: () => {},
+  };
+}
+
+test("a redacted export is refused instead of writing the placeholder", async () => {
+  const deps = stubDeps({ evaluated: ["https://example.com", { notes: [] }] });
+  const result = await storage.importState(
+    { origin: "https://example.com", localStorage: [["token", "<redacted 42 chars>"]] },
+    deps,
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /redacted|without values|includeValues/i);
+  assert.equal(deps.calls.evaluate.length, 0, "nothing is evaluated once the state is known to be redacted");
+  assert.equal(deps.calls.cdp.length, 0, "nothing is written");
+});
+
+test("redaction matches value shapes, not only key names", async () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  const state = {
+    origin: "https://example.com",
+    localStorage: [
+      ["jwt", jwt],
+      ["credentials", "{\"user\":\"a\"}"],
+      ["oidc.user:https://issuer.test", jwt],
+      ["gh", "ghp_0123456789abcdefghijABCDEFGHIJ012345"],
+      ["plain", "Bearer abcdef0123456789"],
+      ["blobkey", "-----BEGIN PRIVATE KEY-----"],
+      ["awsish", "AKIAIOSFODNN7EXAMPLE"],
+      ["nested", `{"id_token":"${jwt}"}`],
+      ["theme", "dark"],
+    ],
+  };
+  const result = await storage.exportState(stubDeps({ evaluated: [state], cdpImpl: () => ({ cookies: [] }) }));
+  const values = Object.fromEntries(result.state.localStorage);
+  for (const key of ["jwt", "credentials", "oidc.user:https://issuer.test", "gh", "plain", "blobkey", "awsish", "nested"]) {
+    assert.match(values[key], /redacted/, `${key} must be redacted`);
+  }
+  assert.equal(values.theme, "dark", "an ordinary value survives");
+  const raw = await storage.exportState(stubDeps({ evaluated: [state], cdpImpl: () => ({ cookies: [] }) }), {
+    includeValues: true,
+  });
+  assert.equal(Object.fromEntries(raw.state.localStorage).gh, state.localStorage[3][1]);
+});
+
+test("export caps the serialized state inside the page script", async () => {
+  const big = "x".repeat(1_500_000);
+  const sandbox = {
+    window: {
+      localStorage: storageStub({ a: big, b: big, c: big, keep: "small" }),
+      sessionStorage: storageStub({ draft: "ok" }),
+    },
+    document: { cookie: "" },
+    location: { origin: "https://example.com" },
+    indexedDB: { databases: async () => [] },
+  };
+  const out = await runScript(storage.exportScript(), sandbox);
+  const size = JSON.stringify(out).length;
+  assert.ok(size <= 2_200_000, `serialized export is ${size} bytes; the page script must cap it`);
+  assert.ok(out.notes.some((note) => /truncat/i.test(note)), `truncation is reported: ${JSON.stringify(out.notes)}`);
+});
+
+test("import caps the embedded state before it reaches Runtime.evaluate", async () => {
+  const deps = stubDeps({ evaluated: ["https://example.com", { localStorage: 1, sessionStorage: 0, indexedDB: 0, notes: [] }] });
+  const result = await storage.importState(
+    { origin: "https://example.com", localStorage: [["huge", "y".repeat(3_000_000)]] },
+    deps,
+  );
+  const expression = deps.calls.evaluate[1] || "";
+  assert.ok(
+    expression.length < 2_400_000,
+    `the embedded import script is ${expression.length} chars; it must be capped`,
+  );
+  assert.ok(result.notes.some((note) => /truncat/i.test(note)), `truncation is reported: ${JSON.stringify(result.notes)}`);
+});
+
+test("page identity comes from an allowlisted signal instead of Target.getTargetInfo", async () => {
+  assert.equal(await storage.verifiedTarget({ pageIdentity: async () => "https://example.com#1024" }), "https://example.com#1024");
+  assert.equal(await storage.verifiedTarget({}), null, "no identity source means no identity, not a throw");
+  assert.equal(await storage.verifiedTarget({ pageIdentity: async () => { throw new Error("PERMISSION_DENIED"); } }), null);
+  assert.equal(await storage.verifiedTarget({ pageIdentity: async () => "" }), null);
+});
+
+test("cookie attributes cannot be injected through the document.cookie fallback", async () => {
+  const written = [];
+  const sandbox = {
+    document: {
+      get cookie() {
+        return written.map((text) => text.split(";")[0]).join("; ");
+      },
+      set cookie(text) {
+        written.push(text);
+      },
+    },
+    location: { origin: "https://example.com" },
+  };
+  const result = await runScript(
+    storage.cookieScript(
+      [
+        { name: "sid", value: "v", path: "/; domain=evil.test", sameSite: "evil;" },
+        { name: "__Host-locked", value: "1", secure: true, path: "/" },
+      ],
+      "https://example.com",
+    ),
+    sandbox,
+  );
+  const text = written[0] || "";
+  assert.equal(text.split(";").includes(" domain=evil.test"), false, `injected attribute: ${text}`);
+  assert.doesNotMatch(text, /samesite=evil/i, "an unknown SameSite value is dropped, not passed through");
+  assert.ok(result.skipped.includes("__Host-locked"), "a __Host- cookie cannot be written without its flags");
+  assert.ok(result.notes.some((note) => /__Host-/.test(note)), `the skip is explained: ${JSON.stringify(result.notes)}`);
+});
+
+test("the IndexedDB note only fires when the browser lists no databases", async () => {
+  const base = {
+    window: { localStorage: storageStub({}), sessionStorage: storageStub({}) },
+    document: { cookie: "" },
+    location: { origin: "https://example.com" },
+  };
+  const noApi = await runScript(storage.exportScript(), { ...base, indexedDB: {} });
+  assert.equal(noApi.notes.some((note) => note.includes("no-databases-listed")), false, "indexedDB.databases is absent, not empty");
+  const empty = await runScript(storage.exportScript(), { ...base, indexedDB: { databases: async () => [] } });
+  assert.ok(empty.notes.some((note) => note.includes("no-databases-listed")), "a browser that lists none gets the note");
+});
+
+test("a denied cookie read is reported with its protocol error code", async () => {
+  const deps = stubDeps({
+    evaluated: [PAGE_STATE],
+    cdpImpl: () => {
+      const error = new Error("PERMISSION_DENIED: Network.getAllCookies is not in the allowlist");
+      error.code = "PERMISSION_DENIED";
+      throw error;
+    },
+  });
+  const result = await storage.exportState(deps);
+  assert.ok(
+    result.notes.some((note) => note.includes("PERMISSION_DENIED")),
+    `the protocol reason is kept: ${JSON.stringify(result.notes)}`,
+  );
+});
+
+test("a document.cookie-only export says which attributes it could not see", async () => {
+  const deps = stubDeps({ evaluated: [PAGE_STATE], cdpImpl: () => { throw new Error("not allowlisted"); } });
+  const result = await storage.exportState(deps, { includeValues: true });
+  assert.ok(
+    result.notes.some((note) => /path|domain|secure|expiry|attributes/i.test(note)),
+    `the attribute gap is stated: ${JSON.stringify(result.notes)}`,
+  );
+});
+
+test("the export page script stops itself before the host's 30 s CDP kill", async () => {
+  // The host kills a Runtime.evaluate after 30 s and detaches the shared
+  // debugger session with it, so a big IndexedDB walk used to fail opaquely and
+  // take the session down. The page script keeps its own time budget.
+  let clock = 0;
+  const opened = [];
+  const request = (name) => {
+    const value = { name, version: 1, objectStoreNames: { length: 0, contains: () => false }, close() {} };
+    const req = { result: value };
+    Object.defineProperty(req, "onsuccess", { set: (fn) => fn() });
+    Object.defineProperty(req, "onerror", { set: () => {} });
+    Object.defineProperty(req, "onblocked", { set: () => {} });
+    return req;
+  };
+  const sandbox = {
+    Date: { now: () => (clock += 5000) },
+    window: { localStorage: storageStub({}), sessionStorage: storageStub({}) },
+    document: { cookie: "" },
+    location: { origin: "https://example.com" },
+    indexedDB: {
+      databases: async () => [{ name: "one" }, { name: "two" }, { name: "three" }],
+      open: (name) => {
+        opened.push(name);
+        return request(name);
+      },
+    },
+  };
+  const out = await runScript(storage.exportScript(), sandbox);
+  assert.ok(
+    out.notes.some((note) => /time budget|ms budget/i.test(note)),
+    `the time budget is reported: ${JSON.stringify(out.notes)}`,
+  );
+  assert.ok(opened.length < 3, `the walk stopped early; opened ${JSON.stringify(opened)}`);
+});

@@ -24,6 +24,7 @@
  */
 
 const path = require("node:path");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
 
@@ -50,6 +51,7 @@ const COMMAND_RESCAN = "xdpool.rescan";
 const COMMAND_RESET = "xdpool.resetCooldowns";
 const COMMAND_DOCTOR = "xdpool.doctor";
 const COMMAND_CHECKIN = "xdpool.checkin";
+const COMMAND_ROTATE = "xdpool.rotateToken";
 
 /** The two gateways, matching the provider ids written into the manifest. */
 const REGIONS = ["cn", "global"];
@@ -67,9 +69,11 @@ const PROVIDER_NAME_BY_REGION = {
  * pointing at nothing. They sit outside the range the single-account connector
  * uses (41811/41812, 41821/41822) so both plugins can be installed at once.
  *
- * These are the *preferred* ports and the only ones ever published: a run that
- * cannot reclaim its port still declares it, because the manifest has to
- * describe the address the NEXT run will bind.
+ * ONE candidate per gateway: a run that cannot have its port serves this
+ * session on an ephemeral port (`portFallback`) but still declares the
+ * preferred one, because the manifest has to describe the address the NEXT run
+ * will bind. The README used to promise two candidates per side and no longer
+ * does.
  */
 const REGION_PORTS = { cn: 41831, global: 41841 };
 
@@ -100,11 +104,17 @@ const PLACEHOLDER_BASE_URL = "http://127.0.0.1:1/v1";
  * File, inside this plugin's data directory, holding the token the host sends.
  *
  * PI-Desktop declares a provider before this plugin process exists, so the
- * credential it sends cannot be a per-run secret. It is this token instead:
- * created once with mode 0600 and reused across every run, so the operator
- * pastes its contents into the provider's API-key field a single time. Nothing
- * in this plugin deletes it - deleting it would silently unhook the provider
- * until the token was copied across again.
+ * credential it sends cannot be a per-run secret. It is this token instead: a
+ * token reused across every run, so the operator pastes its contents into the
+ * provider's API-key field a single time. Nothing in this plugin deletes it -
+ * deleting it would silently unhook the provider until the token was copied
+ * across again - but the "rotate host token" action replaces it on purpose.
+ *
+ * Privacy: on POSIX the file is created with mode 0600. Windows has no such
+ * control (NTFS maps `mode` onto the read-only bit only), so on the platform
+ * this plugin targets the token's privacy is exactly the ACL of this plugin's
+ * data directory. That is stated in the manifest and in the README rather than
+ * claimed away; any process running as the same user can read it.
  */
 const HOST_TOKEN_FILE = "shim-token.txt";
 
@@ -144,9 +154,15 @@ function hostTokenPath() {
  * outright (`secretMatches`), so a whitespace-only or unreadable file rejects
  * every request while a bare `existsSync` check reports everything is fine: the
  * operator is told the connection is healthy and nothing works. Only a readable,
- * non-empty token counts as `present`; anything else is reported as unusable so
- * the doctor can name the file and the steps that mint a fresh one. This does
- * not loosen authentication - a token the shim cannot match is still a bare 401.
+ * non-empty token counts as `present`.
+ *
+ * The errno is kept (`error`), because "empty" and "held open by another
+ * process" are different failures with opposite remedies, and only one of them
+ * is fixed by deleting the file.
+ *
+ * `enabled` travels too: a disabled plugin still mints/holds this token (so the
+ * operator can set the key up while reading the panel) but nothing is listening
+ * for it, and the panel has to be able to say so.
  */
 function hostTokenInfo() {
   const file = hostTokenPath();
@@ -156,6 +172,10 @@ function hostTokenInfo() {
     // Why, for the panel and the doctor: "ok", "missing" (minted at the next
     // load), "unusable" (holds nothing usable, or cannot be read) or "no-path".
     state: "no-path",
+    // "" when the file was read; otherwise the errno that stopped it.
+    error: "",
+    // Whether the gateway is actually serving requests right now.
+    enabled: settings.enabled !== false,
     // Where the operator has to put it, naming the provider that was published.
     apiKeyOf: apiKeyProviderName(declaredRegions()),
   };
@@ -164,12 +184,40 @@ function hostTokenInfo() {
   try {
     raw = fs.readFileSync(file, "utf8");
   } catch (error) {
-    info.state = error && error.code === "ENOENT" ? "missing" : "unusable";
+    info.error = error && error.code ? String(error.code) : "UNKNOWN";
+    info.state = info.error === "ENOENT" ? "missing" : "unusable";
     return info;
   }
   info.present = raw.trim() !== "";
   info.state = info.present ? "ok" : "unusable";
   return info;
+}
+
+/**
+ * Replace the persistent host token with a fresh one.
+ *
+ * The one in-product remedy for a token that leaked, and the reason the shim
+ * re-reads the file on every request: the new value is accepted, and the old
+ * one stops working, on the next request instead of the next run. The operator
+ * has to paste the new contents into the provider's API-key field - so only the
+ * path is returned, never the value.
+ */
+function rotateHostToken() {
+  const file = hostTokenPath();
+  if (file === "") {
+    return { ok: false, error: "there is no plugin data path, so there is no token file to rotate" };
+  }
+  let token;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    token = crypto.randomBytes(32).toString("hex");
+    if (token === "") throw new Error("the entropy source returned nothing");
+    fs.writeFileSync(file, token, { mode: 0o600 });
+  } catch (error) {
+    return { ok: false, error: "the host token could not be replaced: " + messageOf(error) };
+  }
+  log("info", "host credential rotated at " + file + " (paste the new contents into this provider's API key)");
+  return { ok: true, path: file, apiKeyOf: apiKeyProviderName(declaredRegions()) };
 }
 /** The package root, so the declaration can rewrite this plugin's manifest. */
 let packageRoot = "";
@@ -590,11 +638,78 @@ function descriptorFor(region) {
     // host: every request arrived headerless and got its 401. An API-key
     // declaration asks the host for one key and sends it as
     // `Authorization: Bearer`; the operator pastes it once from the plugin's
-    // shim-token.txt (HOST_TOKEN_FILE above), and the shim accepts that token as
-    // well as its own per-run secret.
+    // shim-token.txt (HOST_TOKEN_FILE above). That file is the ONE credential
+    // the endpoint accepts - both gateways share it, so a key pasted for one
+    // edition also authenticates the other (see the README).
     authKind: "api_key",
     models: declarationModels(region),
   };
+}
+
+/**
+ * How hard one declaration write tries, and how long it waits between tries.
+ *
+ * A rename inside this plugin's own package fails transiently on Windows when a
+ * scanner or a second plugin process holds either file (`EPERM`, `EBUSY`,
+ * `EACCES`). That is a wait of milliseconds, not a permanent condition, so the
+ * write is retried instead of reporting a failure the operator cannot act on.
+ */
+const DECLARATION_WRITE_ATTEMPTS = 3;
+const DECLARATION_RETRY_MS = 50;
+/** The name an old run used; only the sweep below reads it. */
+const LEGACY_MANIFEST_TEMP = "manifest.json.tmp";
+
+/** A short synchronous pause: the declaration write is synchronous by design. */
+function sleepSync(milliseconds) {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(cell, 0, 0, milliseconds);
+}
+
+/**
+ * A temporary path only this process and this call can be using.
+ *
+ * The pid keeps two live plugin processes apart, the random suffix keeps two
+ * overlapping reloads inside one process apart, and both keep the name in the
+ * manifest's own directory so the rename stays atomic.
+ */
+function temporaryManifestPath(manifestPath) {
+  return manifestPath + "." + process.pid + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
+}
+
+/** True when a file operation failed for a reason that a retry can cure. */
+function isTransientWriteError(error) {
+  const code = error && typeof error === "object" ? error.code : "";
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES" || code === "EAGAIN";
+}
+
+/**
+ * Delete temporary declaration files an earlier run left behind.
+ *
+ * A process killed between the temp write and the rename leaves one inside the
+ * package, which is both noise and a file the host may walk over. Only names
+ * this plugin writes are touched (`manifest.json.<pid>.<hex>.tmp`, plus the old
+ * fixed `manifest.json.tmp`), and only at load, so a temp file belonging to a
+ * live run is at worst retried by its owner.
+ */
+function sweepStaleDeclarationTemps() {
+  if (packageRoot === "") return 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(packageRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of entries) {
+    if (name !== LEGACY_MANIFEST_TEMP && !/^manifest\.json\.\d+\.[0-9a-f]+\.tmp$/u.test(name)) continue;
+    try {
+      fs.rmSync(path.join(packageRoot, name), { force: true });
+      removed += 1;
+    } catch {
+      /* another process may be using it; the next load will try again */
+    }
+  }
+  return removed;
 }
 
 /**
@@ -604,6 +719,13 @@ function descriptorFor(region) {
  * plugin loads, and that is the only way a plugin can put a provider into the
  * model list. This is a local edit inside the plugin's own package; nothing
  * outside it is touched, and it only happens when the declaration changed.
+ *
+ * The write goes through a per-process, per-call temporary file: a fixed
+ * `manifest.json.tmp` is shared by every run, so two plugin processes
+ * overlapping a reload could interleave their bytes or lose the rename and
+ * leave a manifest the host rejects whole. Windows also hands out `EPERM` /
+ * `EBUSY` on a rename while another process (or a scanner) holds either file, so
+ * a transient failure is retried instead of abandoning the declaration.
  */
 function writeDeclaration(descriptors) {
   if (packageRoot === "") return { ok: false, error: "the plugin package path is unknown" };
@@ -619,20 +741,27 @@ function writeDeclaration(descriptors) {
   if (previous === next) return { ok: true, changed: false, path: manifestPath };
   manifest.contributes = manifest.contributes || {};
   manifest.contributes.providers = descriptors;
-  const temporary = manifestPath + ".tmp";
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-    fs.renameSync(temporary, manifestPath);
-  } catch (error) {
+  const payload = JSON.stringify(manifest, null, 2) + "\n";
+  let lastError = null;
+  for (let attempt = 0; attempt < DECLARATION_WRITE_ATTEMPTS; attempt += 1) {
+    const temporary = temporaryManifestPath(manifestPath);
     try {
-      fs.rmSync(temporary, { force: true });
-    } catch {
-      /* nothing to clean up */
+      fs.writeFileSync(temporary, payload, "utf8");
+      fs.renameSync(temporary, manifestPath);
+      pendingHostReload = true;
+      return { ok: true, changed: true, path: manifestPath };
+    } catch (error) {
+      lastError = error;
+      try {
+        fs.rmSync(temporary, { force: true });
+      } catch {
+        /* nothing to clean up */
+      }
+      if (!isTransientWriteError(error) || attempt === DECLARATION_WRITE_ATTEMPTS - 1) break;
+      sleepSync(DECLARATION_RETRY_MS);
     }
-    return { ok: false, error: "manifest.json could not be written: " + messageOf(error) };
   }
-  pendingHostReload = true;
-  return { ok: true, changed: true, path: manifestPath };
+  return { ok: false, error: "manifest.json could not be written: " + messageOf(lastError) };
 }
 
 /** Result of the last declaration write, for the panel footer. */
@@ -681,6 +810,64 @@ function syncDeclaration() {
 // ------------------------------------------------------------------ runtime
 
 /**
+ * True when a listen failed because something else holds the port.
+ *
+ * Node reports it as `EADDRINUSE` on every platform, including Windows, where
+ * the port is rebindable the instant the reserving socket closes.
+ */
+function isAddressInUse(error) {
+  return error !== null && typeof error === "object" && error.code === "EADDRINUSE";
+}
+
+/** One gateway's shim options, for a given listen port. */
+function shimOptionsFor(region, runtime, port) {
+  return {
+    pool: core.pool,
+    client: core.client,
+    catalog: runtime.catalog,
+    region,
+    port,
+    // The shim accepts exactly one credential: the persistent token the host is
+    // configured to send. The file is created at load, re-read per request, and
+    // never deleted here.
+    tokenPath: hostTokenPath(),
+    logger: {
+      info: (message) => log("info", "[" + region + "] " + message),
+      warn: (message) => log("warn", "[" + region + "] " + message),
+      error: (message) => log("error", "[" + region + "] " + message),
+    },
+  };
+}
+
+/**
+ * Bind one gateway's endpoint, surviving a lost port race.
+ *
+ * `reservePort` binds a probe socket and closes it; the shim then binds the same
+ * port. Anything on this machine can take the port in that gap - on Windows a
+ * released port is immediately available - and the shim reports it by rejecting
+ * `ready` with EADDRINUSE. That used to reject `onLoad` as well, which killed
+ * the whole plugin: both gateways, not just the one that lost the race. So the
+ * retry lives here: once, on an ephemeral port, with `portFallback` recorded so
+ * the panel and the doctor can say why the address moved.
+ */
+async function bindShim(region, runtime, port) {
+  try {
+    const shim = createWorkBuddyShim(shimOptionsFor(region, runtime, port));
+    await shim.ready;
+    return shim;
+  } catch (error) {
+    // A failed bind to port 0 is not a race; nothing can be gained by retrying.
+    if (!isAddressInUse(error) || port === 0) throw error;
+    log("warn", "[" + region + "] port " + port + " was taken between the reservation and the bind; " +
+      "serving this session on an ephemeral port");
+    runtime.portFallback = true;
+    const shim = createWorkBuddyShim(shimOptionsFor(region, runtime, 0));
+    await shim.ready;
+    return shim;
+  }
+}
+
+/**
  * Create one gateway's runtime: its own catalog and its own loopback endpoint.
  *
  * Each gateway is scoped to its own account slice of the pool, so a CN request
@@ -719,22 +906,7 @@ async function createRuntime(region) {
     log("warn", "[" + region + "] preferred port " + preferred + " is held by another process; " +
       "serving this session on an ephemeral port");
   }
-  runtime.shim = createWorkBuddyShim({
-    pool: core.pool,
-    client: core.client,
-    catalog: runtime.catalog,
-    region,
-    port: bound,
-    // The shim accepts this run's secret and the persistent token the host is
-    // configured to send; the file is created at load and never deleted here.
-    tokenPath: hostTokenPath(),
-    logger: {
-      info: (message) => log("info", "[" + region + "] " + message),
-      warn: (message) => log("warn", "[" + region + "] " + message),
-      error: (message) => log("error", "[" + region + "] " + message),
-    },
-  });
-  await runtime.shim.ready;
+  runtime.shim = await bindShim(region, runtime, bound);
   runtime.baseUrl = runtime.shim.baseUrl() + "/v1";
   return runtime;
 }
@@ -1283,13 +1455,39 @@ function addressDrift() {
 }
 
 /**
+ * What deleting or replacing the token file does NOT fix, per errno.
+ *
+ * A locked (`EBUSY`/`EPERM`) or denied (`EACCES`) file is not solved by
+ * deleting it - the delete fails the same way - and a directory sitting in its
+ * place (`EISDIR`) needs the directory gone first. Naming the errno is the only
+ * clue the operator gets, so it is kept in the text rather than smoothed into
+ * "unreadable".
+ */
+function unreadableAdvice(code) {
+  switch (code) {
+    case "EBUSY":
+    case "EPERM":
+    case "EACCES":
+      return "close whatever is holding it (a second PI-Desktop instance, a backup tool or an antivirus scanner); a delete " +
+        "fails with the same " + code + ", so the lock has to be gone first";
+    case "EISDIR":
+      return "a directory is using that name; remove it so the token file can be created";
+    default:
+      return "check that the file is readable by this user";
+  }
+}
+
+/**
  * The detail for the one row that connects the host at all.
  *
  * `apiKeyOf` names the provider this plugin actually published, not a fixed
  * gateway: only a published provider has a row in the host's model list, and
  * only a row has an API-key field to paste into. The failure states are kept
- * apart because the fix differs - an absent file is minted at the next load,
- * while a file that holds nothing usable has to be replaced.
+ * apart because the fix differs - an absent file is minted automatically at the
+ * next load, a whitespace-only one is NOT rewritten (that would silently
+ * replace a credential the operator may have blanked on purpose) and has to be
+ * deleted first, and an unreadable one needs the obstacle named in
+ * `unreadableAdvice` rather than a delete that would fail the same way.
  */
 function hostCredentialDetail(credential) {
   if (credential.path === "") {
@@ -1298,17 +1496,29 @@ function hostCredentialDetail(credential) {
   }
   const where = "the API key of " + credential.apiKeyOf +
     " (PI-Desktop: Settings > Models > that provider > API key)";
+  const disabledNote = credential.enabled === false
+    ? "; this plugin is disabled, so nothing is listening on that endpoint until you enable it"
+    : "";
   if (credential.present === true) {
     return "the host must send the contents of " + credential.path + " as " + where +
-      "; until it is pasted there the host sends no credential and every request gets a bare 401";
+      "; until it is pasted there the host sends no credential and every request gets a bare 401" + disabledNote;
   }
   if (credential.state === "missing") {
     return credential.path + " does not exist yet, so the host has no credential to send and every request gets a bare " +
-      "401 - it is minted at the next load: turn this plugin off and on again, then paste its contents as " + where;
+      "401 - a fresh token is minted at the next load: turn this plugin off and on again, then paste its contents as " +
+      where + disabledNote;
   }
-  return credential.path + " exists but holds no usable token (it is empty, whitespace-only or unreadable), so the shim " +
-    "refuses every request with a bare 401 - delete that file, turn this plugin off and on again so a fresh token is " +
-    "minted, then paste its contents as " + where;
+  const code = typeof credential.error === "string" ? credential.error : "";
+  if (code !== "" && code !== "ENOENT") {
+    // Keep the errno: "cannot be read" alone sends the operator to a delete that
+    // fails identically, which is exactly the loop this row has to break.
+    return credential.path + " cannot be read (" + code + "), so the shim has no token to match and answers every " +
+      "request with a bare 401 - " + unreadableAdvice(code) + ", then turn this plugin off and on again and paste the " +
+      "file's contents as " + where + disabledNote;
+  }
+  return credential.path + " exists but holds no usable token (it is empty or whitespace-only), so the shim has no " +
+    "expectation to match and answers every request with a bare 401 - delete that file, then turn this plugin off " +
+    "and on again: a fresh token is minted at the next load, and its contents go in " + where + disabledNote;
 }
 
 /** A readable report of everything that has to hold for a chat to reach upstream. */
@@ -1602,6 +1812,23 @@ async function onPanelInvoke(channel, payload) {
     case "xd.doctor":
       return await doctor();
 
+    /**
+     * Replace the host token.
+     *
+     * This is the revoke path as well as the rotate path: the shim re-reads the
+     * file on every request, so the previous value stops working immediately
+     * instead of at the next restart. The answer carries the path and the field,
+     * never the new token - the operator copies it out of the file.
+     */
+    case "xd.rotateHostToken": {
+      const rotated = rotateHostToken();
+      if (rotated.ok !== true) throw panelError(String(rotated.error), "ROTATE_FAILED");
+      return {
+        ...(await statusDocument({ allowNetwork: false })),
+        rotated: { ok: true, path: rotated.path, apiKeyOf: rotated.apiKeyOf },
+      };
+    }
+
     case "xd.status":
       return await statusDocument({ allowNetwork: false });
 
@@ -1656,6 +1883,20 @@ async function registerCommands() {
     }
     await pi.ui.showToast("pi-desktop-workbuddy - checked in " + claimed + " account(s)", "info");
   });
+  // The remedy for a leaked token, reachable without editing files: replace it,
+  // then paste the new contents into the provider's API key.
+  await register(COMMAND_ROTATE, "pi-desktop-workbuddy: Rotate Host Token", ["workbuddy", "token", "rotate", "令牌"], async () => {
+    const rotated = rotateHostToken();
+    if (rotated.ok !== true) {
+      await pi.ui.showToast("pi-desktop-workbuddy - " + String(rotated.error), "warn");
+      return;
+    }
+    await pi.ui.showToast(
+      "pi-desktop-workbuddy - new host token written to " + rotated.path + "; paste its contents into the API key of " +
+        rotated.apiKeyOf + " (the old key stopped working)",
+      "info",
+    );
+  });
 }
 
 /**
@@ -1675,7 +1916,15 @@ async function publishDeclarationEarly() {
   applySettingsToCore();
   await core.pool.scan();
   for (const region of REGIONS) {
-    if (!runtimes.has(region)) runtimes.set(region, await createRuntime(region));
+    if (runtimes.has(region)) continue;
+    try {
+      runtimes.set(region, await createRuntime(region));
+    } catch (error) {
+      // A gateway that cannot bind must not abort the load. Before this guard
+      // one lost port race rejected onLoad, which took BOTH gateways down - the
+      // healthy region included - and left the plugin dead until a restart.
+      log("warn", "[" + region + "] could not start during load: " + messageOf(error));
+    }
   }
   for (const runtime of runtimes.values()) {
     try {
@@ -1699,7 +1948,14 @@ async function onServiceStart() {
   applySettingsToCore();
   // Rebuilds anything a previous stop took down, so start always ends with a
   // listening socket behind the address the declaration publishes.
-  for (const region of REGIONS) await ensureRuntime(region);
+  for (const region of REGIONS) {
+    try {
+      await ensureRuntime(region);
+    } catch (error) {
+      // One gateway failing to bind must not stop the other one from serving.
+      log("warn", "[" + region + "] could not start: " + messageOf(error));
+    }
+  }
   for (const runtime of runtimes.values()) {
     try {
       // Skipped when onLoad already seeded a fresh roster moments ago; the
@@ -1734,10 +1990,20 @@ async function onLoad() {
     log("warn", "no plugin data path: " + messageOf(error));
   }
   adoptPreviousDataDir();
-  // The host's credential, minted once and reused from then on. It is created
-  // here - not only inside the shim - so the file exists even while the plugin
-  // is disabled, which is when the operator is reading the panel to set things
-  // up. Only the path is logged: the value itself never goes to a log line.
+  // A crashed or overlapping run can leave a temporary manifest behind; clear
+  // the ones this plugin's own naming produced before anything reads the
+  // package again.
+  const swept = sweepStaleDeclarationTemps();
+  if (swept > 0) log("info", "removed " + swept + " stale temporary manifest file(s)");
+  // The host's credential, minted here only when the file is absent and reused
+  // from then on. It is created here - not only inside the shim - so the file
+  // exists even while the plugin is disabled, which is when the operator is
+  // reading the panel to set things up. A file that exists but holds nothing
+  // usable is NOT rewritten (that would silently unhook the provider): the
+  // panel and the connection check report it and name the fix.
+  // `hostTokenInfo().enabled` reports that nothing is listening while the plugin
+  // is disabled, so the panel cannot present a credential for a dead endpoint as
+  // if it were live. Only the path is logged: the value never goes to a log line.
   const hostToken = ensureHostToken(hostTokenPath());
   if (hostToken === "") {
     log("warn", "no persistent shim token: the host will have no credential to send and will get a bare 401");
@@ -1799,6 +2065,7 @@ async function onUnload() {
     await pi.commands.unregister(COMMAND_RESET);
     await pi.commands.unregister(COMMAND_DOCTOR);
     await pi.commands.unregister(COMMAND_CHECKIN);
+    await pi.commands.unregister(COMMAND_ROTATE);
   } catch (error) {
     log("warn", "unregistering commands failed: " + messageOf(error));
   }
@@ -1812,6 +2079,9 @@ module.exports = {
   descriptorFor,
   declarationModels,
   writeDeclaration,
+  // Exported so the port-race test can drive the bind without a whole onLoad.
+  bindShim,
+  isAddressInUse,
   reservePort,
   preferredPort,
   addressDrift,
@@ -1832,6 +2102,10 @@ module.exports = {
   shimInfo,
   hostTokenPath,
   hostTokenInfo,
+  rotateHostToken,
+  hostCredentialDetail,
+  unreadableAdvice,
+  sweepStaleDeclarationTemps,
   // Exported for the tests that pin the token report and the refresh guard.
   apiKeyProviderName,
   startRefreshTimer,

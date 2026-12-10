@@ -24,15 +24,15 @@
     "en": {
       "name": "pi-desktop-workbuddy",
       "description": "Merge every account you have signed in to in the WorkBuddy desktop app into one model pool: each sign-in becomes a pool member automatically, and when an account is rate-limited (HTTP 429) the request moves to the next available one. The domestic and international editions are separate groups and can be used at the same time.",
-      "safetyNotes": "Read-only discovery: it reuses the WorkBuddy desktop app's own saved sign-ins and never starts a separate login. It reads only the app's auth files under the local app-data folder, keeps no credential copies of its own, and sends tokens nowhere except to Tencent's own WorkBuddy/CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin itself runs and that attaches the token upstream. No telemetry and no third-party server."
+      "safetyNotes": "Read-only discovery: it reuses the WorkBuddy desktop app's own saved sign-ins and never starts a separate login. It reads only the app's auth files under the local app-data folder, keeps no copies of those credentials, and sends tokens nowhere except to Tencent's own WorkBuddy/CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin itself runs and that accepts exactly one credential: a persistent token in the plugin's own data directory which the user pastes once into this provider's API key. On Windows that file's confidentiality is the ACL of the plugin's data directory (POSIX mode 0600 exists only where the platform implements it). No telemetry and no third-party server."
     },
     "zh-CN": {
       "name": "WorkBuddy 多账号池",
       "description": "自动发现本机已登录的所有 WorkBuddy / WorkBuddy AI 桌面客户端账号并组成国内/国际双线路模型池，遇到 429 限流时自动切换下一个可用账号。",
-      "safetyNotes": "仅以只读方式复用本机 WorkBuddy 桌面端已保存登录状态，不单独保存明文凭据副本，仅在 127.0.0.1 固定本地端口提供兼容代理并将请求转发至腾讯 WorkBuddy / CodeBuddy 官方接口。"
+      "safetyNotes": "仅以只读方式复用本机 WorkBuddy 桌面端已保存登录状态，不复制这些上游凭据，并仅在 127.0.0.1 固定本地端口提供兼容代理，把请求转发至腾讯 WorkBuddy / CodeBuddy 官方接口。该回环端点只接受一枚凭据：插件自己数据目录里的持久令牌（用户在 provider 的 API key 字段粘贴一次即可）；Windows 上该文件的保密性等同于插件数据目录自身的 ACL（POSIX 的 0600 仅在支持它的平台生效）。无遥测、无第三方服务器。"
     }
   },
-  "safetyNotes": "Read-only discovery of the WorkBuddy desktop app's own saved sign-ins (local app-data only; no copies of its tokens are kept). Upstream traffic goes only to Tencent WorkBuddy / CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin runs and that accepts exactly two credentials, both compared in constant time: this run's per-process secret, and a persistent token kept with mode 0600 in this plugin's own data directory (shim-token.txt) whose contents the user pastes once into this provider's API key so the host can authenticate. A missing, empty, forged, truncated or previous-run bearer is still refused with a bare 401, and neither token appears in a response body or a log; /healthz answers liveness only. No telemetry, no third-party server.",
+  "safetyNotes": "Read-only discovery of the WorkBuddy desktop app's own saved sign-ins (local app-data only; no copies of its tokens are kept). Upstream traffic goes only to Tencent WorkBuddy / CodeBuddy endpoints. Chat requests are served from a loopback-only endpoint (127.0.0.1, fixed high port) that the plugin runs and that accepts exactly ONE credential, compared in constant time: a persistent token in this plugin's own data directory (shim-token.txt) whose contents the user pastes once into this provider's API key so the host can authenticate. That same token authenticates BOTH gateways (domestic and international), so it cannot be scoped to a single edition; the \"Rotate Host Token\" command replaces it and invalidates the previous value on the next request. Privacy of that file: it is created with mode 0600 where POSIX modes exist; on Windows NTFS ignores them, so its confidentiality is exactly the ACL of the plugin's data directory and any process running as the same user can read it. A missing, empty, forged, truncated or previous-value bearer is refused with a bare 401, and the token never appears in a response body or a log; /healthz answers liveness only. No telemetry, no third-party server.",
   "ui": {
     "panel": "renderer/index.html",
     "title": {
@@ -90,6 +90,16 @@
         "keywords": [
           "workbuddy",
           "doctor"
+        ]
+      },
+      {
+        "id": "xdpool.rotateToken",
+        "title": "pi-desktop-workbuddy: Rotate Host Token",
+        "category": "Productivity",
+        "keywords": [
+          "workbuddy",
+          "token",
+          "rotate"
         ]
       }
     ],

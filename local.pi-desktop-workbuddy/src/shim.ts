@@ -15,7 +15,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { dirname } from 'node:path'
 import { Readable } from 'node:stream'
@@ -34,15 +34,17 @@ export interface WorkBuddyShim {
   baseUrl(): string
   /** The bound loopback port; 0 until `ready` resolves. */
   port(): number
-  /** This run's secret. It does not survive the process and the host never sees it. */
-  token(): string
   /**
-   * The persistent token the host is configured to send.
+   * The one credential this endpoint accepts: the persistent token the host is
+   * configured to send.
    *
    * PI-Desktop declares this provider with an API-key `authKind`, so the key the
    * operator pasted into the provider row arrives as `Authorization: Bearer`.
-   * That key has to outlive the process, so it is the contents of `tokenPath()`
-   * rather than something minted per run. Empty when no file could be used.
+   * That key has to outlive the process, so it is the contents of `tokenPath()`.
+   * The file is re-read on every authenticated request (a bounded 256-byte
+   * read), so a rotated or freshly minted token takes effect immediately and
+   * what this returns is exactly what the last request was checked against.
+   * Empty when no file could be used - and then every request is refused.
    */
   hostToken(): string
   /** Absolute path of the file holding the persistent token; '' when there is none. */
@@ -74,16 +76,36 @@ export interface WorkBuddyShimOptions {
   /**
    * File holding the persistent token the host is configured to send.
    *
-   * The host cannot know this run's secret, so the plugin also accepts a token
-   * that survives restarts: this file, created on first use with mode 0600 and
-   * reused forever after. `ensureHostToken` mints and reads it; nothing here
-   * ever deletes it, because it is the host's credential, not this process's.
-   * Absent means "no persistent token", which is what the strict-auth tests want.
+   * The host cannot know a value minted inside a process it starts afterwards,
+   * so the only credential it can present is this file's contents: a token that
+   * survives restarts, reused forever after (`ensureHostToken` mints it on first
+   * use, and only when the file is absent - a file that exists but holds nothing
+   * usable is reported as unusable instead of being silently rewritten). Nothing
+   * here ever deletes it, because it is the host's credential; the operator can
+   * replace it on purpose with the plugin's "rotate host token" action (or by
+   * deleting the file), which works because it is re-read on every request.
+   *
+   * Windows note: `mode 0600` is a POSIX control. NTFS maps it onto the
+   * read-only bit only, so on the platform this plugin targets the token's
+   * privacy is exactly the ACL of the directory holding it - see the manifest's
+   * `safetyNotes` and the README. This is stated rather than pretended.
+   *
+   * Absent means "no persistent token", which is what the strict-auth tests
+   * want: with no file, nothing authenticates.
    */
   tokenPath?: string
 }
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
+/**
+ * How much of the token file one read takes.
+ *
+ * The credential is 32 random bytes as hex (64 characters) plus a trailing
+ * newline, so anything beyond this is not a token. A bounded read means a
+ * replaced file (a huge or wrong file) cannot make one request expensive, and
+ * reading on every request is affordable enough that no cache can go stale.
+ */
+const HOST_TOKEN_BYTES = 256
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
 /** HTTP status each upstream failure class surfaces as. */
@@ -150,6 +172,30 @@ function writeUnauthorized(res: ServerResponse): void {
   res.end()
 }
 
+/**
+ * 413 for a request body over `REQUEST_BODY_LIMIT`.
+ *
+ * The status is 413, not the 500 the generic catch used to produce: "your body
+ * is too large" is something the caller can act on, and it must not leak the
+ * internal error text. `Connection: close` lets the remaining upload be
+ * discarded without tearing the socket down before the answer arrives.
+ */
+function writeTooLarge(res: ServerResponse): void {
+  const payload = JSON.stringify({
+    error: {
+      message: `request body must not exceed ${REQUEST_BODY_LIMIT} bytes`,
+      type: 'payload_too_large',
+      code: 'payload_too_large',
+    },
+  })
+  res.writeHead(413, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    Connection: 'close',
+  })
+  res.end(payload)
+}
+
 
 /** True when an upstream failure body means the request overran the model's
  *  context window (OpenAI `context_length_exceeded`, WorkBuddy code 11115 /
@@ -162,45 +208,139 @@ function isContextTooLong(body: string): boolean {
   return false
 }
 
+/**
+ * Buffer one request body, refusing anything over `REQUEST_BODY_LIMIT`.
+ *
+ * The connection is not torn down here: an oversized body is the caller's
+ * business (it answers 413), and destroying the socket first means the answer
+ * never arrives. The request is paused instead, so no more of an oversized body
+ * is read while the 413 is written.
+ */
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
+    let settled = false
+    const fail = (error: Error): void => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       size += chunk.length
       if (size > REQUEST_BODY_LIMIT) {
-        reject(new Error('request body too large'))
-        req.destroy()
+        const error = new Error('request body too large') as Error & { code?: string }
+        error.code = 'ERR_BODY_TOO_LARGE'
+        fail(error)
+        req.pause()
         return
       }
       chunks.push(chunk)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', reject)
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks))
+    })
+    req.on('error', fail)
   })
 }
 
 /**
- * Read the persistent host token, minting it on first use.
+ * Read one chat body, answering 413 itself when the body is over the cap.
  *
- * The host cannot learn a per-process secret: it declares this provider before
- * the plugin process exists. The credential it sends therefore has to be a value
- * the operator can paste into the provider row, which means it has to survive a
- * restart - so it lives in a 0600 file rather than in memory.
+ * The declared `Content-Length` is checked before a single byte is read, so an
+ * oversized upload is refused immediately instead of being buffered up to the
+ * limit first. Resolves `undefined` when the 413 was already sent.
+ */
+async function readChatBody(req: IncomingMessage, res: ServerResponse): Promise<string | undefined> {
+  const declared = Number(req.headers['content-length'])
+  if (Number.isFinite(declared) && declared > REQUEST_BODY_LIMIT) {
+    writeTooLarge(res)
+    return undefined
+  }
+  try {
+    return (await readBody(req)).toString('utf8')
+  } catch (error: unknown) {
+    // A chunked body can only be measured as it arrives; that is still a 413,
+    // not the 500 the generic catch would have reported.
+    if ((error as { code?: string }).code !== 'ERR_BODY_TOO_LARGE') throw error
+    writeTooLarge(res)
+    return undefined
+  }
+}
+
+/**
+ * Read the token file, bounded to `HOST_TOKEN_BYTES`, and trim it.
+ *
+ * Returns '' for a missing, empty, unreadable or non-file path. That is the
+ * fail-closed answer: no value means `secretMatches` refuses everything.
+ */
+function readHostTokenFile(file: string): string {
+  if (file === '') return ''
+  let fd: number | undefined
+  try {
+    fd = openSync(file, 'r')
+    const buffer = Buffer.alloc(HOST_TOKEN_BYTES)
+    const read = readSync(fd, buffer, 0, HOST_TOKEN_BYTES, 0)
+    return buffer.toString('utf8', 0, read).trim()
+  } catch {
+    return ''
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* the read already failed or succeeded; nothing to release */
+      }
+    }
+  }
+}
+
+/**
+ * Read the persistent host token, minting one ONLY when the file is absent.
+ *
+ * The host cannot learn a value minted inside a process it starts afterwards:
+ * it declares this provider before the plugin process exists. The credential it
+ * sends therefore has to be a value the operator can paste into the provider
+ * row, which means it has to survive a restart - so it lives in a file.
+ *
+ * Called on EVERY authenticated request, not once per process: reading it at
+ * construction time meant a file that was empty, whitespace-only or
+ * half-written at that moment bricked the whole run (the shim cached "", which
+ * `secretMatches` refuses forever, while the panel re-read the file and
+ * reported the opposite). Reading per request also makes a rotation - and a
+ * file that only finished being written after the process started - take effect
+ * on the next request instead of the next run.
+ *
+ * An existing file whose content trims to '' is NOT re-minted here. Rewriting
+ * it would silently replace a credential the operator may have blanked on
+ * purpose, and the value minted could never be the one the host already holds,
+ * so every request would still be refused - only now with a file that looks
+ * healthy. This stays fail-closed instead, and `hostTokenInfo` in main.js
+ * reports the file as unusable with the action that fixes it (delete the file,
+ * then turn the plugin off and on: the next load mints a fresh one).
  *
  * Creation uses `wx`, so two processes racing at load converge on whichever file
- * won instead of overwriting each other's credential. Any failure returns ''
- * (no persistent token): the shim then accepts only this run's secret, which is
- * the strict behaviour, never "accept anything".
+ * won - the loser reads and uses the winner's value rather than overwriting it.
+ * Any failure returns '' (no persistent token), which refuses callers - never
+ * "accept anything".
  *
- * Nothing in this plugin deletes the file - not `close()`, not `onUnload`: it is
- * the host's credential, and re-minting it would silently unhook the provider.
+ * Nothing in this plugin deletes the file: it is the host's credential, and
+ * re-minting it silently would unhook the provider. Replacing it is an explicit
+ * operator action (`rotateHostToken` in main.js, or deleting the file).
  */
 export function ensureHostToken(file: string | undefined): string {
   if (file === undefined || file === '') return ''
   try {
     mkdirSync(dirname(file), { recursive: true })
-    if (existsSync(file)) return readFileSync(file, 'utf8').trim()
+    const existing = readHostTokenFile(file)
+    if (existing !== '') return existing
+    // Present but unusable (empty, whitespace-only, a partial write, a
+    // directory, or unreadable): report it, never repair it behind the
+    // operator's back.
+    if (existsSync(file)) return ''
     const minted = randomBytes(32).toString('hex')
     // A process with no entropy source must not manufacture an empty credential.
     if (minted === '') return ''
@@ -208,9 +348,9 @@ export function ensureHostToken(file: string | undefined): string {
       writeFileSync(file, minted, { mode: 0o600, flag: 'wx' })
       return minted
     } catch (error: unknown) {
-      // Lost the race: the winner's token is the credential.
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      return readFileSync(file, 'utf8').trim()
+      // Lost the creation race; adopt the other process's token, do not clobber.
+      return readHostTokenFile(file)
     }
   } catch {
     return ''
@@ -223,15 +363,24 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
   const logger = options.logger
   const maxAttempts = options.maxAttempts ?? 8
 
-  // Per-process secret. It is NOT the host's credential: the host cannot know a
-  // value minted inside a process it starts afterwards. It stays for the
-  // plugin's own probes and for the tests that pin the strict behaviour.
-  const SHARED_SECRET = randomBytes(32).toString('base64url')
   // The credential the host CAN be told: a token that outlives the process, so
   // the operator pastes it into this provider's API-key field once. The
   // declaration uses an API-key `authKind`, which is what makes the host send
   // the header at all - with `none` it strips the credential before sending.
-  const HOST_TOKEN = ensureHostToken(options.tokenPath)
+  //
+  // There is exactly ONE accepted credential, and it is this file. A per-run
+  // secret used to be accepted too, but nothing could ever present it: the host
+  // is told its key before this process exists, and no other client is given
+  // one. An accepted credential nobody can use is pure attack surface, so it is
+  // gone - and with no usable file, nothing authenticates at all.
+
+  /**
+   * The token file's contents, read fresh on every call - the value requests are
+   * checked against, and the value `hostToken()` reports. One source, so the
+   * panel and the live endpoint can never disagree, and a rotation takes effect
+   * on the next request instead of the next run.
+   */
+  const currentHostToken = (): string => ensureHostToken(options.tokenPath)
 
   /**
    * Constant-time comparison of a presented value against one expected value.
@@ -248,19 +397,22 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
   }
 
   /**
-   * True for the two credentials this endpoint accepts, and nothing else.
+   * True for the one credential this endpoint accepts, and nothing else: the
+   * persistent host token, which is the key the operator pasted into the
+   * provider row and which the host therefore sends as `Authorization`.
    *
-   *  - this run's secret, which never leaves the process;
-   *  - the persistent host token, which is the key the operator pasted into the
-   *    provider row, and which the host therefore sends as `Authorization`.
+   * It is re-read here rather than captured at construction, because a token
+   * captured once is wrong the moment the file changes - and a file that was
+   * empty when the process started used to refuse every request forever while
+   * the panel reported it healthy.
    *
-   * Accepting any bearer made the per-run secret dead: every local process that
-   * can reach 127.0.0.1 could POST /v1/chat/completions and have it proxied with
-   * the user's own WorkBuddy token, i.e. spend their quota. The loopback bind
-   * and the Host/Origin guards above are not identity - they only stop a browser
-   * page on this machine from reaching the endpoint - so the credential has to
-   * do the work. A missing header, the host's `pi-desktop-no-auth` sentinel, and
-   * every wrong, truncated or extended token are still refused.
+   * Accepting any bearer made the credential dead: every local process that can
+   * reach 127.0.0.1 could POST /v1/chat/completions and have it proxied with the
+   * user's own WorkBuddy token, i.e. spend their quota. The loopback bind and the
+   * Host/Origin guards above are not identity - they only stop a browser page on
+   * this machine from reaching the endpoint - so the credential has to do the
+   * work. A missing header, the host's `pi-desktop-no-auth` sentinel, and every
+   * wrong, truncated or extended token are still refused.
    */
   function bearerOk(req: IncomingMessage): boolean {
     const header = req.headers.authorization
@@ -268,8 +420,10 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     const match = /^Bearer\s+(.+)$/i.exec(header.trim())
     // No header, a non-bearer scheme, or `Bearer` with an empty value.
     if (match === null) return false
-    const presented = Buffer.from(match[1] as string)
-    return secretMatches(presented, SHARED_SECRET) || secretMatches(presented, HOST_TOKEN)
+    const expected = currentHostToken()
+    // No usable token file: refuse, and do not touch the disk twice for nothing.
+    if (expected === '') return false
+    return secretMatches(Buffer.from(match[1] as string), expected)
   }
 
   const server: Server = createServer((req, res) => {
@@ -370,7 +524,8 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       return
     }
 
-    const raw = (await readBody(req)).toString('utf8')
+    const raw = await readChatBody(req, res)
+    if (raw === undefined) return
     const prepared = client.prepareChatBody(raw)
     const controller = new AbortController()
     req.on('close', () => controller.abort())
@@ -498,8 +653,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     ready,
     baseUrl,
     port,
-    token: () => SHARED_SECRET,
-    hostToken: () => HOST_TOKEN,
+    hostToken: () => currentHostToken(),
     tokenPath: () => options.tokenPath ?? '',
     close: () =>
       new Promise<void>((resolve, reject) => {

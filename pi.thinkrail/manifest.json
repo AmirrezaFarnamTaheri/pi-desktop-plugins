@@ -94,7 +94,7 @@
       },
       {
         "name": "spec_validate",
-        "description": "report the project's durable spec count and check the spec-graph for dangling links, duplicate ids, and parent cycles. The first line is `[thinkrail-state] specs=N`; the plugin's standing-rule extension reads it to decide whether first-time onboarding must run before the project is changed.",
+        "description": "report the project's durable spec count and check the spec-graph for dangling links, duplicate ids, parent cycles, and unreadable or invalid specs. Needs an open workspace. The first line is `[thinkrail-state] specs=N` and the plugin's standing-rule extension reads it to decide whether first-time onboarding must run before the project is changed. A result with no state line (no workspace open, rejected arguments, an error) proves nothing about the graph: continue without onboarding and say the spec graph was not verified.",
         "risk": "low"
       }
     ],

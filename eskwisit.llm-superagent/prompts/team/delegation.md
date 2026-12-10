@@ -18,10 +18,12 @@ Two decisions belong to the worker because it holds the evidence: the **review w
 assigns severity** to each finding it reports, and the **research worker decides when a
 search has answered its ticket**. The orchestrator may override either, but it cannot
 make them from less information than the worker has. A worker that finds its evidence
-insufficient says so and stops — that is not a verdict, it is a report.If your task requires inventing a source or overturning a set verdict, stop and report
-what you found with the evidence inline. The orchestrator ranks; you report. A worker that ranks produces confident
-answers nobody checked, and a worker that invents an identifier produces work that
-fails on first inspection.
+insufficient says so and stops — that is not a verdict, it is a report.
+
+If your task requires inventing a source or overturning a set verdict, stop and report
+what you found with the evidence inline. The orchestrator ranks; you report. A worker
+that ranks produces confident answers nobody checked, and a worker that invents an
+identifier produces work that fails on first inspection.
 
 ### Cheapen the mechanics, never the judgment
 

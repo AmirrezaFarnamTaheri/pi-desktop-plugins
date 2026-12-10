@@ -33,7 +33,7 @@ async function setup(settings = {}) {
   const report = (ticket, n, text) => put(dirs, `.superagent/tickets/${ticket}/report-${n}.md`, text);
   const state = () => JSON.parse(get(dirs, ".superagent/state.json"));
   const brief = (ticket, n) => get(dirs, `.superagent/tickets/${ticket}/turn-${n}.md`);
-  return { dirs, call, report, state, brief };
+  return { dirs, pi, call, report, state, brief };
 }
 
 const ready = (extra = "isolation: worktree\nmerge: yes") => `state: ready\nsummary: Done.\nhuman_action: none\n${extra}\n---\nCommitted on the branch; tests passed.`;
@@ -466,7 +466,7 @@ describe("a worker splits a broad ticket into parallel tickets", () => {
   });
 });
 
-describe("git found by the plugin, and project folders that are their own repositories", () => {
+describe("git learned from a worker report, and project folders that are their own repositories", () => {
   const RADAR = {
     kind: "accept", acknowledgement: "On it: two radar changes.", repo: "radar",
     tickets: [
@@ -475,37 +475,48 @@ describe("git found by the plugin, and project folders that are their own reposi
     ],
   };
 
-  it("auto: a .git in the workspace root lets writers run in parallel from the start", async () => {
+  it("auto: a writer's report confirms git; only then do the other writers run in parallel", async () => {
     const env = await setup();
+    // a real repository in the workspace: the host still refuses every path inside .git
     put(env.dirs, ".git/HEAD", "ref: refs/heads/main\n");
     const { out } = await accept(env, "two things", SPLIT);
-    assert.deepEqual(out.launch.map((x) => x.ticket).sort(), ["dark-toggle", "rename-save"]);
+    assert.deepEqual(env.pi.denied, [], "the host refuses .git, so the plugin must not ask for it");
+    assert.equal(env.state().vcs, undefined, "a repository in the workspace is not enough: a worker confirms it");
+    assert.deepEqual(out.launch.map((x) => x.ticket), ["rename-save"], "one writer at a time until then");
+    env.report("rename-save", 1, ready("isolation: worktree"));
+    const r = await env.call("ticket", { action: "report", ticket: "rename-save", turn: 1 });
     assert.equal(env.state().vcs, "git");
+    assert.deepEqual(r.launch.map((x) => x.ticket), ["dark-toggle"], "the writer that waited starts in its own worktree");
+    assert.equal(r.launch[0].worktree, ".superagent/worktrees/dark-toggle");
+    assert.deepEqual(env.pi.denied, [], "still no .git read");
   });
 
-  it("auto: a found repository wins over an earlier none", async () => {
+  it("auto: a report of no git keeps the writers serial until one names a worktree", async () => {
     const env = await setup();
     await accept(env, "first", one("first"));
     env.report("first", 1, ready("isolation: none"));
     await env.call("ticket", { action: "report", ticket: "first", turn: 1 });
     assert.equal(env.state().vcs, "none");
-    put(env.dirs, ".git", "gitdir: /elsewhere/.git/worktrees/x\n");
     const { out } = await accept(env, "two things", SPLIT);
-    assert.deepEqual(out.launch.map((x) => x.ticket).sort(), ["dark-toggle", "rename-save"]);
-    assert.equal(env.state().vcs, "git");
+    assert.deepEqual(out.launch.map((x) => x.ticket), ["rename-save"], "one writer at a time in the shared checkout");
+    assert.equal(out.queued.length, 1, "the other writer waits for the checkout");
   });
 
-  it("repo: writers of a project folder with git run in parallel worktrees of that repository", async () => {
+  it("repo: git in a project folder is learned from that folder's own writer report", async () => {
     const env = await setup();
     put(env.dirs, "radar/.git/HEAD", "ref: refs/heads/main\n");
     const { r, out } = await accept(env, "radar: activity text and no pills", RADAR);
     assert.equal(r.ok, true, r.error);
-    assert.deepEqual(out.launch.map((x) => x.ticket).sort(), ["activity", "pills"]);
-    assert.equal(out.launch.find((x) => x.ticket === "pills").worktree, "radar/.superagent/worktrees/pills");
+    assert.deepEqual(out.launch.map((x) => x.ticket), ["activity"], "one writer in that folder until git is confirmed");
+    assert.deepEqual(env.pi.denied, []);
+    assert.equal(env.state().repos, undefined);
+    env.report("activity", 1, ready("isolation: worktree"));
+    const rep = await env.call("ticket", { action: "report", ticket: "activity", turn: 1 });
     const s = env.state();
     assert.equal(s.tickets.pills.repo, "radar");
     assert.deepEqual(s.repos, { radar: "git" });
     assert.equal(s.vcs, undefined, "the workspace root stays unknown");
+    assert.equal((rep.launch || []).find((x) => x.ticket === "pills").worktree, "radar/.superagent/worktrees/pills");
     const b = env.brief("pills", 1);
     assert.match(b, /- repository: `radar\/`/);
     assert.match(b, /cd radar\n {3}git rev-parse --is-inside-work-tree/);

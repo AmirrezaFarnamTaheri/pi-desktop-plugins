@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.pi-matt-workflow",
   "name": "PI Matt Workflow",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Puts the Matt Pocock engineering skills into PI-Desktop: plan, implement, test, review. No memory, diagrams or MCP.",
   "i18n": {
     "en": {
@@ -46,19 +46,28 @@
       "skills/upstream/productivity/teach/teach.md",
       "skills/upstream/productivity/to-questionnaire/to-questionnaire.md",
       "skills/upstream/productivity/wait-what/wait-what.md",
-      "skills/upstream/productivity/writing-for-agents/writing-for-agents.md"
+      "skills/upstream/productivity/writing-for-agents/writing-for-agents.md",
+      "skills/upstream/engineering/ask-matt/PHASE-BOUNDARIES.md",
+      "skills/upstream/engineering/codebase-design/DEEPENING.md",
+      "skills/upstream/engineering/codebase-design/DESIGN-IT-TWICE.md",
+      "skills/upstream/engineering/domain-modeling/CONTEXT-FORMAT.md",
+      "skills/upstream/engineering/domain-modeling/ADR-FORMAT.md",
+      "skills/upstream/engineering/prototype/LOGIC.md",
+      "skills/upstream/engineering/prototype/UI.md",
+      "skills/upstream/engineering/tdd/tests.md",
+      "skills/upstream/engineering/tdd/mocking.md",
+      "skills/upstream/engineering/triage/AGENT-BRIEF.md",
+      "skills/upstream/engineering/triage/OUT-OF-SCOPE.md",
+      "skills/upstream/engineering/improve-codebase-architecture/HTML-REPORT.md"
     ]
   },
-  "permissions": [
-    "agent.prompt.inject"
-  ],
   "engines": {
     "piDesktop": ">=0.2.0"
   },
   "categories": [
     "productivity"
   ],
-  "changelog": "1.1.1: the entry skill name became kebab-case (pi-matt-workflow). 1.1.0: added the bilingual marketplace description. 1.0.2: 26 unique skill entries, no SKILL.md.",
+  "changelog": "1.2.0: the 12 linked sibling docs are declared, so their instructions no longer dead-end; the Claude-only disable-model-invocation and argument-hint keys are stripped; the unused agent.prompt.inject permission, the bash templates and the Codex agents/openai.yaml files are gone. 1.1.1: the entry skill name became kebab-case (pi-matt-workflow). 1.1.0: added the bilingual marketplace description. 1.0.2: 26 unique skill entries, no SKILL.md.",
   "safetyNotes": "Injects skill text only. Writes no files, starts no MCP server and registers no tools. The upstream skills come from mattpocock/skills (MIT).",
   "activationEvents": [
     "onStartup"

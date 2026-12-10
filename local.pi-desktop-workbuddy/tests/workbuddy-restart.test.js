@@ -184,3 +184,46 @@ test('a refresh that lands after a stop cannot re-arm the retired interval', asy
     if (live.timer !== null) clearInterval(live.timer);
   }
 });
+
+test('a port taken between the reservation and the bind does not kill the gateway', async () => {
+  // `reservePort` binds a probe socket and closes it; the shim then binds the
+  // same port. Anything on this machine can take the port in that gap - on
+  // Windows a released port is immediately available - and the bind then fails
+  // with EADDRINUSE. Holding the port here reproduces exactly that state.
+  const holder = await new Promise((resolve) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+  const stolen = holder.address().port;
+  const runtime = { region: 'cn', portFallback: false, shim: null, catalog: { visible: () => [], current: () => [] } };
+  let shim;
+  try {
+    shim = await wb.bindShim('cn', runtime, stolen);
+    assert.equal(runtime.portFallback, true, 'the moved address must be recorded, not hidden');
+    assert.notEqual(shim.port(), stolen, 'it cannot be serving on the port it lost');
+    assert.notEqual(shim.port(), 0, 'the gateway has to be listening somewhere');
+    const res = await probe(shim.port());
+    assert.equal(res.status, 200, 'the gateway still serves this session');
+  } finally {
+    if (shim) await shim.close();
+    await releasePorts([holder]);
+  }
+});
+
+test('a free preferred port is bound as-is and is not reported as a fallback', async () => {
+  const reserved = await new Promise((resolve) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+  const port = reserved.address().port;
+  await releasePorts([reserved]);
+  const runtime = { region: 'global', portFallback: false, shim: null, catalog: { visible: () => [], current: () => [] } };
+  let shim;
+  try {
+    shim = await wb.bindShim('global', runtime, port);
+    assert.equal(runtime.portFallback, false, 'a run that got its port has not fallen back');
+    assert.equal(shim.port(), port, 'the reserved port is the one bound');
+  } finally {
+    if (shim) await shim.close();
+  }
+});

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "in.memcode.memory",
   "name": "Memcode Memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "description": "Give PI-Desktop agents explicit tools to save, search, and retrieve the signed-in user's Memcode memories.",
-  "changelog": "Initial release with credential verification, durable memory ingest, semantic search, and grounded retrieval tools.",
+  "changelog": "0.1.1: every tool now returns one {ok, data} envelope (a data array is no longer wrapped differently from a data object); a 401/403 says the credential from a named source was rejected instead of reporting a bare status; a transport failure names the endpoint and the error code; a 2xx write with an empty body is reported as unconfirmed so a retry cannot double-write; the response limit is enforced in bytes and requested as a bounded base64 response, so the host caps the download; the bearer token can no longer be overridden by a caller header; search requests original chunks only when asked (no paging exists, so the largest payload is no longer the default); the settings read is shape-guarded against the desktop's settings view; engines raised to >=0.15.0, the floor of the other plugins using contributes.settings. 0.1.0: Initial release with credential verification, durable memory ingest, semantic search, and grounded retrieval tools.",
   "safetyNotes": "Makes bounded requests only to memory.memcode.in. The Memcode API key is read from the memcodeApiKey plugin setting, which is stored in clear text in the plugin's settings because PI-Desktop has no secret setting type; the MEMCODE_API_KEY environment variable is only a local-development fallback. The key is sent only as a bearer token to memory.memcode.in and is never returned in tool output or errors. Saving memory is persistent and requires PI-Desktop's high-risk tool approval.",
   "i18n": {
     "en": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "memcode_save_memory",
-        "description": "Persist user-approved text to the authenticated user's Memcode long-term memory. Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from MEMCODE_API_KEY.",
+        "description": "Persist user-approved text to the authenticated user's Memcode long-term memory. A 2xx with an empty response body is reported as unconfirmed rather than as a saved memory. Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from MEMCODE_API_KEY.",
         "risk": "high",
         "schema": {
           "type": "object",
@@ -78,7 +78,7 @@
       },
       {
         "name": "memcode_search_memories",
-        "description": "Search the authenticated user's Memcode memories and original stored chunks. Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from MEMCODE_API_KEY.",
+        "description": "Search the authenticated user's Memcode memories. Original stored chunks are only requested when include_original_chunks is true, because they are the largest part of the response. Uses the Memcode API key from this plugin's settings, where it is stored in clear text, or from MEMCODE_API_KEY.",
         "risk": "medium",
         "schema": {
           "type": "object",
@@ -173,6 +173,6 @@
     ]
   },
   "engines": {
-    "piDesktop": ">=0.2.0"
+    "piDesktop": ">=0.15.0"
   }
 }

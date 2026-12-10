@@ -32,9 +32,9 @@ const SPEC_STATUSES = ["draft", "active", "stale", "done", "deprecated"];
 
 const SINGLE_LINK_FIELDS = [FIELDS.parent];
 
-const LIST_LINK_FIELDS = [FIELDS.dependsOn, FIELDS.references, FIELDS.implements];
+const LIST_LINK_FIELDS = [FIELDS.dependsOn, FIELDS.references, FIELDS.implements, FIELDS.covers];
 
-const LIST_FIELDS = [...LIST_LINK_FIELDS, FIELDS.covers, FIELDS.tags];
+const LIST_FIELDS = [...LIST_LINK_FIELDS, FIELDS.tags];
 
 const FIELD_ORDER = [
 	FIELDS.id,
@@ -90,18 +90,64 @@ function splitFrontmatter(content) {
 	return { fmText, body };
 }
 
+/** Ids must stay usable in flow lists and links: no whitespace, no newlines. */
+const SPEC_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
 /**
+ * Why a file that *looks* like a spec could not be read as one.
+ *
+ * `parseFile` returns `frontmatter: null` for both kinds of failure, so without
+ * this the file simply leaves the graph and nothing names it. `null` here means
+ * "this is not a spec-looking file at all", which is not a defect.
  */
+function frontmatterReason(content) {
+	const normalized = content.startsWith(BOM) ? content.slice(1) : content;
+	const lines = normalized.split("\n");
+	let fence = -1;
+	for (let i = 0; i < lines.length && i < 8; i += 1) {
+		const line = (lines[i] ?? "").trim();
+		if (line === "") continue; // a leading blank line before the fence
+		if (line === FENCE) fence = i;
+		break;
+	}
+	if (fence === -1) {
+		return looksLikeSpecHeader(lines)
+			? "the file declares `id` and `type` but has no `---` frontmatter fence"
+			: null;
+	}
+	const closed = lines.slice(fence + 1).some((line) => (line ?? "").trim() === FENCE);
+	if (!closed) return "the `---` frontmatter fence is never closed";
+	if (fence > 0) {
+		return `a blank line before the \`---\` fence puts the frontmatter on line ${fence + 1} instead of line 1`;
+	}
+	return null;
+}
+
+/** A hand-written spec often starts with the fields and no fence at all. */
+function looksLikeSpecHeader(lines) {
+	let id = false;
+	let type = false;
+	for (const line of lines.slice(0, 40)) {
+		const trimmed = (line ?? "").trim();
+		if (/^id\s*:/.test(trimmed)) id = true;
+		if (/^type\s*:/.test(trimmed)) type = true;
+	}
+	return id && type;
+}
+
 function parseFile(content) {
 	const { fmText, body } = splitFrontmatter(content);
-	if (fmText === null) return { frontmatter: null, body };
+	if (fmText === null) return { frontmatter: null, body, reason: frontmatterReason(content) };
 	let loaded;
 	try {
 		loaded = parseYaml(fmText);
-	} catch {
-		return { frontmatter: null, body: content };
+	} catch (error) {
+		const message = String(error?.message ?? error).split("\n")[0].trim();
+		return { frontmatter: null, body: content, reason: `frontmatter is not valid YAML${message ? ` (${message})` : ""}` };
 	}
-	return { frontmatter: toFrontmatter(loaded), body };
+	const frontmatter = toFrontmatter(loaded);
+	if (frontmatter === null) return { frontmatter: null, body: content, reason: "frontmatter is not a YAML map" };
+	return { frontmatter, body };
 }
 
 function scalar(fm, key) {
@@ -219,7 +265,12 @@ function updateFrontmatterText(fileText, edit) {
 	}
 
 	for (const [key, value] of Object.entries(edit.set ?? {})) {
-		if (key === FIELDS.id) return { error: "Cannot rename a spec's id via set." };
+		if (key === FIELDS.id) {
+			return {
+				error:
+					"Cannot rename a spec's id via set: `id` is the file's identity and there is no spec_rename tool. Fix a duplicate or malformed id by editing that one file's frontmatter with the edit tools, then re-run spec_validate.",
+			};
+		}
 		if (LIST_FIELDS.includes(key)) {
 			return { error: `Use addList/removeList to edit the list field "${key}".` };
 		}
@@ -274,6 +325,8 @@ module.exports = {
 	LIST_LINK_FIELDS,
 	LIST_FIELDS,
 	FIELD_ORDER,
+	SPEC_ID_PATTERN,
+	frontmatterReason,
 	parseFile,
 	scalar,
 	list,

@@ -5,8 +5,12 @@
  *
  * PI-Desktop declares this provider with an API-key `authKind`, so the only
  * credential the host can send is the value the operator pasted into the
- * provider's API-key field. That value is `<dataPath>/shim-token.txt`: minted
- * once with mode 0600, reused by every later run, and never deleted on unload.
+ * provider's API-key field, which is `<dataPath>/shim-token.txt`: minted once
+ * (when the file is absent), reused by every later run, and never deleted on
+ * unload. It is created with mode 0600 where POSIX modes exist; on Windows NTFS
+ * maps `mode` onto the read-only bit only, so there the file's privacy is
+ * exactly the ACL of the plugin's data directory - which is what the manifest
+ * and the README say, rather than a guarantee the platform does not provide.
  * These tests pin the parts the strict bearer check depends on, so the endpoint
  * cannot drift back into "the host gets a 401 and there is no way to fix it".
  */
@@ -98,12 +102,13 @@ test('the persistent token authenticates with no per-run secret involved', async
   const realRandomBytes = crypto.randomBytes;
   let shim;
   try {
-    // An empty per-run secret is the strongest form of "not involved": the only
-    // way this request can be accepted is the token read from the file.
+    // No per-run secret may be involved: with no entropy source available at
+    // all, the only way this request can be accepted is the token read from the
+    // file.
     crypto.randomBytes = () => Buffer.alloc(0);
     shim = createWorkBuddyShim({ ...fakes(), port: 0, tokenPath: file });
     await shim.ready;
-    assert.equal(shim.token(), '', 'this run minted no secret');
+    assert.equal(typeof shim.token, 'undefined', 'there is no per-run secret to present');
     assert.equal(shim.hostToken(), minted);
     assert.equal(shim.tokenPath(), file);
 
@@ -153,7 +158,7 @@ test('a wrong, truncated, extended or mis-schemed token still gets a bare 401', 
   }
 });
 
-test('the file is created once with mode 0600 and reused across two loads', async () => {
+test('the file is created once and reused across two loads', async () => {
   const dir = scratchDir();
   const file = path.join(dir, 'shim-token.txt');
   try {
@@ -162,8 +167,14 @@ test('the file is created once with mode 0600 and reused across two loads', asyn
     const stat = fs.statSync(file);
     if (process.platform !== 'win32') {
       // Node on Windows maps `mode` onto the read-only bit only, so the POSIX
-      // permission can only be asserted where the platform implements it.
+      // permission can only be asserted where the platform implements it. On
+      // Windows the privacy claim is the data-directory ACL, nothing more -
+      // asserting 0600 there would be asserting a control NTFS does not have.
       assert.equal(stat.mode & 0o777, 0o600, 'the token file must be private to its owner');
+    } else {
+      // 0600 and 0666 are indistinguishable through `mode` on NTFS, so this
+      // platform gets no permission assertion at all - the docs state it.
+      assert.ok(fs.existsSync(file));
     }
 
     // Second load: same token, same file, no rewrite.
@@ -385,4 +396,51 @@ test('the API-key hint names the provider that was published', () => {
   // Nothing published yet (first load): never name nothing.
   assert.equal(wb.apiKeyProviderName([]), cn);
   assert.equal(wb.hostTokenInfo().apiKeyOf, wb.apiKeyProviderName([]), 'the token report uses the same rule');
+});
+
+test('a whitespace-only file is never rewritten and never re-minted', async () => {
+  const dir = scratchDir();
+  const file = path.join(dir, 'shim-token.txt');
+  const blank = '  \n\t\n';
+  fs.writeFileSync(file, blank, 'utf8');
+  try {
+    // Re-minting on read would replace a credential the operator may have
+    // blanked on purpose, and the minted value could never be the one the host
+    // already holds - so the file is reported, not repaired.
+    assert.equal(ensureHostToken(file), '', 'a blank file is not a credential');
+    assert.equal(fs.readFileSync(file, 'utf8'), blank);
+    assert.equal(ensureHostToken(file), '', 'still no credential');
+    assert.equal(fs.readFileSync(file, 'utf8'), blank, 'the file must survive a second read untouched');
+
+    const started = await startShim({ tokenPath: file });
+    try {
+      assert.equal(started.shim.hostToken(), '');
+      const res = await request(started.port, '/v1/models', { headers: { authorization: 'Bearer ' + 'a'.repeat(64) } });
+      assert.equal(res.status, 401, 'a blank expectation must never authenticate');
+      // Reading the token on every request must not quietly repair it either.
+      assert.equal(fs.readFileSync(file, 'utf8'), blank);
+    } finally {
+      await started.shim.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the manifest and the README state the token file’s real privacy boundary', () => {
+  const root = path.join(__dirname, '..');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  const notes = String(manifest.safetyNotes);
+  // The platform this plugin targets has no POSIX mode: the honest claim is the
+  // data directory's ACL, and a bare "mode 0600" would be a claim NTFS cannot
+  // keep (0o600 and 0o666 are indistinguishable there).
+  assert.match(notes, /ACL/u, 'the Windows privacy boundary must be named');
+  assert.match(notes, /NTFS/u, 'it must say why the POSIX mode does not apply');
+  assert.equal(/mode 0600(?! where)/u.test(notes), false, '0600 must be qualified as POSIX-only');
+  assert.match(notes, /exactly ONE credential/u, 'the file token is the only accepted credential');
+  assert.match(notes, /both gateways/iu, 'one token unlocking both gateways has to be documented');
+
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  assert.match(readme, /ACL/u, 'the README must state the same boundary');
+  assert.equal(readme.includes('两枚凭据'), false, 'the removed per-run secret must not be documented');
 });

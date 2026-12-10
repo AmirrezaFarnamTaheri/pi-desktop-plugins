@@ -1,3 +1,8 @@
+---
+name: deepening
+description: Use when a cluster of shallow modules should be deepened: how to classify its dependencies and test the deepened module across its seam.
+---
+
 # Deepening
 
 How to deepen a cluster of shallow modules safely, given its dependencies. Assumes the vocabulary in [SKILL.md](codebase-design.md): **module**, **interface**, **seam**, **adapter**.

@@ -31,13 +31,37 @@ const { RunManager } = require("./lib/loop.js");
 const confirm = require("./lib/confirm.cjs");
 
 
-/** The two host surfaces storage-state.js needs, resolved per call. */
+/**
+ * The host surfaces storage-state.js needs, resolved per call.
+ *
+ * Identity comes from an allowlisted `Runtime.evaluate`, never from
+ * `Target.getTargetInfo`: `Target.*` is not in the app's CDP allowlist, so that
+ * call always threw PERMISSION_DENIED, `verifiedTarget()` swallowed it, and every
+ * `clear:true` / `keep:true` request returned "This host cannot verify the
+ * browser target" — the 0.5.0 gate could never fire. The page's own origin is
+ * the identity a state is scoped to anyway (an armed state is only ever applied
+ * on that origin, see syncFrom), so nothing weaker is being relied on.
+ */
 const storageDeps = () => ({
   evaluate: cdp.evaluate,
   cdp: (args) => pi.browser.cdp(args),
-  targetId: async () => {
-    const result = await pi.browser.cdp({ method: "Target.getTargetInfo", params: {} });
-    return result?.targetInfo?.targetId || null;
+  /** Allowlisted identity of the attached page: its origin, or null. */
+  pageIdentity: async () => {
+    try {
+      const origin = await cdp.evaluate("location.origin");
+      return typeof origin === "string" && origin && origin !== "null" ? origin : null;
+    } catch {
+      return null;
+    }
+  },
+  /** Armed state is looked up by the origin of the URL being observed. */
+  syncKey: async (href) => {
+    try {
+      const origin = new URL(String(href || "")).origin;
+      return origin && origin !== "null" ? origin : null;
+    } catch {
+      return null;
+    }
   },
 });
 const manager = new RunManager();
@@ -105,6 +129,11 @@ async function doObserve(includeText = true, maxElements = 60) {
     ok: true,
     url: info.url,
     title: info.title,
+    // The freshness key for jev_act: it names THIS observation, so an index the
+    // model saw can be rejected once the page moved on. Without it jev_act
+    // re-observed and resolved the index against that same new observation, so
+    // its "re-checks page freshness" claim could never fail.
+    pageKey: executor.observationKey(info),
     viewport: { w: info.w, h: info.h },
     scroll: info.scroll ?? null,
     elementCount: elements.length,
@@ -124,10 +153,10 @@ async function doObserve(includeText = true, maxElements = 60) {
 
 /**
  * Resolve a user-facing target ("3", "6:2", "scroll_down", "wait") to a
- * snapshot action. Indexes come from the current observation.
+ * snapshot action. Indexes come from the observation the caller was shown, which
+ * jev_act already validated against the pageKey from jev_observe.
  */
-async function resolveTarget(target) {
-  const info = await executor.observe();
+async function resolveTarget(target, info) {
   const { elements, targets, controls } = policy.actionSpace(info.actions || []);
   if (target === "wait") return { action: controls.WAIT, page: info };
   if (target === "scroll_down") return { action: controls.SCROLL_DOWN, page: info };
@@ -191,9 +220,10 @@ async function onLoad() {
     name: "jev_observe",
     description:
       "Inject the Jev DOM snapshot into the work-panel browser and return the numbered " +
-      "element table (index, role, label, value, operations) plus page text preview. " +
-      "Each call re-observes the current page; element indices are stable while the page " +
-      "does not change. Call after pi.browser.navigate.",
+      "element table (index, role, label, value, operations) plus page text preview and a " +
+      "pageKey. Each call re-observes the current page; element indices are stable while the " +
+      "page does not change. Pass the returned pageKey to jev_act — with it, the action is " +
+      "refused when the page moved on since this observation.",
     risk: "medium",
     schema: {
       type: "object",
@@ -215,21 +245,49 @@ async function onLoad() {
     description:
       "Execute one observed action on the work-panel browser. target is an element index " +
       "from jev_observe (\"3\"), a select option (\"6:2\"), or a control (\"scroll_down\", " +
-      "\"scroll_up\", \"wait\"). For TYPE_TEXT fields pass text; the executor re-checks page " +
-      "freshness and target visibility/occlusion before input. Returns the executed action " +
-      "and the fresh element table.",
+      "\"scroll_up\", \"wait\"). pageKey must be the one jev_observe returned: the call is " +
+      "refused when the page changed since that observation, instead of acting on an index " +
+      "re-resolved from a newer page. For TYPE_TEXT fields pass text; the executor re-checks " +
+      "target visibility/occlusion before input. Returns the executed action and the fresh " +
+      "element table with a new pageKey.",
     risk: "high",
     schema: {
       type: "object",
       properties: {
         target: { type: "string", description: "Element index, select 'N:M', or control id." },
         text: { type: "string", description: "Value to type for editable fields (TYPE_TEXT)." },
+        pageKey: {
+          type: "string",
+          description: "The pageKey returned by the jev_observe whose indices this target comes from.",
+        },
       },
-      required: ["target"],
+      required: ["target", "pageKey"],
     },
     execute: async (args) => {
       if (manager.hasActiveRun()) throw new Error("A jev_run is active; cancel it or wait before acting.");
-      const { action, page } = await resolveTarget(String(args?.target ?? ""));
+      const pageKey = String(args?.pageKey ?? "");
+      if (!pageKey) {
+        throw new Error(
+          "pageKey is required: call jev_observe first and pass the pageKey it returned, so the " +
+            "target index can be tied to the page you actually saw."
+        );
+      }
+      // Observe once, verify the caller's key against THAT observation, then
+      // resolve the index in the same snapshot. Re-observing inside the resolver
+      // and then comparing to it was circular: the check could never fail.
+      const info = await executor.observe();
+      const currentKey = executor.observationKey(info);
+      if (currentKey !== pageKey) {
+        return {
+          ok: false,
+          stale: true,
+          error:
+            "The page changed since that observation, so the index may now point at another " +
+            "element. Nothing was executed: call jev_observe again and use the new pageKey.",
+          pageKey: currentKey,
+        };
+      }
+      const { action, page } = await resolveTarget(String(args?.target ?? ""), info);
       if (action.kind === "fill" && args?.text == null) {
         // No explicit text: use the session model to generate it from context.
         const ctx = policy.fieldContext("", action, page, []);
@@ -247,8 +305,11 @@ async function onLoad() {
     description:
       "Run the full Jev browser-agent loop on the work-panel browser: navigate to url, then " +
       "observe -> Jev decision (TypeSafe) -> execute -> repeat until DONE, BLOCKED, the step " +
-      "budget, or cancel. Returns immediately with a runId; poll with jev_wait. Requires the " +
-      "typesafeKey plugin setting. The work-panel browser must be idle.",
+      "budget, or cancel. The navigate and the first observation happen inside this call, " +
+      "because the host only binds a browser session to an in-flight tool invocation; the " +
+      "work-panel Browser must therefore already have a started page. Returns with a runId " +
+      "(poll with jev_wait) or an explicit instruction when no page is available. Requires " +
+      "the typesafeKey plugin setting. The work-panel browser must be idle.",
     risk: "high",
     schema: {
       type: "object",
@@ -273,10 +334,39 @@ async function onLoad() {
         throw new Error("A run is already active; cancel it first or wait for it to finish.");
       }
       const run = manager.createRun({ url, goal, settings, maxSteps: args?.maxSteps });
+      // Start the page HERE, while this invocation is in flight. The host resolves
+      // the browser target from the in-flight tool call and hands a context to
+      // `pi.browser` only for its own tools, so an untagged navigate from the
+      // service worker either threw UNAVAILABLE or drove whichever tab happened
+      // to be active. The first observation is taken for the same reason and is
+      // reused by the loop as its starting snapshot.
+      let prepared;
+      try {
+        prepared = await manager.prepare(run);
+      } catch (error) {
+        manager.abandon(run, String((error && error.message) || error));
+        // Nothing was queued and no run id is returned: there is no run to wait
+        // for, and the caller has to open a page first.
+        return {
+          ok: false,
+          browserUnavailable: true,
+          error: String((error && error.message) || error),
+          hint: "Open the work-panel Browser (or the Jev pop-out panel), load a page, and call jev_run again.",
+        };
+      }
       manager.enqueue(run);
       // Returns immediately — the runner service executes the loop in the
       // background; poll progress with jev_wait.
-      return { ok: true, runId: run.runId, status: "running" };
+      return {
+        ok: true,
+        runId: run.runId,
+        status: "running",
+        url: run.url,
+        maxSteps: run.maxSteps,
+        session: prepared.session,
+        firstObservation: run.latest,
+        notes: prepared.error ? [`the page did not report ready before the run was queued: ${prepared.error}`] : [],
+      };
     },
   });
 
@@ -312,7 +402,9 @@ async function onLoad() {
 
   await pi.agent.registerTool({
     name: "jev_cancel",
-    description: "Cancel a running jev_run loop. The run is marked canceled and stops at its next checkpoint.",
+    description:
+      "Cancel a running jev_run loop and release the work-panel browser. Returns canceled:false " +
+      "for a run that already finished, and a queued run never touches the page.",
     risk: "medium",
     schema: {
       type: "object",
@@ -323,8 +415,22 @@ async function onLoad() {
     },
     execute: async (args) => {
       const runId = String(args?.runId ?? "");
-      const canceled = manager.cancel(runId);
-      return { ok: true, runId, canceled };
+      // The manager sets the status at cancel time and refuses to report a
+      // terminal run as canceled; this used to answer canceled:true for a run
+      // that had already finished and only flipped a flag for a live one.
+      const result = manager.cancel(runId);
+      return {
+        ok: true,
+        runId,
+        canceled: result.canceled,
+        status: result.status ?? manager.status(runId)?.status ?? null,
+        reason: result.reason,
+        message: result.canceled
+          ? "The run is canceled and stops at its next checkpoint."
+          : result.reason === "terminal"
+            ? "The run already finished; nothing was canceled."
+            : `Unknown runId ${runId}; nothing was canceled.`,
+      };
     },
   });
 
@@ -382,11 +488,22 @@ async function onLoad() {
       // no place to ask "are you sure", so the gate answers instead: the first
       // identical request arms the action, the second one performs it.
       const deps = storageDeps();
-      const targetId = await storage.verifiedTarget(deps);
-      if ((clear || args?.keep === true) && !targetId) {
-        return { ok: false, error: "This host cannot verify the browser target. Clear and automatic reapplication are unavailable." };
+      // Identity is the attached page's origin, read through the allowlisted
+      // Runtime.evaluate (`deps.pageIdentity`). `Target.getTargetInfo` is not in
+      // the app's CDP allowlist, so the old identity was ALWAYS null here and
+      // both clear:true and keep:true could only answer "cannot verify the
+      // browser target" — the 0.5.0 gate was unreachable on the real host.
+      const pageKey = await storage.verifiedTarget(deps);
+      if ((clear || args?.keep === true) && !pageKey) {
+        return {
+          ok: false,
+          error:
+            "Cannot identify the attached page: open a http/https page in the work-panel Browser and retry. " +
+            "clear:true and keep:true need that identity so a destructive or repeated write cannot land on an " +
+            "unknown document.",
+        };
       }
-      const decision = clear ? clearGate.request({ clear: true, state, targetId }) : null;
+      const decision = clear ? clearGate.request({ clear: true, state, targetId: pageKey }) : null;
       if (decision && decision.state !== "confirmed") {
         return {
           ok: true,
@@ -400,18 +517,31 @@ async function onLoad() {
             "before expiresAt to proceed; any other request does not confirm this one.",
         };
       }
-      const result = await storage.importState(state, deps, { clear, targetId });
+      const result = await storage.importState(state, deps, { clear, targetId: pageKey });
       const outcome = decision ? { ...result, confirmed: true } : result;
       // A plain import also disarms anything left over from an earlier one.
       if (args?.keep !== true) {
-        if (targetId) storage.disarm(targetId);
+        if (pageKey) storage.disarm(pageKey);
         return outcome;
       }
       if (!result.ok || result.partial) {
-        if (targetId) storage.disarm(targetId);
+        if (pageKey) storage.disarm(pageKey);
         return { ...outcome, reapply: { armed: false, notes: ["Import was incomplete; automatic reapplication was not armed."] } };
       }
-      return { ...outcome, reapply: storage.arm(state, targetId) };
+      // The re-application key is the page origin, which is also what
+      // storage.syncFrom() derives from the observed URL — a state captured on
+      // another origin can therefore never be re-applied here.
+      const stateOrigin = typeof state?.origin === "string" ? state.origin : null;
+      if (stateOrigin && pageKey && stateOrigin !== pageKey) {
+        return {
+          ...outcome,
+          reapply: {
+            armed: false,
+            notes: [`the state belongs to ${stateOrigin} but the page is ${pageKey}; automatic reapplication was not armed.`],
+          },
+        };
+      }
+      return { ...outcome, reapply: storage.arm(state, pageKey) };
     },
   });
   await pi.agent.registerTool({
@@ -443,7 +573,11 @@ async function onLoad() {
 async function onUnload() {
   storage.disarm();
   clearGate.reset();
-  manager.stopWorker();
+  // Cancel the in-flight run before unregistering: cancelAll() moves its status
+  // and shutdown() waits (bounded) for the loop to notice, so it stops calling
+  // pi.browser.* / pi.bus.publish against an unloaded plugin instead of
+  // continuing to drive the visible browser.
+  await manager.shutdown({ timeoutMs: 2000 });
   for (const tool of ["jev_observe", "jev_act", "jev_run", "jev_wait", "jev_cancel", "storage_export", "storage_import", "page_markdown"]) {
     try {
       await pi.agent.unregisterTool(tool);

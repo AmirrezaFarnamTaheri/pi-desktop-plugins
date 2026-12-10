@@ -1,3 +1,8 @@
+---
+name: mocking
+description: Use when deciding whether to mock: mock at system boundaries only, and design those boundaries so they stay easy to mock.
+---
+
 # When to Mock
 
 Mock at **system boundaries** only:

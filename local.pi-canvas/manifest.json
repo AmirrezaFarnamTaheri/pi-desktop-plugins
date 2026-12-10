@@ -18,6 +18,7 @@
           "additionalProperties": false,
           "properties": {
             "source": {
+              "description": "Canvas TSX/JSX source. The limit is 256000 bytes (256 KB) of UTF-8, not characters.",
               "maxLength": 256000,
               "type": "string"
             },
@@ -47,9 +48,11 @@
             },
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
             "source": {
+              "description": "Canvas TSX/JSX source. The limit is 256000 bytes (256 KB) of UTF-8, not characters.",
               "maxLength": 256000,
               "type": "string"
             },
@@ -77,6 +80,7 @@
           "properties": {
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             }
           },
@@ -122,6 +126,7 @@
           "properties": {
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             },
             "revision": {
@@ -158,6 +163,7 @@
           "properties": {
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             }
           },
@@ -177,6 +183,7 @@
             },
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             }
           },
@@ -200,6 +207,7 @@
             },
             "canvasId": {
               "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "type": "string"
             }
           },

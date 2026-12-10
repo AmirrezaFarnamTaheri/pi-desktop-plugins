@@ -1,18 +1,21 @@
 /**
  * Vision Kit (io.github.muzimu217.vision-kit) — lets an agent actually "see" local images.
  *
- * MVP tool: read_image
- *   - Inputs: action + path (absolute or workspace-relative)
- *   - Validation: the extension allow-list (png/jpg/jpeg/webp/gif) is only a cheap first gate →
- *     existence and size (pi.fs.stat, 10MB cap, aligned with the host's MAX_INLINE_IMAGE_BYTES)
- *   - Format: the MIME type comes from the file's magic bytes (image-meta.probeImage), so a JPEG
- *     file named "*.png" is attached as image/jpeg. The extension is a hint, never the authority.
- *   - Read: pi.fs.readRange in slices of at most 8MiB, because the host refuses a single call
- *     longer than MAX_FS_READ_RANGE_BYTES = 8MiB; an 8-10MB image therefore needs two calls.
- *     Everything goes through the host fs policy API: only paths inside the plugin's workspace
- *     root are readable and the host refuses anything else (there is no consent prompt for
- *     fs.read); this plugin never does raw file IO
- *   - Return: a bare block array ([{type:"text"},{type:"image", mimeType, data(base64)}]), which is
+ * Three tools, ONE inspection path (inspectImage): read_image, image_info and list_images all go
+ * through the same magic-byte probe and the same two host attachment limits, so a file that
+ * image_info describes is exactly a file read_image will attach — and a file read_image refuses
+ * is a file image_info refuses too.
+ *
+ *   - READ: pi.fs.readRange only, in slices of at most 8MiB, because the host refuses a single
+ *     call longer than MAX_FS_READ_RANGE_BYTES = 8MiB; the first 256KiB slice doubles as the
+ *     header probe. The base64 is produced slice by slice and the slices are joined, so the whole
+ *     file is never held twice.
+ *   - FORMAT: the MIME type comes only from the file's magic bytes (image-meta.probeImage); the
+ *     extension is a cheap first gate and is never reported. Unrecognized magic bytes are refused.
+ *   - LIMITS: both host attachment limits are enforced. MAX_INLINE_IMAGE_BYTES (1e7 bytes, not
+ *     10MiB) is the file-size gate, and MAX_INLINE_IMAGE_EDGE_PX (8000px) is checked whenever the
+ *     header yields real dimensions — the host will not inline a bigger image.
+ *   - RETURN: a bare block array ([{type:"text"},{type:"image", mimeType, data(base64)}]), which is
  *     the engine's tool-result content contract (see buildToolResult); text holds only a short
  *     summary, and base64 never enters any text field, so the model context stays clean
  *
@@ -32,34 +35,51 @@ const SUPPORTED_EXTENSIONS = {
   gif: "image/gif",
 };
 
-/** Aligned with MAX_INLINE_IMAGE_BYTES in the host's packages/shared attachment-limits. */
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** The host's MAX_INLINE_IMAGE_BYTES (`const MAX_INLINE_IMAGE_BYTES=1e7`, app.asar @4585672). */
+const MAX_IMAGE_BYTES = 10_000_000;
+
+/** The host's MAX_INLINE_IMAGE_EDGE_PX (`const MAX_INLINE_IMAGE_EDGE_PX=8e3`, same chunk). */
+const MAX_INLINE_IMAGE_EDGE_PX = 8000;
 
 /** The host rejects any fs.readRange call longer than this (MAX_FS_READ_RANGE_BYTES, 8MiB). */
 const MAX_READ_CHUNK_BYTES = 8 * 1024 * 1024;
 
+/**
+ * Read slice size. Slices are cut to a multiple of 3 bytes so that each slice encodes to standalone
+ * base64: joining those encodings is identical to encoding the whole file, which is what lets the
+ * reader skip the extra whole-file copy.
+ */
+const READ_CHUNK_BYTES = MAX_READ_CHUNK_BYTES - (MAX_READ_CHUNK_BYTES % 3);
+
 /** Header probe size: enough for PNG/JPEG/WEBP/GIF magic bytes and dimensions, same as image_info. */
 const PROBE_BYTES = 256 * 1024;
+
+/** A real png/jpeg/webp/gif file is far bigger than this; a bare magic-number prefix is not an image. */
+const MIN_IMAGE_BYTES = 128;
 
 const TOOL_DESCRIPTION =
   "Read ONE local image file and attach it to the conversation as a multimodal image block, so a " +
   "vision-capable model can actually see it (the built-in Read tool is text-only and cannot do " +
   "this). Use it whenever the user references a screenshot, mockup, diagram, photo or any image " +
   "file by path and wants the agent to look at it. Supports png, jpg, jpeg, webp and gif up to " +
-  "10MB. Only files inside the open workspace are readable; paths outside it are refused, so do " +
-  "not retry them. Returns a short text summary plus the attached image — never echo base64 " +
-  "image data into your reply.";
+  "10MB and at most 8000 pixels per edge (the host refuses to inline anything larger). Only files " +
+  "inside the open workspace are readable; paths outside it are refused, so do not retry them. " +
+  "Returns a short text summary plus the attached image — never echo base64 image data into your " +
+  "reply.";
 
 const INFO_DESCRIPTION =
   "Inspect ONE local image's metadata WITHOUT loading it into the conversation: format (by magic " +
   "bytes), pixel dimensions and file size. Use it to check an image before reading it visually " +
-  "(read_image), or to answer size/dimension questions cheaply. Same path rules and supported " +
-  "formats as read_image: only files inside the open workspace are readable.";
+  "(read_image), or to answer size/dimension questions cheaply. Same path rules, same magic-byte " +
+  "check and same size/pixel limits as read_image: a file read_image refuses is refused here too, " +
+  "and the extension is never reported as the format. Only files inside the open workspace are " +
+  "readable.";
 
 const LIST_DESCRIPTION =
   "List image files in the open workspace (png/jpg/jpeg/webp/gif) with sizes, so the agent can " +
   "discover which images exist before reading any. Optionally scope to a workspace-relative " +
-  "directory. Read-only, results capped at 200 entries.";
+  "directory. Read-only, results capped at 200 entries. Reports a host failure instead of " +
+  "pretending the workspace is empty.";
 
 /**
  * The engine's tool-result content contract is a bare array of blocks: the desktop forwards
@@ -86,6 +106,80 @@ function assertAction(args, expected, toolName) {
   );
 }
 
+/** Validate extension and size together; throws an error with guidance. */
+function assertReadableImage(filePath, sizeBytes) {
+  const mimeType = extensionToMime(filePath);
+  if (!mimeType) {
+    throw new Error(
+      `Unsupported image type: ${String(filePath)} — read_image supports ` +
+        Object.keys(SUPPORTED_EXTENSIONS).join(", ") +
+        " only.",
+    );
+  }
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new Error(`File is empty or unreadable: ${filePath}`);
+  }
+  if (sizeBytes > MAX_IMAGE_BYTES) {
+    throw new Error(
+      `Image too large: ${filePath} is ${(sizeBytes / 1e6).toFixed(1)}MB, ` +
+        `limit is ${MAX_IMAGE_BYTES / 1e6}MB. Compress or resize it first.`,
+    );
+  }
+  return mimeType;
+}
+
+/**
+ * The single inspection path shared by read_image and image_info.
+ * Returns the probed header plus everything the tools need; throws with a specific reason when the
+ * file cannot be attached, so both tools agree byte for byte about what is a readable image.
+ */
+async function inspectImage(pi, candidate) {
+  const stat = await pi.fs.stat(candidate);
+  const size = stat ? stat.size : NaN;
+  assertReadableImage(candidate, size);
+
+  const probeLength = Math.max(1, Math.min(size, PROBE_BYTES));
+  const probe = toBytes(await pi.fs.readRange(candidate, 0, probeLength));
+  if (probe.length === 0) throw new Error(`File is empty or unreadable: ${candidate}`);
+
+  const meta = imageMeta.probeImage(probe);
+  if (!meta) {
+    throw new Error(
+      `Not a supported image: ${candidate} — its magic bytes are not png, jpeg, webp or gif ` +
+        "(the extension is a hint, never the format).",
+    );
+  }
+  const hasDimensions = meta.width !== null && meta.height !== null;
+  if (!hasDimensions && size < MIN_IMAGE_BYTES) {
+    throw new Error(
+      `Not a readable image: ${candidate} is only ${size} bytes — a real ${meta.mimeType} file ` +
+        "is larger, so this is truncated or not really an image.",
+    );
+  }
+
+  return {
+    path: candidate,
+    probe,
+    size,
+    mimeType: meta.mimeType,
+    width: hasDimensions ? meta.width : null,
+    height: hasDimensions ? meta.height : null,
+  };
+}
+
+/** The dimensions of a real header, or the explicit "unknown" wording — never "256xnull". */
+function dimensionsText(info) {
+  return info.width !== null && info.height !== null ? `${info.width}x${info.height}` : "unknown dimensions";
+}
+
+/** The host will not inline an image this large, so read_image must not pretend it can. */
+function exceedsInlineEdge(info) {
+  return (
+    (info.width !== null && info.width > MAX_INLINE_IMAGE_EDGE_PX) ||
+    (info.height !== null && info.height > MAX_INLINE_IMAGE_EDGE_PX)
+  );
+}
+
 /** image_info: sniff format, dimensions and size from the header — no decoding, no base64. */
 async function executeImageInfo(args /* , ctx */) {
   assertAction(args, "info", "image_info");
@@ -93,32 +187,24 @@ async function executeImageInfo(args /* , ctx */) {
   if (!pi || !pi.fs) throw new Error("vision-kit: host fs API unavailable");
   const rawPath = args && typeof args.path === "string" ? args.path.trim() : "";
   if (!rawPath) throw new Error("image_info requires a non-empty `path` argument.");
-  const declaredMime = extensionToMime(rawPath);
-  if (!declaredMime) {
+  if (!extensionToMime(rawPath)) {
     throw new Error(
       `Unsupported image type: ${rawPath} — image_info supports ` +
         Object.keys(SUPPORTED_EXTENSIONS).join(", ") + " only.",
     );
   }
-  let workspacePath = null;
-  try {
-    const ws = await pi.workspace.get();
-    workspacePath = ws && ws.path ? ws.path : null;
-  } catch (e) { /* no workspace */ }
-  const candidates = pathCandidates(rawPath, workspacePath);
+  const candidates = pathCandidates(rawPath, await workspacePath(pi));
   let lastError = null;
   for (const candidate of candidates) {
     try {
-      const stat = await pi.fs.stat(candidate);
-      const size = stat ? stat.size : NaN;
-      assertReadableImage(candidate, size);
-      const probeLen = Math.max(1, Math.min(size, PROBE_BYTES));
-      const bytes = toBytes(await pi.fs.readRange(candidate, 0, probeLen));
-      const meta = imageMeta.probeImage(bytes);
-      const dims = meta && meta.width ? `${meta.width}x${meta.height}` : "unknown dimensions";
-      const mime = meta && meta.mimeType ? meta.mimeType : declaredMime;
+      const info = await inspectImage(pi, candidate);
+      const edgeWarning = exceedsInlineEdge(info)
+        ? ` Its ${dimensionsText(info)} size exceeds the host's ${MAX_INLINE_IMAGE_EDGE_PX}px` +
+          " per-edge inline limit, so read_image will refuse to attach it — resize it first."
+        : "";
       return textResult(
-        `${candidate}: ${mime}, ${dims}, ${humanSize(size)} (${size} bytes). ` +
+        `${info.path}: ${info.mimeType}, ${dimensionsText(info)}, ${humanSize(info.size)} ` +
+          `(${info.size} bytes).${edgeWarning} ` +
           "Metadata only — call read_image to attach the visual content.",
       );
     } catch (err) {
@@ -140,21 +226,39 @@ async function executeListImages(args /* , ctx */) {
   if (!pi || !pi.fs || !pi.fs.glob) throw new Error("vision-kit: host fs API unavailable");
   const dir = normalizeDir(args ? args.dir : undefined);
   const LIMIT = 200;
+  const patterns = Object.keys(SUPPORTED_EXTENSIONS).map((ext) =>
+    dir ? `${dir}/**/*.${ext}` : `**/*.${ext}`,
+  );
   const all = new Set();
-  for (const ext of Object.keys(SUPPORTED_EXTENSIONS)) {
-    const pattern = dir ? `${dir}/**/*.${ext}` : `**/*.${ext}`;
+  const failures = [];
+  for (const pattern of patterns) {
     try {
       const found = await pi.fs.glob(pattern);
       for (const p of Array.isArray(found) ? found : []) all.add(String(p));
     } catch (e) {
-      /* one failing extension must not block the rest */
+      failures.push(e);
     }
+  }
+  // Every pattern failing is a host problem (no workspace open, permission refused, fs.glob
+  // unavailable), not an empty workspace: reporting "no images" here hides the real cause.
+  if (failures.length === patterns.length) {
+    const first = failures[0];
+    throw new Error(
+      `list_images could not search the workspace: ${(first && first.message) || String(first)}. ` +
+        "This is a host-side failure (no workspace open, or the workspace is not readable), not an " +
+        "empty workspace — fix that before listing images.",
+    );
   }
   const paths = [...all].sort().slice(0, LIMIT);
   if (paths.length === 0) {
     const scope = dir ? ` under "${dir}"` : "";
+    const partial =
+      failures.length > 0
+        ? ` ${failures.length} of ${patterns.length} searches failed ` +
+          `(${(failures[0] && failures[0].message) || "unknown error"}), so this list may be incomplete.`
+        : "";
     return textResult(
-      `No image files found${scope} in the workspace (searched png/jpg/jpeg/webp/gif).`,
+      `No image files found${scope} in the workspace (searched png/jpg/jpeg/webp/gif).${partial}`,
     );
   }
   const lines = [];
@@ -176,6 +280,16 @@ function extensionToMime(filePath) {
   const m = /\.([A-Za-z0-9]+)$/.exec(String(filePath || ""));
   if (!m) return null;
   return SUPPORTED_EXTENSIONS[m[1].toLowerCase()] || null;
+}
+
+/** The open workspace path, or null when there is no workspace context. */
+async function workspacePath(pi) {
+  try {
+    const ws = await pi.workspace.get();
+    return ws && ws.path ? ws.path : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 /**
@@ -205,41 +319,27 @@ function normalizeDir(rawDir) {
     .join("/");
 }
 
-/** Validate extension and size together; returns the mimeType or throws an error with guidance. */
-function assertReadableImage(filePath, sizeBytes) {
-  const mimeType = extensionToMime(filePath);
-  if (!mimeType) {
-    throw new Error(
-      `Unsupported image type: ${String(filePath)} — read_image supports ` +
-        Object.keys(SUPPORTED_EXTENSIONS).join(", ") +
-        " only.",
-    );
-  }
-  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
-    throw new Error(`File is empty or unreadable: ${filePath}`);
-  }
-  if (sizeBytes > MAX_IMAGE_BYTES) {
-    throw new Error(
-      `Image too large: ${filePath} is ${(sizeBytes / 1048576).toFixed(1)}MB, ` +
-        `limit is ${MAX_IMAGE_BYTES / 1048576}MB. Compress or resize it first.`,
-    );
-  }
-  return mimeType;
+/** Windows paths are case-insensitive, so a prefix test that is not would miss the workspace root. */
+function startsWithPath(value, prefix) {
+  return process.platform === "win32"
+    ? value.toLowerCase().startsWith(prefix.toLowerCase())
+    : value.startsWith(prefix);
 }
 
 /**
  * fs path candidates tried in order (the earlier ones disturb the user least):
- *   1. An absolute path inside the workspace → try the workspace-relative path first
+ *   1. An absolute path inside the workspace → try the workspace-relative path first, so the
+ *      absolute sandbox path never reaches the model context
  *   2. The path exactly as the model gave it (a workspace-relative form hits directly; anything
  *      outside the plugin's root is refused by the host — there is no grant fallback)
  */
-function pathCandidates(rawPath, workspacePath) {
+function pathCandidates(rawPath, workspacePathValue) {
   const given = String(rawPath || "").trim();
   if (!given) return [];
   const normalized = given.replace(/\\/g, "/");
-  const ws = workspacePath ? String(workspacePath).replace(/\/+$/, "") : "";
+  const ws = workspacePathValue ? String(workspacePathValue).replace(/\/+$/, "") : "";
   const candidates = [];
-  if (ws && normalized.startsWith(ws + "/")) {
+  if (ws && startsWithPath(normalized, ws + "/")) {
     const rel = normalized.slice(ws.length + 1);
     if (rel) candidates.push(rel);
   }
@@ -262,45 +362,40 @@ function toBytes(range) {
   throw new Error("host fs.readRange did not return image bytes.");
 }
 
-function concatBytes(parts, totalLength) {
-  if (parts.length === 1) return parts[0];
-  const out = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-
 /**
- * Read the file in host-sized slices and take the MIME type from the magic bytes.
- * The host refuses any single fs.readRange call longer than MAX_READ_CHUNK_BYTES (8MiB), so an
- * 8-10MB image needs at least two calls; the first slice doubles as the header probe, so a JPEG
- * named "*.png" is reported (and attached) as image/jpeg instead of trusting the extension.
+ * The whole file as base64, produced slice by slice: each slice is encoded on its own and the
+ * pieces are joined, so no second copy of the file (and no single 4/3-of-the-file string) is ever
+ * materialized. Only the ≤2 bytes needed to keep the base64 group alignment are carried over.
  */
-async function readImageBytes(pi, candidate, size) {
-  const probeLength = Math.max(1, Math.min(size, PROBE_BYTES));
-  const probe = toBytes(await pi.fs.readRange(candidate, 0, probeLength));
-  if (probe.length === 0) throw new Error(`File is empty or unreadable: ${candidate}`);
-  const meta = imageMeta.probeImage(probe);
-  if (!meta) {
-    throw new Error(
-      `Not a supported image: ${candidate} — its magic bytes are not png, jpeg, webp or gif.`,
-    );
-  }
-  const parts = [probe];
-  let offset = probe.length;
-  while (offset < size) {
-    const length = Math.min(MAX_READ_CHUNK_BYTES, size - offset);
-    const chunk = toBytes(await pi.fs.readRange(candidate, offset, length));
-    if (chunk.length === 0) {
-      throw new Error(`Reading ${candidate} stopped at byte ${offset} of ${size}.`);
+async function readImageBase64(pi, info) {
+  const parts = [];
+  let carry = new Uint8Array(0);
+  const emit = (chunk) => {
+    let buffer = chunk;
+    if (carry.length) {
+      buffer = new Uint8Array(carry.length + chunk.length);
+      buffer.set(carry, 0);
+      buffer.set(chunk, carry.length);
+      carry = new Uint8Array(0);
     }
-    parts.push(chunk);
+    const usable = buffer.length - (buffer.length % 3);
+    if (usable > 0) parts.push(toBase64(buffer.subarray(0, usable)));
+    if (usable < buffer.length) carry = buffer.slice(usable);
+  };
+
+  emit(info.probe);
+  let offset = info.probe.length;
+  while (offset < info.size) {
+    const length = Math.min(READ_CHUNK_BYTES, info.size - offset);
+    const chunk = toBytes(await pi.fs.readRange(info.path, offset, length));
+    if (chunk.length === 0) {
+      throw new Error(`Reading ${info.path} stopped at byte ${offset} of ${info.size}.`);
+    }
+    emit(chunk);
     offset += chunk.length;
   }
-  return { bytes: concatBytes(parts, offset), mimeType: meta.mimeType };
+  if (carry.length) parts.push(toBase64(carry));
+  return parts.join("");
 }
 
 function toBase64(bytes) {
@@ -345,27 +440,22 @@ async function executeReadImage(args /* , ctx */) {
     );
   }
 
-  let workspacePath = null;
-  try {
-    const ws = await pi.workspace.get();
-    workspacePath = ws && ws.path ? ws.path : null;
-  } catch (e) {
-    /* no workspace context; just walk the candidate order */
-  }
-
-  const candidates = pathCandidates(rawPath, workspacePath);
+  const candidates = pathCandidates(rawPath, await workspacePath(pi));
   let lastError = null;
   for (const candidate of candidates) {
     try {
-      const stat = await pi.fs.stat(candidate);
-      const size = stat ? stat.size : NaN;
-      assertReadableImage(candidate, size);
-      const { bytes, mimeType } = await readImageBytes(pi, candidate, size);
+      const info = await inspectImage(pi, candidate);
+      if (exceedsInlineEdge(info)) {
+        throw new Error(
+          `Image too large in pixels: ${info.path} is ${dimensionsText(info)}, but the host only ` +
+            `inlines images up to ${MAX_INLINE_IMAGE_EDGE_PX}px per edge. Resize it first.`,
+        );
+      }
       return buildToolResult({
-        path: candidate,
-        mimeType,
-        sizeBytes: bytes.length,
-        base64: toBase64(bytes),
+        path: info.path,
+        mimeType: info.mimeType,
+        sizeBytes: info.size,
+        base64: await readImageBase64(pi, info),
       });
     } catch (err) {
       lastError = err;
@@ -374,7 +464,7 @@ async function executeReadImage(args /* , ctx */) {
   throw new Error(
     (
       `read_image could not read ${rawPath}.` +
-      (lastError ? ` Last error: ${lastError.message}.` : "") +
+      (lastError ? ` Last error: ${lastError.message}` : "") +
       " Check the file exists and its contents are png, jpg/jpeg, webp or gif." +
       " Only files inside the open workspace are readable — nothing outside the plugin's" +
       " workspace root is accessible, and there is no user-grant fallback."
@@ -382,64 +472,98 @@ async function executeReadImage(args /* , ctx */) {
   );
 }
 
+/** Every name registered so far; onLoad rolls these back if a later registration throws. */
+const registeredTools = new Set();
+
+/**
+ * Clears and unregisters every name recorded so far. The Set spans reloads on purpose: if a second
+ * onLoad fails part-way, the names registered by the first load are still known and can be rolled
+ * back. Clearing before the awaits also keeps a second call from unregistering the same name twice.
+ */
+async function unregisterRegisteredTools() {
+  const names = [...registeredTools];
+  registeredTools.clear();
+  const pi = globalThis.pi;
+  if (!pi || !pi.agent) return;
+  await Promise.allSettled(names.map((name) => pi.agent.unregisterTool(name)));
+}
+
+/**
+ * Registration failures must not leave a half-loaded plugin behind: whatever was registered before
+ * the failing call is unregistered again before the error is rethrown (memcode's onLoad pattern).
+ */
 async function onLoad() {
   const pi = globalThis.pi;
   if (!pi) throw new Error("vision-kit: globalThis.pi missing at onLoad");
-  await pi.agent.registerTool({
-    name: "read_image",
-    description: TOOL_DESCRIPTION,
-    risk: "low",
-    planSafeActions: ["read_image"],
-    schema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["read_image"], description: "Fixed action name." },
-        path: {
-          type: "string",
-          description: "Image file path — absolute, or relative to the open workspace.",
-        },
-      },
-      required: ["action", "path"],
-      additionalProperties: false,
-    },
-    execute: executeReadImage,
-  });
-  await pi.agent.registerTool({
-    name: "image_info",
-    description: INFO_DESCRIPTION,
-    risk: "low",
-    planSafeActions: ["info"],
-    schema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["info"], description: "Fixed action name." },
-        path: {
-          type: "string",
-          description: "Image file path — absolute, or relative to the open workspace.",
-        },
-      },
-      required: ["action", "path"],
-      additionalProperties: false,
-    },
-    execute: executeImageInfo,
-  });
-  await pi.agent.registerTool({
-    name: "list_images",
-    description: LIST_DESCRIPTION,
-    risk: "low",
-    planSafeActions: ["list"],
-    schema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["list"], description: "Fixed action name." },
-        dir: { type: "string", description: "Optional workspace-relative directory to scope the listing." },
-      },
-      required: ["action"],
-      additionalProperties: false,
-    },
-    execute: executeListImages,
-  });
+  try {
+    await pi.agent.registerTool({ ...READ_IMAGE_TOOL });
+    registeredTools.add(READ_IMAGE_TOOL.name);
+    await pi.agent.registerTool({ ...IMAGE_INFO_TOOL });
+    registeredTools.add(IMAGE_INFO_TOOL.name);
+    await pi.agent.registerTool({ ...LIST_IMAGES_TOOL });
+    registeredTools.add(LIST_IMAGES_TOOL.name);
+  } catch (error) {
+    await unregisterRegisteredTools();
+    throw error;
+  }
 }
+
+const READ_IMAGE_TOOL = {
+  name: "read_image",
+  description: TOOL_DESCRIPTION,
+  risk: "low",
+  planSafeActions: ["read_image"],
+  schema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["read_image"], description: "Fixed action name." },
+      path: {
+        type: "string",
+        description: "Image file path — absolute, or relative to the open workspace.",
+      },
+    },
+    required: ["action", "path"],
+    additionalProperties: false,
+  },
+  execute: executeReadImage,
+};
+
+const IMAGE_INFO_TOOL = {
+  name: "image_info",
+  description: INFO_DESCRIPTION,
+  risk: "low",
+  planSafeActions: ["info"],
+  schema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["info"], description: "Fixed action name." },
+      path: {
+        type: "string",
+        description: "Image file path — absolute, or relative to the open workspace.",
+      },
+    },
+    required: ["action", "path"],
+    additionalProperties: false,
+  },
+  execute: executeImageInfo,
+};
+
+const LIST_IMAGES_TOOL = {
+  name: "list_images",
+  description: LIST_DESCRIPTION,
+  risk: "low",
+  planSafeActions: ["list"],
+  schema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["list"], description: "Fixed action name." },
+      dir: { type: "string", description: "Optional workspace-relative directory to scope the listing." },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+  execute: executeListImages,
+};
 
 async function onUnload() {
   try {
@@ -451,6 +575,9 @@ async function onUnload() {
     }
   } catch (e) {
     /* the host unload path reclaims the tools anyway */
+  } finally {
+    // Nothing stays registered after an unload, so the rollback set must not outlive it.
+    registeredTools.clear();
   }
 }
 
@@ -463,20 +590,31 @@ module.exports = {
   _internal: {
     SUPPORTED_EXTENSIONS,
     MAX_IMAGE_BYTES,
+    MAX_INLINE_IMAGE_EDGE_PX,
     MAX_READ_CHUNK_BYTES,
+    READ_CHUNK_BYTES,
     PROBE_BYTES,
+    MIN_IMAGE_BYTES,
     TOOL_DESCRIPTION,
+    INFO_DESCRIPTION,
+    LIST_DESCRIPTION,
     extensionToMime,
     assertAction,
     normalizeDir,
     assertReadableImage,
+    inspectImage,
+    dimensionsText,
+    exceedsInlineEdge,
     pathCandidates,
+    startsWithPath,
     humanSize,
     toBytes,
-    concatBytes,
-    readImageBytes,
+    readImageBase64,
     toBase64,
     textResult,
     buildToolResult,
+    READ_IMAGE_TOOL,
+    IMAGE_INFO_TOOL,
+    LIST_IMAGES_TOOL,
   },
 };

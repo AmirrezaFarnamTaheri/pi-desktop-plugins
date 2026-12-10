@@ -1,3 +1,8 @@
+---
+name: agent-brief
+description: Use when writing the agent brief that an AFK agent works from: the structured comment posted when an issue or PR becomes ready-for-agent.
+---
+
 # Writing Agent Briefs
 
 An agent brief is a structured comment posted on a GitHub issue or PR when it moves to `ready-for-agent`. It is the authoritative specification that an AFK agent will work from. The original body and discussion are context: the agent brief is the contract.

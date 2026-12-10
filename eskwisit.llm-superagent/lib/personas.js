@@ -3,16 +3,16 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { THINKING, DEFAULT_EXCLUDE_THINKING, TASK_TYPES, AGENTS, writes, MARKER, MAX_FALLBACKS, matchesAny, normalizeRequirements, routeTask, routingContext, allowedThinking } = require("./model-routing");
+const { THINKING, DEFAULT_EXCLUDE_THINKING, AGENTS, MARKER, allowedThinking } = require("./model-routing");
 
-function createPersonaManager({ getPi, sourceDir, accountOf }) {
+function createPersonaManager({ sourceDir }) {
   let personaStatus = "not installed yet";
   const installedBodies = new Map();
   // ---------- personas (~/.agents/subagents, through node:fs) ----------
   const personaSource = () => sourceDir;
-  const personaTarget = async () => getPi()?.app?.runtime === "workbench"
-    ? path.join(await getPi().plugin.getDataPath(), "subagents")
-    : path.join(os.homedir(), ".agents", "subagents");
+  // The host reads worker definitions from the shared sub-agent folder; its plugin app object has no
+  // runtime mode to branch on (getVersion, getLocale, getCapabilities, getAppearance, setTheme).
+  const personaTarget = () => path.join(os.homedir(), ".agents", "subagents");
 
   const THINKING_LINE = /^thinkingLevel:[ \t]*(\S+)[ \t]*$/m;
 
@@ -20,47 +20,13 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
    * The persona text to install. The Task tool takes no thinking level, so the sub-agent runs at the
    * thinkingLevel of its definition: step it down past the levels in excludeThinking.
    */
-  function personaBody(name, exclude = DEFAULT_EXCLUDE_THINKING, fallbacks = []) {
+  function personaBody(name, exclude = DEFAULT_EXCLUDE_THINKING) {
     const text = fs.readFileSync(path.join(personaSource(), name), "utf8");
-    const body = text.replace(THINKING_LINE, (line, level) => (THINKING.includes(level) ? `thinkingLevel: ${allowedThinking(level, exclude)}` : line));
-    // the host moves a sub-agent that hit a limit to these models, in the same session, without a new launch
-    return fallbacks.length ? body.replace(/^(thinkingLevel:.*)$/m, `$1\nfallbackModels: [${fallbacks.join(", ")}]`) : body;
+    return text.replace(THINKING_LINE, (line, level) => (THINKING.includes(level) ? `thinkingLevel: ${allowedThinking(level, exclude)}` : line));
   }
 
-
-  /**
-   * The host's fallback models of each worker definition: one model per provider account, best first for the
-   * worker's main task type, and never on the account of that type's first choice, which is the one that would
-   * have hit the limit. Limits hold per account, so a second model on the same account would only wait again.
-   */
-  function personaFallbacks(entries, cfg) {
-    const out = {};
-    if (!entries.length) return out;
-    for (const agent of AGENTS) {
-      const type = Object.keys(TASK_TYPES).find((k) => TASK_TYPES[k].agent === agent && !TASK_TYPES[k].internal);
-      if (!type) continue;
-      let route;
-      try {
-        route = routeTask({ id: `persona-${agent}`, type, req: normalizeRequirements({}, type).req }, routingContext(entries, cfg));
-      } catch {
-        continue;
-      }
-      if (!route.model || route.model === "inherit") continue;
-      const ranked = [route.model, ...route.fallbacks, ...route.candidates.map((c) => c.split(" ")[0])];
-      const seen = new Set([accountOf(route.model)]);
-      const picks = [];
-      for (const id of ranked) {
-        if (picks.length >= MAX_FALLBACKS || seen.has(accountOf(id)) || matchesAny(id, cfg.exclude)) continue;
-        seen.add(accountOf(id));
-        picks.push(id);
-      }
-      out[agent] = picks;
-    }
-    return out;
-  }
-
-  async function installPersonas(exclude = DEFAULT_EXCLUDE_THINKING, fallbacks = {}) {
-    const dst = await personaTarget();
+  async function installPersonas(exclude = DEFAULT_EXCLUDE_THINKING) {
+    const dst = personaTarget();
     const wanted = new Set(AGENTS.map((a) => `${a}.md`));
     fs.mkdirSync(dst, { recursive: true });
     const changed = [];
@@ -79,7 +45,7 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
       }
     }
     for (const name of wanted) {
-      const body = Buffer.from(personaBody(name, exclude, fallbacks[name.replace(/\.md$/, "")] || []), "utf8");
+      const body = Buffer.from(personaBody(name, exclude), "utf8");
       const target = path.join(dst, name);
       let current = null;
       try {
@@ -107,9 +73,9 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
   }
 
   /** Install the personas with the thinking levels the settings allow, and record the outcome. */
-  async function syncPersonas(exclude, fallbacks) {
+  async function syncPersonas(exclude) {
     try {
-      const changed = await installPersonas(exclude, fallbacks);
+      const changed = await installPersonas(exclude);
       if (changed.length) personaStatus = `installed or updated: ${changed.join(", ")}`;
       else if (!/^installed/.test(personaStatus)) personaStatus = "installed and up to date";
     } catch (e) {
@@ -119,7 +85,7 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
 
   /** Remove the personas this plugin installed, unless the user edited them (a thinking level we wrote does not count). */
   async function removePersonas() {
-    const dst = await personaTarget();
+    const dst = personaTarget();
     for (const a of AGENTS) {
       const name = `${a}.md`;
       try {
@@ -135,7 +101,7 @@ function createPersonaManager({ getPi, sourceDir, accountOf }) {
   }
 
 
-  return { installPersonas, removePersonas, syncPersonas, personaFallbacks, getStatus: () => personaStatus };
+  return { installPersonas, removePersonas, syncPersonas, getStatus: () => personaStatus };
 }
 
 module.exports = { createPersonaManager };
