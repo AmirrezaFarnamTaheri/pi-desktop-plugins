@@ -109,7 +109,7 @@ function ensureHostToken(file) {
     const minted = (0, import_node_crypto.randomBytes)(32).toString("hex");
     if (minted === "") return "";
     try {
-      (0, import_node_fs.writeFileSync)(file, minted, { mode: 448, flag: "wx" });
+      (0, import_node_fs.writeFileSync)(file, minted, { mode: 384, flag: "wx" });
       return minted;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
