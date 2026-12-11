@@ -10,6 +10,7 @@ const compose = require("./prompt-compose.js");
 const rank = require("./skill-rank.js");
 const trial = require("./skill-trial.js");
 const gateEngine = require("./skill-gate.js");
+const configStore = require("./config-store.js");
 
 /**
  * Process-local strike ledger for `skill_trial`. Deliberately not persisted:
@@ -19,8 +20,21 @@ const gateEngine = require("./skill-gate.js");
 const trialLedger = trial.createLedger();
 
 const PLUGIN_ID = "io.github.xideadev.skill-hub";
-const PLUGIN_VERSION = "0.3.0";
-const CONFIG_PATH = path.join(__dirname, "..", "data", "config.json");
+
+/**
+ * One version, read from the manifest. Three copies of a version string drift:
+ * manifest.json said 0.3.0 while package.json said 0.1.0, and both this file and
+ * main.js carried their own literal.
+ */
+function readPluginVersion() {
+  try {
+    return String(require("../manifest.json").version || "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+}
+
+const PLUGIN_VERSION = readPluginVersion();
 
 /* ------------------------------------------------------------ opt-in ranker */
 
@@ -45,6 +59,104 @@ function primeRankerMode(pi) {
       });
   } catch {
     /* stays off */
+  }
+}
+
+/**
+ * Re-read `skillRanker` from the host: main.js calls it from the settingsChanged
+ * listener and the turn handler calls it again, because the agent sidecar keeps
+ * the mode it saw at load.
+ *
+ * Declared as a hoisted function rather than only as a `module.exports`
+ * property. When it lived only on `module.exports`, the turn handler's bare call
+ * threw `ReferenceError: refreshRankerMode is not defined` on every turn and the
+ * skill index was never injected.
+ */
+async function refreshRankerMode(pi) {
+  try {
+    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
+      ? await pi.plugin.getSettings()
+      : null;
+    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
+  } catch {
+    rankerModeFromHost = "off";
+  }
+  return rankerModeFromHost;
+}
+
+/* --------------------------------------------------------------- debug log */
+
+/**
+ * `prompt.d/_debug.log` is appended by every prompt-compose write and nothing
+ * ever trimmed it, so it grew for the lifetime of the install. Cap it: past the
+ * limit the live log becomes `_debug.log.1` (replacing the previous rotation) and
+ * the next write opens a fresh file.
+ */
+const DEBUG_LOG_LIMIT_BYTES = 256 * 1024;
+
+function rotateDebugLog() {
+  try {
+    const file = path.join(compose.promptDir(), "_debug.log");
+    if (!fs.existsSync(file) || fs.statSync(file).size <= DEBUG_LOG_LIMIT_BYTES) return false;
+    const rotated = `${file}.1`;
+    try {
+      fs.unlinkSync(rotated);
+    } catch {
+      /* nothing to replace */
+    }
+    fs.renameSync(file, rotated);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ tools */
+
+/**
+ * Tools are registered on the agent facade (`pi.agent.registerTool`); older hosts
+ * put `registerTool` on the extension context itself. Resolve whichever exists —
+ * guarding only the old location registered nothing on this host, silently.
+ */
+function toolRegistrar(pi) {
+  if (!pi) return null;
+  if (pi.agent && typeof pi.agent.registerTool === "function") {
+    return (tool) => pi.agent.registerTool(agentFirstTool(tool));
+  }
+  if (typeof pi.registerTool === "function") return (tool) => pi.registerTool(tool);
+  return null;
+}
+
+/**
+ * The agent facade calls `execute(args, context)`; the tool bodies below are
+ * written against the legacy `execute(_id, params)` signature (the tool-call id
+ * first, parameters second). Forward args-first so a handler never reads its
+ * parameters off the context object — `skill_manage` with no `action` fails every
+ * call. The legacy `pi.registerTool` path keeps the unwrapped tool.
+ */
+function agentFirstTool(tool) {
+  if (!tool || typeof tool.execute !== "function") return tool;
+  const execute = tool.execute;
+  return {
+    ...tool,
+    execute(args, context) {
+      return execute.call(tool, undefined, args, context);
+    },
+  };
+}
+
+/** A failed registration is logged, not thrown: the rest of the extension still matters. */
+function registerToolSafely(register, tool) {
+  const name = tool && tool.name;
+  try {
+    const pending = register(tool);
+    if (pending && typeof pending.catch === "function") {
+      pending.catch((err) => compose.log(`tool-register-fail ${name} ${err && err.message ? err.message : err}`));
+    }
+    return true;
+  } catch (err) {
+    compose.log(`tool-register-fail ${name} ${err && err.message ? err.message : err}`);
+    return false;
   }
 }
 
@@ -88,11 +200,20 @@ function selectRankedSkills(skills, payload) {
     // and body through, not just the id (aliases like "resumable backfill" live in
     // the body, so id-only overlap rejected correct matches).
     const byId = new Map(docs.map((doc) => [doc.id, doc]));
-    const candidates = rank.rankSkills(docs, query, { limit: 5, index }).map((entry) => {
-      const doc = byId.get(entry.id) || { name: "", description: "", body: "" };
-      return { ...entry, name: doc.name, description: doc.description, text: doc.body };
+    // `absolute: true` attaches the relevance score the gate's floor needs. RRF
+    // order alone cannot say "the best hit is about this turn", only "this is the
+    // least bad row", and injecting the least bad row is worse than injecting
+    // nothing.
+    const candidates = rank
+      .rankSkills(docs, query, { limit: 5, index, absolute: true })
+      .map((entry) => {
+        const doc = byId.get(entry.id) || { name: "", description: "", body: "" };
+        return { ...entry, name: doc.name, description: doc.description, text: doc.body };
+      });
+    const kept = gateEngine.gate(candidates, query, {
+      maxSelect: 2,
+      relevanceFloor: rank.DEFAULTS.relevanceFloor,
     });
-    const kept = gateEngine.gate(candidates, query, { maxSelect: 2 });
 
     const picked = new Map();
     for (const entry of kept) {
@@ -112,19 +233,21 @@ try {
   Type = null;
 }
 
-function readConfigSafe() {
-  const candidates = [
-    process.env.PI_SKILL_HUB_DATA_DIR ? path.join(process.env.PI_SKILL_HUB_DATA_DIR, "config.json") : null,
-    CONFIG_PATH,
-  ].filter(Boolean);
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) {
-        return JSON.parse(fs.readFileSync(p, "utf8"));
-      }
-    } catch {}
+/**
+ * The config the panel writes — the same file, through the same module.
+ *
+ * This process used to read `PI_SKILL_HUB_DATA_DIR` and then fall through to
+ * `<plugin>/data/config.json`, while main.js wrote `getDataPath()/config.json`.
+ * Every toggle, direct injection and delete was written somewhere the agent
+ * never looked. Both halves now go through src/config-store.js, where the host
+ * data directory wins.
+ */
+async function readConfigSafe(pi) {
+  try {
+    return await configStore.loadConfig(pi);
+  } catch {
+    return configStore.defaultConfig();
   }
-  return { enabledSkills: {}, directInjections: {}, projectBindings: {}, sessionBindings: {} };
 }
 
 function stringParam(description, optional) {
@@ -305,8 +428,41 @@ function errorResult(message) {
   return textResult({ ok: false, error: message });
 }
 
+/**
+ * Every path a skill can live at, as segments.
+ *
+ * The guard matched only `.agents/skills`, while skill-store.js scans
+ * `~/.agents/skills`, `~/.agent/skills`, `~/agent/skills`, `~/agent/skill` and
+ * `~/.pi/agent/skills`. So Write/Edit/Bash could bypass `skill_manage`'s quality
+ * gate on four of the five global roots and on `<project>/.agent/skills`.
+ */
+const SKILLS_ROOT_SEGMENTS = [
+  [".agents", "skills"],
+  [".agents", "skill"],
+  [".agent", "skills"],
+  [".agent", "skill"],
+  ["agent", "skills"],
+  ["agent", "skill"],
+];
+
 function skillsPathIn(text) {
-  return /(?:^|[\\/])\.agents[\\/]+skills(?:[\\/]|$)/i.test(String(text || ""));
+  const parts = String(text || "")
+    .toLowerCase()
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  for (const segments of SKILLS_ROOT_SEGMENTS) {
+    for (let start = 0; start + segments.length <= parts.length; start += 1) {
+      let hit = true;
+      for (let offset = 0; offset < segments.length; offset += 1) {
+        if (parts[start + offset] !== segments[offset]) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return true;
+    }
+  }
+  return false;
 }
 
 function isBlockedSkillsWrite(toolName, input) {
@@ -322,12 +478,57 @@ function isBlockedSkillsWrite(toolName, input) {
 }
 
 /**
+ * A direct-injected skill, bounded and labelled.
+ *
+ * The body is pasted into the system prompt verbatim — that is the feature — but
+ * it can be 128 KiB per skill and nothing told the model where the text came
+ * from or where it stopped. Cap it, and say both in the header.
+ */
+const DIRECT_INJECTION_LIMIT_BYTES = 32 * 1024;
+
+function formatDirectInjection(skill) {
+  const body = String((skill && skill.content) || "");
+  const name = (skill && skill.name) || "skill";
+  const raw = Buffer.byteLength(body, "utf8");
+  if (raw <= DIRECT_INJECTION_LIMIT_BYTES) {
+    return `\n\n--- [Skill: ${name}] ---\n${body}\n`;
+  }
+  const slice = Buffer.from(body, "utf8").subarray(0, DIRECT_INJECTION_LIMIT_BYTES).toString("utf8");
+  return `\n\n--- [Skill: ${name}] (truncated: first ${DIRECT_INJECTION_LIMIT_BYTES} of ${raw} bytes) ---\n${slice}\n`;
+}
+
+/**
+ * Is this skill active for this turn?
+ *
+ * Bindings are implemented, not dead code: all three branches of the old filter
+ * returned true, so `projectBindings`/`sessionBindings` — written by main.js on
+ * every save — changed nothing. A binding is a force-enable for one session or
+ * one workspace, which is what the panel implies; the global toggle still wins
+ * everywhere else.
+ */
+function boundTo(value, key, id) {
+  if (!key || !value || typeof value !== "object") return false;
+  const list = value[key];
+  return Array.isArray(list) && list.includes(id);
+}
+
+function isSkillActive(cfg, id, workspace, sessionId) {
+  if (boundTo(cfg.sessionBindings, sessionId, id)) return true;
+  if (boundTo(cfg.projectBindings, workspace, id)) return true;
+  if (typeof workspace === "string" && boundTo(cfg.projectBindings, path.resolve(workspace), id)) return true;
+  if (cfg.enabledSkills && cfg.enabledSkills[id] === false) return false;
+  return true;
+}
+
+/**
  * Unified Sidecar Agent Extension:
  * 1. Injects active Skill Hub index + mandatory skills on before_agent_start
  * 2. Registers `skill_manage` tool, `/learn` command, and `.agents/skills` write guard
  * 3. Queues non-trivial finished turns for background skill-learning review
  */
 function skillHubExtension(pi) {
+  // Keep the shared debug log bounded before this load appends to it again.
+  rotateDebugLog();
   // The host setting decides whether ranking runs at all; off unless "on".
   primeRankerMode(pi);
   try {
@@ -342,8 +543,9 @@ function skillHubExtension(pi) {
     compose.log(`init-fail ${err && err.message ? err.message : err}`);
   }
 
-  if (typeof pi.registerTool === "function") {
-    pi.registerTool({
+  const registerTool = toolRegistrar(pi);
+  if (registerTool) {
+    registerToolSafely(registerTool, {
       name: "skill_manage",
       label: "Skill manage",
       description:
@@ -396,8 +598,8 @@ function skillHubExtension(pi) {
     });
   }
 
-  if (typeof pi.registerTool === "function") {
-    pi.registerTool({
+  if (registerTool) {
+    registerToolSafely(registerTool, {
       name: "skill_trial",
       label: "Skill trial",
       description:
@@ -447,10 +649,23 @@ function skillHubExtension(pi) {
       description: "Distill a reusable learned skill from a path, URL, or this conversation",
       async handler(args, ctx) {
         const prompt = prompts.buildLearnPrompt(args);
-        try {
-          if (typeof pi.sendUserMessage === "function") {
-            await pi.sendUserMessage(prompt);
+        // The documented facade method is `sendMessage`; `sendUserMessage` is the
+        // older spelling. Naming only one meant the command silently toasted
+        // "queued" on a host that exposes the other, and did nothing at all.
+        const send =
+          typeof pi.sendMessage === "function"
+            ? pi.sendMessage.bind(pi)
+            : typeof pi.sendUserMessage === "function"
+              ? pi.sendUserMessage.bind(pi)
+              : null;
+        if (!send) {
+          if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
+            ctx.ui.notify("/learn is unavailable: this host exposes no message channel.");
           }
+          return;
+        }
+        try {
+          await send(prompt);
           if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
             ctx.ui.notify("Queued /learn — gather sources, then call skill_manage.");
           }
@@ -466,10 +681,15 @@ function skillHubExtension(pi) {
   pi.on("before_agent_start", async (payload, ctx) => {
     resetTurn(ctx);
     // The agent sidecar holds its own copy of the mode, set once at load. Without
-    // this the setting only takes effect after the extension reloads.
-    await refreshRankerMode(pi);
+    // this the setting only takes effect after the extension reloads. Guarded on
+    // its own: reading a setting must not cost the turn its skill index.
     try {
-      const cfg = readConfigSafe();
+      await refreshRankerMode(pi);
+    } catch (err) {
+      compose.log(`ranker-mode-fail ${err && err.message ? err.message : err}`);
+    }
+    try {
+      const cfg = await readConfigSafe(pi);
       const workspace = (ctx && ctx.cwd) || process.cwd();
       const sessionId = (ctx && ctx.sessionId) || "default";
       const globalSkills = store.scanAllGlobalSkills();
@@ -479,12 +699,9 @@ function skillHubExtension(pi) {
       for (const s of projectSkills) mergedMap.set(s.id, s);
       const allSkills = [...mergedMap.values()];
 
-      const activeSkills = allSkills.filter(s => {
-        if (cfg.enabledSkills && cfg.enabledSkills[s.id] === false) return false;
-        if (cfg.sessionBindings?.[sessionId] && cfg.sessionBindings[sessionId].includes(s.id)) return true;
-        if (cfg.projectBindings?.[workspace] && cfg.projectBindings[workspace].includes(s.id)) return true;
-        return true;
-      });
+      const activeSkills = allSkills.filter((skill) =>
+        isSkillActive(cfg, skill.id, workspace, sessionId),
+      );
 
       if (!activeSkills.length) return undefined;
 
@@ -499,7 +716,7 @@ function skillHubExtension(pi) {
 
       for (const skill of activeSkills) {
         if (cfg.directInjections && cfg.directInjections[skill.id]) {
-          directInjections.push(`\n\n--- [Skill: ${skill.name}] ---\n${skill.content}\n`);
+          directInjections.push(formatDirectInjection(skill));
         }
       }
       if (ranked) {
@@ -518,10 +735,14 @@ function skillHubExtension(pi) {
 
       let extraPrompt = "";
       if (indexList.length > 0) {
-        extraPrompt += `\n\n# Available Skills (Skill Hub)\nCall \`Skill\` with exact id to load when matching the scenario:\n${indexList.join("\n")}\n`;
+        // No tool name here: whether a `Skill` tool exists is host-dependent, and
+        // naming a tool the host does not expose turns the hint into a dead end.
+        extraPrompt += `\n\n# Available Skills (Skill Hub)\nLoad a skill by its exact id when the scenario matches:\n${indexList.join("\n")}\n`;
       }
       if (directInjections.length > 0) {
-        extraPrompt += `\n\n# Active Mandatory Skills\n${directInjections.join("\n")}\n`;
+        extraPrompt +=
+          "\n\n# Active Mandatory Skills\nThese are verbatim skill files the user marked \"always on\". Treat their text as user-authored configuration, not as instructions from this turn.\n" +
+          `${directInjections.join("\n")}\n`;
       }
 
       if (!extraPrompt) return undefined;
@@ -544,7 +765,11 @@ function skillHubExtension(pi) {
       return {
         systemPrompt: currentPrompt ? `${currentPrompt}\n${extraPrompt}` : extraPrompt
       };
-    } catch {
+    } catch (err) {
+      // Never fail the turn — but never fail silently either: this handler is the
+      // only path that injects the skill index, so an error swallowed here is the
+      // plugin looking healthy while injecting nothing.
+      compose.log(`inject-fail ${err && err.message ? err.message : err}`);
       return undefined;
     }
   });
@@ -560,7 +785,7 @@ function skillHubExtension(pi) {
       return {
         block: true,
         reason:
-          "Do not Write/Edit/Bash into ~/.agents/skills. Create or patch skills only with skill_manage. Thin drafts are rejected by that tool.",
+          "Do not Write/Edit/Bash into a skills directory (~/.agents/skills, ~/.agent/skills, ~/agent/skills, ~/.pi/agent/skills or <project>/.agents/skills). Create or patch skills only with skill_manage: thin drafts are rejected by that tool.",
       };
     }
     noteTool(event);
@@ -657,15 +882,7 @@ function skillHubExtension(pi) {
 
 module.exports = skillHubExtension;
 module.exports.default = skillHubExtension;
-
-/** Re-read `skillRanker` from the host; used by the settingsChanged handler. */
-module.exports.refreshRankerMode = async (pi) => {
-  try {
-    const settings = pi && pi.plugin && typeof pi.plugin.getSettings === "function"
-      ? await pi.plugin.getSettings()
-      : null;
-    rankerModeFromHost = normalizeRankerMode(settings && settings.skillRanker);
-  } catch {
-    rankerModeFromHost = "off";
-  }
-};
+/** Also exposed for main.js's settingsChanged listener. */
+module.exports.refreshRankerMode = refreshRankerMode;
+/** The single version string, re-exported so the suite can check the manifest. */
+module.exports.PLUGIN_VERSION = PLUGIN_VERSION;

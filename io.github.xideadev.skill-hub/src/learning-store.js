@@ -34,13 +34,28 @@ function homedir() {
   return os.homedir();
 }
 
+/**
+ * The one canonical global skills root.
+ *
+ * `learnedRoot` used to hard-code `~/.agents/skills` while the store's
+ * `getPrimaryGlobalDir()` picks the first existing of five candidates. On a
+ * machine with only `~/.pi/agent/skills`, the panel saved there and learned
+ * skills landed in `~/.agents/skills` — two "global" roots, one of them
+ * invisible to the UI. Resolve it once, in the store, and share it.
+ */
+function globalSkillsRoot() {
+  // Lazy require: skill-store is the owner of the candidate list, and keeping the
+  // dependency one-directional (learning-store -> skill-store) avoids a cycle.
+  return require("./skill-store.js").getPrimaryGlobalDir();
+}
+
 function learnedRoot(config, workspace) {
   const scope = config?.scope === "project" ? "project" : "global";
   let root;
   if (scope === "project" && workspace) {
     root = path.join(workspace, ".agents", "skills");
   } else {
-    root = path.join(homedir(), ".agents", "skills");
+    root = globalSkillsRoot();
   }
   if (path.basename(root) === "learned") root = path.dirname(root);
   return root;
@@ -386,11 +401,23 @@ function archiveSkill(root, name) {
   return { ok: true, name, archived: dest };
 }
 
+/** True when `target` resolves strictly inside `dir`. */
+function insideDir(dir, target) {
+  const rel = path.relative(path.resolve(dir), path.resolve(target));
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function restoreSkill(root, name) {
   const usage = loadUsage(root);
   const entry = usage[name];
   const hinted = entry?.archive_path;
-  let src = hinted && fs.existsSync(hinted) ? hinted : null;
+  // usage.json lives on disk and is hand-editable, so the stored archive path is
+  // only trusted when it resolves inside this root's own archive directory. The
+  // write path already refuses to leave the skills dir (assertInsideLearned);
+  // the restore path used to rename whatever the JSON pointed at.
+  let src = typeof hinted === "string" && insideDir(archiveDir(root), hinted) && fs.existsSync(hinted)
+    ? hinted
+    : null;
   if (!src && fs.existsSync(archiveDir(root))) {
     const matches = fs
       .readdirSync(archiveDir(root))

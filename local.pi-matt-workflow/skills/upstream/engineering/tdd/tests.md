@@ -1,3 +1,8 @@
+---
+name: tests
+description: Use when writing or reviewing tests: what separates a good integration-style test from a bad one, with concrete examples of each.
+---
+
 # Good and Bad Tests
 
 ## Good Tests

@@ -2,18 +2,31 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const os = require("node:os");
 const store = require("./src/skill-store.js");
 const learningStore = require("./src/learning-store.js");
 const prompts = require("./src/review-prompt.js");
 const apply = require("./src/review-apply.js");
 
-const PLUGIN_VERSION = "0.3.0";
-const FALLBACK_DATA_DIR = path.join(__dirname, "data");
-const DB_FILE = path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
+const configStore = require("./src/config-store.js");
+
+/**
+ * One version, read from the manifest: package.json said 0.1.0 while
+ * manifest.json said 0.3.0, and both processes carried their own literal.
+ */
+function readPluginVersion() {
+  try {
+    return String(require("./manifest.json").version || "0.0.0");
+  } catch {
+    return "0.0.0";
+  }
+}
+const PLUGIN_VERSION = readPluginVersion();
+const FALLBACK_DATA_DIR = configStore.FALLBACK_DATA_DIR;
 
 let pollTimer;
 let running = false;
+/** The service record handed to the host, so unload can stop it without help. */
+let serviceRecord;
 
 function getHostPi() {
   if (typeof pi !== "undefined" && pi) return pi;
@@ -21,51 +34,31 @@ function getHostPi() {
   return null;
 }
 
-function resolveDataDir() {
-  const p = getHostPi();
-  if (p && p.plugin && typeof p.plugin.getDataPath === "function") {
-    try {
-      const hostDir = p.plugin.getDataPath();
-      if (hostDir && typeof hostDir === "string") return hostDir;
-    } catch {}
-  }
-  return FALLBACK_DATA_DIR;
+/**
+ * The host owns plugin state, so config lives in the host-provided data
+ * directory. `getDataPath()` is a promise on the real facade (only the workbench
+ * shim returns a bare string), so it must be awaited: an un-awaited promise is
+ * not a path, and the old code silently fell back to the install directory.
+ */
+async function resolveDataDir() {
+  return configStore.resolveDataDir(getHostPi());
 }
 
-function loadConfig() {
-  const dataDir = resolveDataDir();
-  const configFile = path.join(dataDir, "config.json");
-  store.ensureDir(dataDir);
-  if (!fs.existsSync(configFile)) {
-    const legacyFile = path.join(FALLBACK_DATA_DIR, "config.json");
-    if (configFile !== legacyFile && fs.existsSync(legacyFile)) {
-      try {
-        const legacy = JSON.parse(fs.readFileSync(legacyFile, "utf8"));
-        store.atomicWrite(configFile, JSON.stringify(legacy, null, 2));
-        return legacy;
-      } catch {}
-    }
-    const initial = {
-      schemaVersion: 1,
-      enabledSkills: {},
-      directInjections: {},
-      projectBindings: {},
-      sessionBindings: {}
-    };
-    store.atomicWrite(configFile, JSON.stringify(initial, null, 2));
-    return initial;
-  }
-  try {
-    return JSON.parse(fs.readFileSync(configFile, "utf8"));
-  } catch {
-    return { enabledSkills: {}, directInjections: {}, projectBindings: {}, sessionBindings: {} };
-  }
+/** Kept as thin wrappers so both processes share one definition (src/config-store.js). */
+function defaultConfig() {
+  return configStore.defaultConfig();
 }
 
-function saveConfig(cfg) {
-  const dataDir = resolveDataDir();
-  store.ensureDir(dataDir);
-  store.atomicWrite(path.join(dataDir, "config.json"), JSON.stringify(cfg, null, 2));
+function normalizeConfig(raw) {
+  return configStore.normalizeConfig(raw);
+}
+
+async function loadConfig() {
+  return configStore.loadConfig(getHostPi());
+}
+
+async function saveConfig(cfg) {
+  return configStore.saveConfig(getHostPi(), cfg);
 }
 
 function globalLearningRoot() {
@@ -194,7 +187,8 @@ async function pollQueue() {
     if (cfg.scope === "project" && p && p.workspace && typeof p.workspace.get === "function") {
       try {
         const ws = await p.workspace.get();
-        if (ws && ws.path) roots.add(learningStore.learnedRoot(cfg, ws.path));
+        const wsRoot = workspacePathOf(ws);
+        if (wsRoot) roots.add(learningStore.learnedRoot(cfg, wsRoot));
       } catch {}
     }
     for (const root of roots) {
@@ -228,6 +222,18 @@ async function pollQueue() {
 }
 
 /**
+ * A workspace record as the two facades hand it back: the app's shape is
+ * `{ path, name }` and the workbench shim's is `{ root, name }`. Read `path`
+ * first, fall back to `root` — reading only one of them silently resolves to
+ * process.cwd() on the other host.
+ */
+function workspacePathOf(ws) {
+  if (!ws || typeof ws !== "object") return "";
+  const dir = ws.path || ws.root || "";
+  return typeof dir === "string" ? dir.trim() : "";
+}
+
+/**
  * Resolve the currently active workspace path.
  */
 async function resolveWorkspacePath(payloadWorkspace) {
@@ -239,26 +245,18 @@ async function resolveWorkspacePath(payloadWorkspace) {
   if (p && p.workspace && typeof p.workspace.get === "function") {
     try {
       const ws = await p.workspace.get();
-      if (ws && ws.path && fs.existsSync(ws.path)) {
-        return String(ws.path).trim();
+      const wsRoot = workspacePathOf(ws);
+      if (wsRoot && fs.existsSync(wsRoot)) {
+        return String(wsRoot).trim();
       }
     } catch {}
   }
 
-  if (p?.app?.runtime !== "workbench" && fs.existsSync(DB_FILE)) {
-    try {
-      const { DatabaseSync } = require("node:sqlite");
-      const db = new DatabaseSync(DB_FILE, { readOnly: true });
-      try {
-        const row = db.prepare("SELECT path FROM projects ORDER BY rowid DESC LIMIT 1").get();
-        if (row && typeof row.path === "string" && fs.existsSync(row.path)) {
-          return row.path;
-        }
-      } finally {
-        db.close();
-      }
-    } catch {}
-  }
+  // `pi.workspace.get()` is the declared facade. The old code also opened the
+  // host's own `~/.pi-desktop/pi.sqlite` with `node:sqlite` and guessed a
+  // workspace from the newest `projects` row — an undeclared dependency on a
+  // private implementation detail, and wrong whenever the open workspace was not
+  // the newest one. No facade, no workspace: fall back to the process cwd.
 
   return process.cwd();
 }
@@ -266,9 +264,12 @@ async function resolveWorkspacePath(payloadWorkspace) {
 /**
  * Host panel RPC forwarding entry point.
  */
-async function onPanelInvoke(channel, payload = {}) {
-  const cfg = loadConfig();
-  const currentWorkspace = await resolveWorkspacePath(payload && payload.workspace);
+async function handlePanelInvoke(channel, payload) {
+  // The renderer may send nothing (or an array); a default parameter only covers
+  // `undefined`, so normalise once here instead of failing inside a case.
+  const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const cfg = await loadConfig();
+  const currentWorkspace = await resolveWorkspacePath(body.workspace);
 
   switch (channel) {
     case "skills.list": {
@@ -286,14 +287,25 @@ async function onPanelInvoke(channel, payload = {}) {
       for (const s of globalSkills) mergedMap.set(s.id, s);
       for (const s of projectSkills) mergedMap.set(s.id, s);
       const all = [...mergedMap.values()];
-      const skills = all.map(s => {
+      const skills = all.map((s) => {
         const usageEntry = s.scope === "project" ? pUsage[s.id] : gUsage[s.id];
         const isLearned = Boolean(
           (usageEntry && !usageEntry.archived_at) ||
           /self-study/i.test(String(s.content || ""))
         );
+        // Metadata only. `...s` shipped every skill body over IPC on every list —
+        // 23 shipped plus up to 80 learned skills, each up to 128 KiB. The editor
+        // now asks for the one body it is about to show, through `skills.read`.
         return {
-          ...s,
+          id: s.id,
+          name: s.name,
+          scope: s.scope,
+          path: s.path,
+          dir: s.dir,
+          desc: s.desc,
+          triggers: Array.isArray(s.triggers) ? s.triggers : [],
+          updatedAt: s.updatedAt,
+          contentBytes: Buffer.byteLength(String(s.content || ""), "utf8"),
           enabled: cfg.enabledSkills[s.id] !== false,
           injectionType: cfg.directInjections[s.id] ? "direct" : "index",
           learned: isLearned,
@@ -317,39 +329,83 @@ async function onPanelInvoke(channel, payload = {}) {
       };
     }
 
+    case "skills.read": {
+      // The body on demand: one skill, one read, and only when the editor opens it.
+      const id = String(body.id || "").trim();
+      if (!store.isValidSkillId(id)) {
+        return { ok: false, error: store.SKILL_ID_MESSAGE };
+      }
+      const wanted = body.scope === "global" || body.scope === "project" ? body.scope : null;
+      const pool = wanted === "project"
+        ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project")
+        : wanted === "global"
+          ? store.scanAllGlobalSkills()
+          : [
+              ...store.scanAllGlobalSkills(),
+              ...(currentWorkspace ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project") : []),
+            ];
+      const found = pool.find((entry) => entry.id === id);
+      if (!found) return { ok: false, error: `no skill "${id}"` };
+      return {
+        ok: true,
+        id: found.id,
+        name: found.name,
+        scope: found.scope,
+        path: found.path,
+        content: found.content,
+        contentBytes: Buffer.byteLength(String(found.content || ""), "utf8"),
+      };
+    }
+
     case "skills.save": {
-      const saved = store.saveSkill(payload.skill, currentWorkspace);
-      if (payload.enabled !== undefined) {
-        cfg.enabledSkills[saved.id] = Boolean(payload.enabled);
+      const saved = store.saveSkill(body.skill, currentWorkspace);
+      if (body.enabled !== undefined) {
+        cfg.enabledSkills[saved.id] = Boolean(body.enabled);
       }
-      if (payload.injectionType !== undefined) {
-        cfg.directInjections[saved.id] = payload.injectionType === "direct";
+      if (body.injectionType !== undefined) {
+        cfg.directInjections[saved.id] = body.injectionType === "direct";
       }
-      saveConfig(cfg);
+      await saveConfig(cfg);
       return { ok: true, skill: saved };
     }
 
     case "skills.toggle": {
-      cfg.enabledSkills[payload.id] = Boolean(payload.enabled);
-      saveConfig(cfg);
+      // The key comes straight from the panel body, so it is validated: the old
+      // code persisted any string as an enabledSkills key.
+      if (!store.isValidSkillId(body.id)) {
+        return { ok: false, error: store.SKILL_ID_MESSAGE };
+      }
+      cfg.enabledSkills[body.id] = Boolean(body.enabled);
+      await saveConfig(cfg);
       return { ok: true };
     }
 
     case "skills.delete": {
-      const ok = store.deleteSkill(payload.id, payload.scope, currentWorkspace);
-      delete cfg.enabledSkills[payload.id];
-      delete cfg.directInjections[payload.id];
-      saveConfig(cfg);
+      if (!store.isValidSkillId(body.id)) {
+        return { ok: false, error: store.SKILL_ID_MESSAGE };
+      }
+      const ok = store.deleteSkill(body.id, body.scope, currentWorkspace);
+      delete cfg.enabledSkills[body.id];
+      delete cfg.directInjections[body.id];
+      await saveConfig(cfg);
       return { ok };
     }
 
     case "skills.organize": {
+      // Intent: organize reports, it never edits on its own. The proposed text is a
+      // heuristic over someone else's frontmatter, so a rewrite happens only when
+      // the caller asks for it with { apply: true }; every proposal (written or
+      // not) comes back in `changes` with its path and the before/after text.
+      const applyChanges = body.apply === true;
+      // Scope confirmation. `apply` alone means "the workspace scope the panel is
+      // looking at"; rewriting the global corpus needs an explicit scope: "global".
+      const applyScope = body.scope === "global" ? "global" : body.scope === "all" ? "all" : "project";
       const globalSkills = store.scanAllGlobalSkills();
       const projectSkills = currentWorkspace
         ? store.scanSkillsInDir(store.getProjectSkillsDir(currentWorkspace), "project")
         : [];
       const all = [...globalSkills, ...projectSkills];
-      let updatedCount = 0;
+      const changes = [];
 
       const dictionary = {
         "pi-plugin-theme-adaptation": "Purpose-built for native PI-Desktop panels: automatic host light/dark theme adaptation, zero external CDN dependencies and reliable IPC.",
@@ -378,15 +434,37 @@ async function onPanelInvoke(channel, payload = {}) {
           if (!clean.endsWith(".")) clean += ".";
         }
 
-        clean = clean.replace(/\\+"/g, "").replace(/^["']|["']$/g, "").trim();
+        // Report exactly what the writer below will store: it normalises the
+        // description once more (internal double quotes become apostrophes), so
+        // the preview must run that same normalisation instead of its own copy.
+        clean = store.normalizeDescription(clean);
 
         if (clean && clean !== s.desc && s.path) {
-          const ok = store.updateSkillDescription(s.path, clean);
-          if (ok) updatedCount += 1;
+          const scope = s.scope || "global";
+          const inScope = applyScope === "all" || scope === applyScope;
+          changes.push({
+            id: s.id,
+            scope,
+            path: s.path,
+            before: String(s.desc || ""),
+            after: clean,
+            // A global skill this plugin never created is only rewritten when the
+            // caller names the global scope: the button used to rewrite every
+            // scope at once and report it afterwards.
+            applied: applyChanges && inScope ? store.updateSkillDescription(s.path, clean) === true : false
+          });
         }
       }
 
-      return { ok: true, updatedCount, total: all.length };
+      return {
+        ok: true,
+        apply: applyChanges,
+        applyScope,
+        updatedCount: changes.filter((entry) => entry.applied).length,
+        proposedCount: changes.length,
+        total: all.length,
+        changes
+      };
     }
 
     case "learning.list": {
@@ -406,7 +484,7 @@ async function onPanelInvoke(channel, payload = {}) {
 
     case "learning.restore": {
       const gRoot = globalLearningRoot();
-      const restored = learningStore.restoreSkill(gRoot, payload.name);
+      const restored = learningStore.restoreSkill(gRoot, body.name);
       return { ok: true, ...restored };
     }
 
@@ -415,8 +493,21 @@ async function onPanelInvoke(channel, payload = {}) {
   }
 }
 
+/**
+ * Panel entry point. The renderer must only ever handle `{ ok: false, error }`,
+ * so any exception a case throws is turned into that shape instead of rejecting
+ * the RPC.
+ */
+async function onPanelInvoke(channel, payload) {
+  try {
+    return await handlePanelInvoke(channel, payload);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
 async function onLoad(ctx) {
-  loadConfig();
+  await loadConfig();
   await syncLearningConfigFromSettings();
   try {
     learningStore.migrateNestedLearned(globalLearningRoot());
@@ -467,7 +558,7 @@ async function onLoad(ctx) {
   }
 
   if (p && p.services && typeof p.services.register === "function") {
-    await p.services.register({
+    await p.services.register(serviceRecord = {
       id: "skill-reviewer",
       start: () => {
         void pollQueue();
@@ -486,6 +577,15 @@ async function onLoad(ctx) {
 async function onUnload() {
   clearInterval(pollTimer);
   pollTimer = undefined;
+  // The real facade has no services.unregister, so the record itself survives an
+  // unload and a host that re-starts services would resurrect the poller. Stopping
+  // it here (and dropping our own handle) is what actually ends the work.
+  if (serviceRecord && typeof serviceRecord.stop === "function") {
+    try {
+      serviceRecord.stop();
+    } catch {}
+  }
+  serviceRecord = undefined;
   const p = getHostPi();
   if (p && p.services && typeof p.services.unregister === "function") {
     try {
@@ -501,6 +601,7 @@ async function onUnload() {
 }
 
 module.exports = {
+  PLUGIN_VERSION,
   onLoad,
   onUnload,
   onPanelInvoke,

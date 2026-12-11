@@ -1,7 +1,36 @@
 
+const { availableEdgeKinds } = require("./graph.js");
 const { FIELDS, list, scalar } = require("./parse.js");
 
 const DEFAULT_GREP_LIMIT = 200;
+
+/** The hard ceiling for one search: an unbounded limit turns a typo into a hung host. */
+const MAX_GREP_LIMIT = 500;
+
+/** Wall-clock budget for one search when the caller does not name one. */
+const DEFAULT_GREP_BUDGET_MS = 5000;
+
+/**
+ * A monotonic millisecond clock for the budget. `Date.now()` has a coarse tick on
+ * Windows, so a 1 ms budget could pass without ever being observed.
+ */
+const clock =
+	typeof performance !== "undefined" && typeof performance.now === "function"
+		? () => performance.now()
+		: () => Date.now();
+
+/**
+ * Shapes whose regex source makes the engine backtrack exponentially. They are
+ * refused from the pattern text, before `new RegExp` ever runs them: a quantified
+ * group repeated by another quantifier (`(a+)+`, `(.*)*`, `(\w+\s?)+`) hangs the
+ * host on one line of input, and nothing can interrupt it once it starts.
+ */
+const CATASTROPHIC_PATTERNS = [
+	{
+		re: /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*[+*{]/,
+		why: "a quantified group repeated by another quantifier",
+	},
+];
 
 function matchesFilters(fm, filters) {
 	if (filters.type !== undefined && scalar(fm, FIELDS.type) !== filters.type) return false;
@@ -15,38 +44,55 @@ function matchesFilters(fm, filters) {
 
 function buildMatcher(opts) {
 	const ignoreCase = opts.ignoreCase ?? true;
-	if (opts.regex) {
-		const re = new RegExp(opts.pattern, ignoreCase ? "i" : "");
-		return (line) => re.test(line);
+	if (!opts.regex) {
+		if (ignoreCase) {
+			const needle = opts.pattern.toLowerCase();
+			return (line) => line.toLowerCase().includes(needle);
+		}
+		return (line) => line.includes(opts.pattern);
 	}
-	if (ignoreCase) {
-		const needle = opts.pattern.toLowerCase();
-		return (line) => line.toLowerCase().includes(needle);
+	for (const { re, why } of CATASTROPHIC_PATTERNS) {
+		if (re.test(opts.pattern)) {
+			throw new Error(
+				`refusing \`${opts.pattern}\`: ${why} backtracks catastrophically on a single line; rewrite it without nested quantifiers`,
+			);
+		}
 	}
-	return (line) => line.includes(opts.pattern);
+	let compiled;
+	try {
+		compiled = new RegExp(opts.pattern, ignoreCase ? "i" : "");
+	} catch (error) {
+		throw new Error(`the pattern is not a valid regular expression: ${error?.message ?? error}`);
+	}
+	return (line) => compiled.test(line);
 }
 
 /**
- *
+ * One bounded search: at most MAX_GREP_LIMIT matches, and a wall-clock budget so a
+ * slow pattern cannot hold the host.
  */
 function grepSpecs(entries, opts) {
 	const requested = Math.trunc(opts.limit ?? DEFAULT_GREP_LIMIT);
-	const limit = requested > 0 ? requested : DEFAULT_GREP_LIMIT;
+	const limit = Math.min(requested > 0 ? requested : DEFAULT_GREP_LIMIT, MAX_GREP_LIMIT);
+	const budgetMs = Number(opts.budgetMs ?? DEFAULT_GREP_BUDGET_MS);
+	const deadline = Number.isFinite(budgetMs) && budgetMs > 0 ? clock() + budgetMs : Infinity;
 	const matcher = buildMatcher(opts);
 	const matches = [];
+	const stop = (reason) => ({ matches, truncated: true, reason, limit });
 	for (const entry of entries) {
 		if (!matchesFilters(entry.frontmatter, opts)) continue;
 		const lines = entry.content.split("\n");
 		for (let i = 0; i < lines.length; i++) {
+			if (clock() >= deadline) return stop("budget");
 			const raw = i === 0 ? (lines[0] ?? "").replace(/^\ufeff/, "") : (lines[i] ?? "");
 			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
 			if (matcher(line)) {
-				if (matches.length >= limit) return { matches, truncated: true };
+				if (matches.length >= limit) return stop("limit");
 				matches.push({ path: entry.path, line: i + 1, snippet: line.trim() });
 			}
 		}
 	}
-	return { matches, truncated: false };
+	return { matches, truncated: false, reason: null, limit };
 }
 
 const SLICE_DIRECTIONS = ["subtree", "ancestors", "neighbors"];
@@ -100,6 +146,10 @@ function graphSlice(graph, opts) {
 		);
 	} else {
 		const edge = opts.edge ?? FIELDS.dependsOn;
+		const available = availableEdgeKinds(graph);
+		if (!available.includes(edge)) {
+			throw new Error(`Unknown edge kind "${edge}"; expected one of: ${available.join(", ")}.`);
+		}
 		walk((id) => {
 			const out = (graph.forward[edge].get(id) ?? []).map((to) => ({
 				to,
@@ -121,4 +171,4 @@ function graphSlice(graph, opts) {
 	return { root: opts.root, direction: opts.direction, nodes, edges, missing: [...missing] };
 }
 
-module.exports = { DEFAULT_GREP_LIMIT, grepSpecs, SLICE_DIRECTIONS, graphSlice };
+module.exports = { DEFAULT_GREP_LIMIT, MAX_GREP_LIMIT, grepSpecs, SLICE_DIRECTIONS, graphSlice };

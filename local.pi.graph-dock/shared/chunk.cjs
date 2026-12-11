@@ -84,7 +84,10 @@ function normalizeOptions(options) {
   if (maxChunks <= 0) maxChunks = DEFAULTS.maxChunks;
 
   const version = Math.max(1, wholeNumber(opts.version, DEFAULTS.version) || DEFAULTS.version);
-  return { target, overlap, maxChunks, version };
+  // The file the text came from, when the caller knows it: two byte-identical
+  // files must not share a chunk id.
+  const where = typeof opts.path === "string" ? opts.path : "";
+  return { target, overlap, maxChunks, version, path: where };
 }
 
 /* --------------------------------------------------------------- measurement */
@@ -349,8 +352,14 @@ function build(text, opts) {
   const fenceList = fences(text);
   const ends = segments(text, target).map((piece) => piece.end);
   // Provenance: content + where + which settings produced it. Re-chunking under
-  // a different target or version must not reuse an id.
-  const fingerprint = crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
+  // a different target or version must not reuse an id, and neither may two
+  // byte-identical files: an id that named only the text collided for every
+  // copy of a boilerplate file, so the path is part of it when the caller knows
+  // the path.
+  const digest = crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
+  const where = typeof opts.path === "string" && opts.path
+    ? `${crypto.createHash("sha256").update(opts.path, "utf8").digest("hex").slice(0, 8)}-`
+    : "";
 
   const chunks = [];
   const push = (start, end) => {
@@ -358,7 +367,7 @@ function build(text, opts) {
     const endLine = Math.max(startLine, lineOf(lineList, Math.max(start, end - 1)));
     const heading = headingAt(headingList, start);
     chunks.push({
-      id: `${fingerprint}-${bytes[start]}-${version}`,
+      id: `${where}${digest}-${bytes[start]}-${version}`,
       index: chunks.length,
       startByte: bytes[start],
       endByte: bytes[end],
@@ -449,4 +458,4 @@ function mergeOverlappingStrings(a, b) {
   return left + right;
 }
 
-module.exports = { DEFAULTS, SEPARATOR_LADDER, chunkText, mergeOverlappingStrings };
+module.exports = { DEFAULTS, chunkText, mergeOverlappingStrings };

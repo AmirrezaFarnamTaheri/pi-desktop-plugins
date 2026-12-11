@@ -87,7 +87,6 @@ function readPrefs() {
       Array.isArray(parsed.expanded) ? parsed.expanded.filter((id) => typeof id === "string") : [],
     );
     state.showEmpty = parsed.showEmpty === true;
-  state.revealKeys = parsed.revealKeys !== false;
   } catch {
     state.expanded = new Set();
     state.showEmpty = false;
@@ -98,7 +97,7 @@ function writeExpanded() {
   try {
     window.localStorage.setItem(
       PREFS_KEY,
-      JSON.stringify({ expanded: [...state.expanded], showEmpty: state.showEmpty, revealKeys: state.revealKeys }),
+      JSON.stringify({ expanded: [...state.expanded], showEmpty: state.showEmpty }),
     );
   } catch {
     /* a dock that cannot persist a fold state still works */
@@ -170,9 +169,10 @@ function keyRow(provider, row) {
     badge.title = "Ready";
   }
 
-  // Reveal the key itself, one audited bulk call per provider row.
+  // The row shows the key's digest, exactly as the panel's hidden state does: the
+  // secret itself reaches the DOM only when "copy" asks for it, at click time.
   const secretCell = item.querySelector(".key-secret");
-  if (secretCell) secretCell.dataset.keyId = row.id;
+  if (secretCell) secretCell.textContent = row.masked || "";
 
   const meter = item.querySelector(".meter");
   if (row.remainingShare === null || row.remainingShare === undefined) {
@@ -219,7 +219,13 @@ function keyRow(provider, row) {
   copyBtn.addEventListener("click", () => {
     void (async () => {
       try {
-        const result = await call("keypool.revealKey", { providerId: provider.providerId, keyId: row.id });
+        // The click is the whole reason this call exists; say so, so the plugin's
+        // audit line is a fact about a person and not about a timer.
+        const result = await call("keypool.revealKey", {
+          providerId: provider.providerId,
+          keyId: row.id,
+          operator: true,
+        });
         const ok = await copyText(result.data.secret);
         setStatus(ok ? "info" : "error", ok ? `${row.label || row.id}: copied.` : "Could not access the clipboard.");
       } catch (error) {
@@ -359,21 +365,10 @@ function providerRow(provider) {
   footer.appendChild(addBtn);
   body.insertBefore(footer, hint);
 
-  if (state.revealKeys !== false && view.total > 0) {
-    void call("keypool.revealAll", { providerId: provider.providerId })
-      .then((result) => {
-        const secrets = (result.data && result.data.secrets) || {};
-        for (const cell of fragment.querySelectorAll(".key-secret")) {
-          const secret = secrets[cell.dataset.keyId];
-          if (!secret) continue;
-          cell.textContent = secret;
-          cell.title = secret;
-        }
-      })
-      .catch(() => {
-        /* the fingerprint stays if the reveal fails */
-      });
-  }
+  // No bulk reveal: the dock has no switch to ask for one, and a reveal from a
+  // render is a reveal nobody requested — it printed every key of every pool into
+  // a tooltip on each three-second poll. The row shows the key's digest; "copy"
+  // is the one click that fetches a single key.
 
   hint.textContent = view.total === 0
     ? "Use ＋ add keys below, or ⤢ for the full panel."

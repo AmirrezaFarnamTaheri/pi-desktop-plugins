@@ -1,7 +1,7 @@
 "use strict";
 
 // Model limits: an account that hit a limit is cooled for every ticket, launches move to a healthy model at
-// once, and the worker definitions carry host fallback models on other accounts.
+// once, and the cooldown ends at the reset time the worker reported rather than at a flat guess.
 
 const { describe, it, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
@@ -98,17 +98,12 @@ describe("model limits", () => {
     assert.equal(b.launch[0].model, from);
   });
 
-  it("worker definitions carry host fallback models: one per account, never the first choice's account", async () => {
+  it("the worker definition keeps its thinking level and pins no fallback models", async () => {
     const env = await setup();
     const file = fs.readFileSync(path.join(env.dirs.home, ".agents/subagents/superagent-writer.md"), "utf8");
-    const m = /^fallbackModels: \[(.*)\]$/m.exec(file);
-    assert.ok(m, "the code worker has fallbackModels");
-    const list = m[1].split(", ");
-    const accounts = list.map(account);
-    assert.equal(new Set(accounts).size, accounts.length, "one model per account");
+    assert.match(file, /^thinkingLevel: \S+$/m);
+    assert.doesNotMatch(file, /^fallbackModels:/m, "the key pool owns account failover, the host moves the worker itself");
     const preview = await env.call("models", { tasks: [{ type: "code", requirements: {} }] });
-    const primary = JSON.stringify(preview).match(/"model":"([^"]+)"/)[1];
-    assert.ok(!accounts.includes(account(primary)), "not on the first choice's account");
-    assert.match(file, /^thinkingLevel: \S+\nfallbackModels:/m);
+    assert.ok(preview.routes[0].fallbacks.length, "the orchestrator still gets the next model of the chain");
   });
 });

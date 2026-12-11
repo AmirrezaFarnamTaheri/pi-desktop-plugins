@@ -26,6 +26,21 @@ const DEFAULT_TTL_MS = 120000;
 const MAX_KEY_CHARS = 512;
 
 /**
+ * Per-sighting token for a payload the gate cannot serialise.
+ *
+ * Every unreadable payload used to share the key `<unreadable>`, so a second,
+ * *different* action the user never saw confirmed the first. An unreadable
+ * payload is not confirmable at all now: each sighting gets its own marker, so it
+ * cannot match another one — or itself. Failing closed is the only safe reading
+ * of "the gate cannot see what this action is".
+ */
+let unreadableSerial = 0;
+function unreadableMarker() {
+  unreadableSerial += 1;
+  return `"<unreadable:${unreadableSerial}>"`;
+}
+
+/**
  * Nesting past which a subtree is digested instead of walked. The digest keeps two
  * deep payloads distinct; only what JSON itself cannot render shares a marker.
  */
@@ -52,9 +67,9 @@ function canonicalKey(action) {
       : text;
   } catch {
     // Nothing here is trusted input. A getter that throws or a toJSON that throws
-    // must still yield a key; the marker is deliberately not a serialization any
-    // well-formed action can produce, so it only collides with other unreadables.
-    return "<unreadable>";
+    // must still yield a key, and the marker is per sighting, so an action the
+    // gate cannot read never confirms another one — or itself.
+    return unreadableMarker();
   }
 }
 
@@ -91,7 +106,18 @@ function encode(value, depth, seen) {
     text = `[${value.map((item) => encode(item, depth + 1, seen)).join(",")}]`;
   } else {
     const keys = Object.keys(value).sort();
-    text = `{${keys.map((key) => `${JSON.stringify(key)}:${encode(value[key], depth + 1, seen)}`).join(",")}}`;
+    text = `{${keys.map((key) => {
+      const mark = seen.length;
+      try {
+        return `${JSON.stringify(key)}:${encode(value[key], depth + 1, seen)}`;
+      } catch {
+        // A throwing getter is unreadable, so it gets a per-sighting marker: two
+        // different unreadable payloads must never share one confirm key. The
+        // throw must not leave a half-registered ancestor behind either.
+        seen.length = mark;
+        return `${JSON.stringify(key)}:${unreadableMarker()}`;
+      }
+    }).join(",")}}`;
   }
   seen.pop();
   return text;

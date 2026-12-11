@@ -1,5 +1,5 @@
 
-const { buildGraph, LINK_KINDS, linkTargets } = require("./graph.js");
+const { availableEdgeKinds, buildGraph, LINK_KINDS, linkTargets } = require("./graph.js");
 const {
 	FIELD_ORDER,
 	FIELDS,
@@ -17,7 +17,7 @@ const {
 	serializeFrontmatter,
 	updateFrontmatterText,
 } = require("./parse.js");
-const { DEFAULT_GREP_LIMIT, graphSlice, grepSpecs, SLICE_DIRECTIONS } = require("./query.js");
+const { DEFAULT_GREP_LIMIT, MAX_GREP_LIMIT, graphSlice, grepSpecs, SLICE_DIRECTIONS } = require("./query.js");
 const {
 	IGNORED_DIRS,
 	SPEC_FILE_EXTENSION,
@@ -30,6 +30,7 @@ const { isValid, validateGraph } = require("./validate.js");
 module.exports = {
 	// graph
 	buildGraph,
+	availableEdgeKinds,
 	LINK_KINDS,
 	linkTargets,
 	// parse
@@ -50,6 +51,7 @@ module.exports = {
 	updateFrontmatterText,
 	// query
 	DEFAULT_GREP_LIMIT,
+	MAX_GREP_LIMIT,
 	graphSlice,
 	grepSpecs,
 	SLICE_DIRECTIONS,

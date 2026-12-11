@@ -67,6 +67,7 @@ const {
 } = require("./lib/model-routing");
 const { createPersonaManager } = require("./lib/personas");
 const { createStateStore, isMissingPath } = require("./lib/state-store");
+const { resetAtMs, DEFAULT_COOLDOWN_MS } = require("./lib/limit-reset");
 
 
 const SOURCE = "chat";
@@ -82,7 +83,7 @@ const TRANSIENT = /\b(408|5\d\d)\b|timed? ?out|timeout|ECONN|ETIMEDOUT|socket|ne
 const TURN_RETRIES = 3; // attempts of one turn after passing failures
 const GO_ON_LIMIT = 2; // turns that may end in `progress` in a row before the ticket idles
 const STALE_TURN_MS = 90 * 60 * 1000; // a turn running longer was cut off (workers stop at 60 min)
-const LIMIT_COOLDOWN_MS = 15 * 60 * 1000; // a provider account that hit a limit gets no new launch for this long
+const LIMIT_COOLDOWN_MS = DEFAULT_COOLDOWN_MS; // without a stated reset: how long an account that hit a limit gets no new launch
 /** The lines the host adds to a sub-agent result when a model failed and it moved on: `Model <key> failed (<CODE>): <message>`. */
 const MODEL_FAILED = /Model (\S+) failed \(([A-Z_]+)\):\s*([^\n]*)/g;
 const GATEWAY_NAME = "superagent"; // Setup step 1: installs the workers and returns the configuration
@@ -156,9 +157,17 @@ function roleSection(type) {
   }
 }
 
+/** The stored settings exactly as the host returns them. */
+async function rawSettings() {
+  return (await pi.plugin.getSettings()) || {};
+}
+
 /** Settings with defaults; a malformed value falls back to its default rather than failing a call. */
 async function settings() {
-  const s = (await pi.plugin.getSettings()) || {};
+  return normalizeSettings(await rawSettings());
+}
+
+function normalizeSettings(s) {
   const policy = isObj(s.policy) ? s.policy : {};
   const rules = Array.isArray(policy.rules) ? policy.rules.filter((r) => isObj(r) && RULE_ID_RE.test(str(r.id)) && str(r.instruction).trim()) : DEFAULT_RULES;
   const part = isObj(policy.sources) && isObj(policy.sources[SOURCE]) ? policy.sources[SOURCE] : {};
@@ -227,7 +236,7 @@ const briefFile = (id, n) => `${ticketDir(id)}/turn-${n}.md`;
 const reportFile = (id, n) => `${ticketDir(id)}/report-${n}.md`;
 const quote = (text) => str(text).split("\n").map((l) => `> ${l}`).join("\n");
 
-const { emptyState, loadState, saveState, nextId, readOrNull } = createStateStore({ getPi: () => pi, stateFile: STATE_FILE });
+const { emptyState, loadState, saveState, isUncommitted, nextId, readOrNull } = createStateStore({ getPi: () => pi, stateFile: STATE_FILE });
 
 /** Words as a reader counts them; each CJK character counts as one. */
 function wordCount(text) {
@@ -567,27 +576,7 @@ function setVcs(state, repo, value) {
   else (state.repos ||= {})[repo] = value;
 }
 
-/**
- * Look for git in the folder itself, so writers need not wait for a worker to confirm it: a `.git` folder with a
- * HEAD file, or a `.git` file that points at the git dir (a worktree or submodule). A found repository wins over
- * an earlier "none". Nothing found leaves the state as it is: the folder may sit inside a repository above it.
- */
-async function probeGit(state, repo) {
-  if (vcsOf(state, repo) === "git") return;
-  const at = (p) => (repo ? `${repo}/${p}` : p);
-  let found = false;
-  try {
-    found = /^(ref:|[0-9a-f]{40})/.test(str(await pi.fs.readText(at(".git/HEAD"))).trim());
-  } catch {}
-  if (!found) {
-    try {
-      found = /^gitdir:/.test(str(await pi.fs.readText(at(".git"))).trim());
-    } catch {}
-  }
-  if (found) setVcs(state, repo, "git");
-}
-
-/** Worktrees may run side by side once git is found in the ticket's repository, or when the person says so. */
+/** Worktrees may run side by side once a worker reports git in the ticket's repository, or when the person says so. */
 const parallelWriters = (cfg, state, repo = "") => cfg.isolation === "worktree" || (cfg.isolation === "auto" && vcsOf(state, repo) === "git");
 
 /** Fix where a writer ticket works, at its first launch: its own worktree and branch, or the shared checkout. */
@@ -614,10 +603,15 @@ const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.sta
 /** Limits apply per provider account: the part of a model key before the first `/`. */
 const accountOf = (model) => str(model).split("/")[0];
 
-/** Remember that an account hit a limit, so no ticket starts on it again until the cooldown ends. */
+/**
+ * Remember that an account hit a limit, so no ticket starts on it again before its reset. The failure
+ * text usually names that reset ("try again in 2m0s", "retry-after: 120"); the key pool parses it, and
+ * the flat cooldown only stands when nothing is named.
+ */
 function coolAccount(state, model, reason) {
   if (!model || model === "inherit") return;
-  (state.cooldown ||= {})[accountOf(model)] = { model, until: new Date(Date.now() + LIMIT_COOLDOWN_MS).toISOString(), reason: str(reason).slice(0, 200), at: now() };
+  const until = resetAtMs(reason) ?? Date.now() + LIMIT_COOLDOWN_MS;
+  (state.cooldown ||= {})[accountOf(model)] = { model, until: new Date(until).toISOString(), reason: str(reason).slice(0, 200), at: now() };
 }
 
 /** Whether a model's account is in its cooldown; an ended cooldown is removed. */
@@ -914,10 +908,6 @@ async function promote(state, cfg, out) {
     }
   }
   pending.sort((x, y) => Number(y[2].priority) - Number(x[2].priority) || x[2].seq - y[2].seq);
-  // look for git where writers wait, so they need not run one at a time until a worker confirms it
-  if (cfg.isolation === "auto") {
-    for (const repo of new Set(pending.filter(([t]) => writes(t)).map(([t]) => repoOf(t)))) await probeGit(state, repo);
-  }
   for (const [t, a, turn] of pending) {
     if (t.merge && t.merge.state === "merging") continue; // its branch is being merged: the turn waits
     if (afterOpen(state, t).length) continue; // it needs the results of tickets that have not ended yet
@@ -1441,16 +1431,29 @@ function restartAssignment(state, t, recovery, reason) {
   next.turns.push({ n, kind: "work", priority: false, state: "pending", createdAt: now(), seq: nextSeq(), attempts: 0, inputs: [], brief: briefFile(t.id, n), report: reportFile(t.id, n) });
 }
 // ---------- worker persona lifecycle ----------
-const { installPersonas, removePersonas, syncPersonas, personaFallbacks, getStatus: getPersonaStatus } = createPersonaManager({
-  getPi: () => pi,
+const { installPersonas, removePersonas, syncPersonas, getStatus: getPersonaStatus } = createPersonaManager({
   sourceDir: path.join(__dirname, "subagents"),
-  accountOf,
 });
 
 // ---------- tool helpers ----------
-/** Load, sweep (expired Evals, outdated Evals, cut-off turns), run, launch into free slots, save. */
-async function withState(fn) {
-  const cfg = await settings();
+/**
+ * Load, sweep (expired Evals, outdated Evals, cut-off turns), run, launch into free slots, save. A second
+ * host process on the same workspace can commit a revision between our load and our save: the CAS refusal
+ * then means "reload and redo", so the whole transaction runs once more on the newer revision.
+ * `options.cfg` carries settings that are about to be stored (config set): the effects and the launches of
+ * this call already follow them, while the settings themselves are written only after the state commits.
+ */
+async function withState(fn, options = {}) {
+  try {
+    return await stateTransaction(fn, options);
+  } catch (e) {
+    if (!e || e.code !== "STATE_CONFLICT") throw e;
+    return stateTransaction(fn, options);
+  }
+}
+
+async function stateTransaction(fn, options) {
+  const cfg = options.cfg || await settings();
   const state = await loadState();
   const out = freshOut();
   if (!cfg.paused && !state.pausedAt) {
@@ -1463,7 +1466,8 @@ async function withState(fn) {
   await scheduleMerges(state, cfg, out);
   await promote(state, cfg, out);
   // Persist the completed ticket before removing the evidence needed to recover it.
-  await saveState(state);
+  // A read-only call on a fresh workspace changed nothing, so it commits nothing: no state file, no recovery copy.
+  if (!isUncommitted(state)) await saveState(state);
   if (await cleanupEnded(state, cfg, out)) {
     try { await saveState(state); }
     catch {
@@ -1812,8 +1816,9 @@ async function superConfig(args) {
   const action = a.action || "get";
   if (action !== "get" && action !== "set") fail('action must be "get" or "set"');
   const before = await settings();
+  let patch = null;
   if (action === "set") {
-    const patch = {};
+    patch = {};
     if (a.clear === true) Object.assign(patch, { roleModels: {}, modelProfiles: {}, excludeModels: [], modelNotes: [] });
     const policy = JSON.parse(JSON.stringify(before.policy));
     let policyTouched = false;
@@ -1907,14 +1912,15 @@ async function superConfig(args) {
       }
       patch.promptRevision = before.promptRevision + 1;
     }
-    await pi.plugin.setSettings(patch);
   }
-  const cfg = await settings();
+  // A set is committed to the state first and stored here only afterwards: a patch that cannot be applied
+  // would otherwise stay in the settings with none of its effects (policy, requeues, pause deadline) applied.
+  const cfg = patch ? normalizeSettings({ ...await rawSettings(), ...patch }) : before;
   const catalog = await loadCatalog();
-  // the installed worker definitions carry the thinking level and the fallback models; keep them in line with the settings
-  await syncPersonas(cfg.excludeThinking, personaFallbacks(catalog.entries, cfg));
+  // a get only reads: the worker definitions follow the settings when they are set, at load and on the first call
+  if (patch) await syncPersonas(cfg.excludeThinking);
   const ctx = routingContext(catalog.entries, cfg);
-  return withState(async (state, _cfg, out) => {
+  const shown = await withState(async (state, cfg, out) => {
     if (action === "set") {
       const from = policyVersion(before);
       const to = policyVersion(cfg);
@@ -1952,7 +1958,7 @@ async function superConfig(args) {
       cleanupTickets: cfg.cleanupTickets,
       writers: parallelWriters(cfg, state) ? "in parallel, each in its own git worktree; a merge worker lands their branches"
         : cfg.isolation === "serial" || state.vcs === "none" ? "one at a time in the shared checkout"
-          : "one at a time until git is found in the workspace (or a worker confirms it), then in parallel worktrees",
+          : "one at a time until a worker reports git in the workspace, then in parallel worktrees",
       repos: Object.fromEntries(Object.entries(state.repos || {}).map(([r, v]) => [r, parallelWriters(cfg, state, r) ? "parallel worktrees" : v === "none" ? "one writer at a time" : "unknown"])),
       cooldown: Object.fromEntries(Object.entries(state.cooldown || {}).filter(([, c]) => Date.parse(c.until) > Date.now()).map(([acct, c]) => [acct, `rate-limited until ${c.until} (${c.model})`])),
       roleModels: cfg.pins, overrides: cfg.profiles, exclude: cfg.exclude, excludeThinking: cfg.excludeThinking, notes: cfg.notes,
@@ -1963,7 +1969,12 @@ async function superConfig(args) {
     };
     for (const name of strList(a.show)) if (TEAM_KEYS[name]) shown[`team_${name}`] = teamText(cfg, name);
     return shown;
-  });
+  }, { cfg });
+  if (patch) {
+    try { await pi.plugin.setSettings(patch); }
+    catch (e) { fail(`the workflow state was committed but the settings could not be saved (${str(e && e.message) || e}); a config get shows the stored settings`, "SETTINGS_NOT_SAVED"); }
+  }
+  return shown;
 }
 
 async function superModels(args) {
@@ -2006,7 +2017,7 @@ async function superIntake(args) {
       state.threads[key] = thread;
     }
     const trigger = {
-      id: nextId(state, "m"), source: SOURCE, threads: [thread.key], actor: { source: SOURCE, id: str(a.actor).trim() || PERSON },
+      id: nextId(state, "m"), source: SOURCE, threads: [thread.key], actor: { source: SOURCE, id: PERSON },
       human: true, ...(a.addressed === false ? {} : { addressed: "direct" }), at: now(), text,
     };
     state.triggers[trigger.id] = trigger;
@@ -2220,7 +2231,7 @@ async function ticketReport(state, cfg, a, out) {
   const { a: asg, turn } = turnOf(t, n);
   // the host may have hit a limit and moved the worker to a fallback model: no new launch goes to that account for a while
   const limited = learnLimits(state, [a.failures, a.error, a.text].map(str).join("\n"));
-  if (limited.length) out.warnings.push(`rate-limited, cooling for ${LIMIT_COOLDOWN_MS / 60000} min: ${limited.join(", ")}`);
+  if (limited.length) out.warnings.push(`rate-limited, cooling until the reported reset: ${limited.map((m) => `${m} until ${(state.cooldown[accountOf(m)] || {}).until}`).join(", ")}`);
   if (!turn) fail(`ticket ${t.id} has no turn ${n}`);
   if (turn.state === "ended") return { ticket: t.id, stage: stageLabel(t), note: `turn ${n} is already recorded (${turn.outcome})`, handoff: { kind: "none" } };
   if (turn.state === "pending") fail(`turn ${n} of ${t.id} was never launched`);
@@ -2665,18 +2676,15 @@ const TOOLS = [
   },
 ];
 
-/** The persona install inputs: the stored excludeThinking and the fallback models of each worker. */
+/** The persona install input: the stored excludeThinking. */
 async function personaInputs() {
   let exclude = DEFAULT_EXCLUDE_THINKING;
-  let fallbacks = {};
   try {
-    const cfg = await settings();
-    exclude = cfg.excludeThinking;
-    fallbacks = personaFallbacks((await loadCatalog()).entries, cfg);
+    exclude = (await settings()).excludeThinking;
   } catch {
-    // settings unreadable: install with the default exclusions and no fallbacks
+    // settings unreadable: install with the default exclusions
   }
-  return { exclude, fallbacks };
+  return { exclude };
 }
 
 /**
@@ -2684,8 +2692,8 @@ async function personaInputs() {
  * worker installed later (on the first gateway call) is "Unknown subagent" for that whole session.
  */
 async function installPersonasAtLoad() {
-  const { exclude, fallbacks } = await personaInputs();
-  await syncPersonas(exclude, fallbacks);
+  const { exclude } = await personaInputs();
+  await syncPersonas(exclude);
 }
 
 /** Refresh the personas on the first gateway call of this load (catalog and settings are surely readable by then). */
@@ -2693,8 +2701,8 @@ let personasReady = false;
 async function ensurePersonas() {
   if (personasReady) return;
   personasReady = true;
-  const { exclude, fallbacks } = await personaInputs();
-  await syncPersonas(exclude, fallbacks);
+  const { exclude } = await personaInputs();
+  await syncPersonas(exclude);
 }
 
 /** The operation key of each team tool inside the gateway's arguments: `superagent({ intake: {…} })`. */

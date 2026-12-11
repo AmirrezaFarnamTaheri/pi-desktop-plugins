@@ -31,6 +31,12 @@ function createAuthStore(getDataPath) {
       throw storageError();
     }
   }
+  /**
+   * `mode: 0o600` is a POSIX-only guarantee: Windows ignores it, and no
+   * DPAPI/safeStorage is used here, so on Windows any process running as the
+   * same user can read the key beside the ciphertext. The mode is still passed
+   * so a POSIX host gets the protection it names.
+   */
   async function keyFor(p, create) {
     let key = await read(p.key, 32);
     if (!key && create) {

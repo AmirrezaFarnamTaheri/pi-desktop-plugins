@@ -78,9 +78,23 @@ function log(level, message) {
 
 /* --------------------------------------------------------------- persistence */
 
+/**
+ * The plugin's own data directory, as `getDataPath()` resolved it.
+ *
+ * `getDataPath()` is asynchronous, so the directory is cached here once; anything
+ * that needs it later (`appProviderDbPath`) reads this instead of calling the hook
+ * again and joining a promise.
+ */
+let pluginDataDir = null;
+
+/** Where the pool files live when the host has not answered yet. */
+function fallbackDataDir() {
+  return path.join(__dirname, "data");
+}
+
 async function initStore() {
   if (store) return store;
-  let dir = path.join(__dirname, "data");
+  let dir = fallbackDataDir();
   const api = hostPi();
   if (api && api.plugin && typeof api.plugin.getDataPath === "function") {
     try {
@@ -90,6 +104,7 @@ async function initStore() {
       log("warn", `could not resolve the plugin data directory: ${error && error.message}`);
     }
   }
+  pluginDataDir = dir;
   // One bad byte must not take the pool out of service: the reader quarantines a
   // file it cannot parse, falls back to `.bak`, and `reportStorageRepair` says
   // which path was taken.
@@ -98,19 +113,43 @@ async function initStore() {
 }
 
 /**
+ * Per-provider recovery notes, so the panel can say "recovered from backup; the
+ * newest save is in <file>" instead of a log line nobody reads.
+ */
+const recoveryNotes = new Map();
+
+/**
  * `lib/storage.js` repairs an unreadable pool file instead of throwing, so the
- * pool keeps rotating; the path it took is reported here rather than in a UI,
- * because the operator's repair action is the same either way: look at the file
- * names this line prints.
+ * pool keeps rotating; the path it took is reported here, kept for the panel, and
+ * (for a `.bak` recovery) says explicitly that the backup is one save behind: the
+ * newest save survives only in the quarantined file.
  */
 function reportStorageRepair(report) {
   const name = path.basename(report.file);
   const bad = report.quarantined ? path.basename(report.quarantined) : null;
+  const providerId = name.replace(/\.json$/, "");
+  if (report.source === "lock") {
+    log("warn", `${name}: cleared an abandoned lock (${report.reason}); the next writer proceeds`);
+    return;
+  }
+  recoveryNotes.set(providerId, {
+    source: report.source === "backup" ? "backup" : "empty",
+    reason: report.reason || null,
+    quarantined: bad,
+    // A backup is one save behind the file it replaced, so a recovery from it
+    // loses the newest save. It is never silently gone: the bytes are in the
+    // quarantined file, and this is the only place that says which.
+    droppedSave: report.droppedSave ? path.basename(report.droppedSave) : null,
+    at: Date.now(),
+  });
   if (report.source === "backup") {
     log(
       "warn",
       `${name} could not be parsed (${report.reason}); recovered from ${path.basename(report.backup)}` +
-        (bad ? `, the bad copy is ${bad}` : ""),
+        (bad ? `, the bad copy is ${bad}` : "") +
+        (report.droppedSave
+          ? `; the newest save is not in the recovered document and is kept in ${path.basename(report.droppedSave)}`
+          : ""),
     );
     return;
   }
@@ -119,6 +158,20 @@ function reportStorageRepair(report) {
     `${name} could not be parsed (${report.reason}) and there is no usable backup; starting from an empty pool` +
       (bad ? `, the bad copy is ${bad}` : ""),
   );
+}
+
+/** How long a repair note stays on the card: long enough to be read, not forever. */
+const RECOVERY_NOTE_TTL_MS = 10 * 60_000;
+
+/** The repair note for one provider, or null when there is nothing to report. */
+function recoveryNote(providerId, now) {
+  const note = recoveryNotes.get(providerId);
+  if (!note) return null;
+  if (Number(now) - Number(note.at) > RECOVERY_NOTE_TTL_MS) {
+    recoveryNotes.delete(providerId);
+    return null;
+  }
+  return { ...note };
 }
 
 function requireStore() {
@@ -186,7 +239,7 @@ function assignKey(providerId, options = {}) {
 
 function assignKeyLocked(providerId, options) {
   const preset = presets.getPreset(providerId);
-  if (!preset) throw new Error(`Unknown key pool provider: ${providerId}`);
+  if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
 
   const providerPool = readPool(providerId);
   if (providerPool.keys.length === 0) {
@@ -207,8 +260,17 @@ function assignKeyLocked(providerId, options) {
 
   const route = accounts.routeSession(providerPool, { now, sessionId, committed });
   if (route.reason === "deny_no_midstream_rotate") {
+    // Three different situations produce this refusal, and only one of them is a
+    // session whose key went away. Saying "the key serving this session became
+    // unavailable" for a committed call that named no session described a key that
+    // never existed, and sent the operator looking for the wrong problem.
+    const pinned = sessionId && providerPool.affinity ? Object.hasOwn(providerPool.affinity, sessionId) : false;
     throw new Error(
-      `${preset.name}: the key serving this session became unavailable. Retry to continue on another key.`,
+      !sessionId
+        ? `${preset.name}: this committed response did not identify its session, so no key can be tied to it. Start a new request.`
+        : !pinned
+          ? `${preset.name}: this session has no key on record for a response that already started. Start a new request.`
+          : `${preset.name}: the key serving this session became unavailable. Retry to continue on another key.`,
     );
   }
 
@@ -231,7 +293,25 @@ function assignKeyLocked(providerId, options) {
 
   // A degraded preview is not permission to issue a throttled credential.
   if (selection.degraded || !eligible.has(selection.key.id)) {
-    throw new Error(`${preset.name}: all enabled keys are unavailable or in cooldown. Wait for recovery or inspect the Key Pool panel.`);
+    // The message has to describe the *pool*, not the one key `selectKey` happened to
+    // hand back. For a fully benched pool that key is the one with the shortest
+    // cooldown, so quoting it claimed "every enabled key is out of request budget"
+    // while another key still had budget and recovered in minutes — and the deadline
+    // it printed was the wrong one. Counts and the next recovery come from every
+    // enabled key, and the timestamp is validated before it is formatted (`1e20`
+    // passes normalisation and used to throw a RangeError out of this hook).
+    const outlook = pool.recoveryOutlook(providerPool, now);
+    const nextAt = pool.formatTimestamp(outlook.nextAt);
+    throw new Error(
+      outlook.allExhausted
+        ? `${preset.name}: every enabled key is out of request budget. ` +
+          (nextAt
+            ? `The next reset is at ${nextAt}. Wait for it, or add a key in the Key Pool panel.`
+            : `No usable reset time was reported, so wait or add a key in the Key Pool panel.`)
+        : `${preset.name}: all enabled keys are unavailable or in cooldown. ` +
+          (nextAt ? `The next key recovers at ${nextAt}. ` : "") +
+          `Wait for recovery or inspect the Key Pool panel.`,
+    );
   }
   pool.noteAssign(providerPool, selection.key.id, now);
   if (sessionId) accounts.pinSession(providerPool, sessionId, selection.key.id);
@@ -271,12 +351,16 @@ const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0 };
  */
 async function probeOne(providerId, keyId) {
   const preset = presets.getPreset(providerId);
-  if (!preset) throw new Error(`Unknown key pool provider: ${providerId}`);
+  if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
   const api = hostPi();
   const fetch = api && api.net && typeof api.net.fetch === "function" ? api.net.fetch.bind(api.net) : null;
 
   const providerPool = readPool(providerId);
-  const targets = keyId ? [pool.findKey(providerPool, keyId)].filter(Boolean) : providerPool.keys.slice();
+  // A named key that does not exist is an error, exactly as it is for enable,
+  // disable, resetCooldown and remove. It used to answer `{ok: true, probed: 0}`,
+  // which reads as "checked, nothing to report" for a key nobody has.
+  if (keyId && !pool.findKey(providerPool, keyId)) throw new Error(`Unknown key: ${describeId(keyId)}`);
+  const targets = keyId ? [pool.findKey(providerPool, keyId)] : providerPool.keys.slice();
   if (targets.length === 0) return { ok: true, probed: 0, results: [] };
 
   const results = [];
@@ -400,6 +484,27 @@ async function probeOne(providerId, keyId) {
   return { ok: true, probed: results.length, results, pool: pool.poolView(latest, Date.now()) };
 }
 
+/**
+ * The one key a fully benched pool is worth probing, or an empty list.
+ *
+ * A key is benched by either gate — a cooldown, or a quota reset still in the
+ * future — and it only becomes usable when the later of the two has passed, which
+ * is `pool.recoveryDeadline`. At most one key comes back: this runs on a one-minute
+ * timer and is a courtesy to a credential that may have been benched in error, not
+ * a way to keep hammering a provider.
+ */
+function soonestRecovering(providerPool, now) {
+  const enabled = providerPool.keys.filter((key) => key.enabled);
+  if (enabled.length === 0) return [];
+  if (enabled.some((key) => pool.isEligible(key, now))) return [];
+  return [...enabled]
+    .sort(
+      (left, right) =>
+        pool.recoveryDeadline(left, now) - pool.recoveryDeadline(right, now) ||
+        left.id.localeCompare(right.id),
+    )
+    .slice(0, 1);
+}
 /** Probe the keys that have never been checked or have gone stale. */
 async function autoProbeTick() {
   if (autoProbeRunning) return;
@@ -423,7 +528,13 @@ async function autoProbeTick() {
         const at = key.lastOutcome && Number(key.lastOutcome.at);
         return !Number.isFinite(at) || now - at >= pool.PROBE_STALE_MS;
       });
-      for (const key of stale.slice(0, budget)) {
+      // Nothing stale, but every enabled key is benched: a partly wrong probe
+      // result then stands forever, because the refusal in `assignKey` keeps
+      // requests away from the pool and this tick used to skip cooling keys. One
+      // probe of the key that recovers soonest is what lets a good credential
+      // come back without the operator's "Clear bench".
+      const targets = stale.length > 0 ? stale : soonestRecovering(providerPool, now);
+      for (const key of targets.slice(0, budget)) {
         budget -= 1;
         try {
           await probeOne(id, key.id);
@@ -441,12 +552,23 @@ async function autoProbeTick() {
 
 /* -------------------------------------------------------------------- sync */
 
+/**
+ * Where the app's provider table is.
+ *
+ * Synchronous on purpose — every caller (`syncProviders`, `connectionState`) is
+ * synchronous and runs inside a panel poll — which is why the data directory is the
+ * one `initStore` already resolved rather than a second `getDataPath()` call. That
+ * call returns a promise: `path.join(getDataPath(), "pi.sqlite")` threw a TypeError
+ * and took the overview, `keypool.sync` and both agent tools down with it.
+ */
 function appProviderDbPath() {
   // Overridable so tests never read the real provider table.
+  const override = process.env.PI_KEYPOOL_PROVIDER_DB;
+  if (override && override.trim()) return override.trim();
   if (globalThis.pi?.app?.runtime === "workbench") {
-    return path.join(globalThis.pi.plugin.getDataPath(), "pi.sqlite");
+    return path.join(pluginDataDir || fallbackDataDir(), "pi.sqlite");
   }
-  return process.env.PI_KEYPOOL_PROVIDER_DB || path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
+  return path.join(os.homedir(), ".pi-desktop", "pi.sqlite");
 }
 
 /**
@@ -517,6 +639,22 @@ function declarationText(declarations) {
 }
 
 /**
+ * The registration counters as they stand *now*.
+ *
+ * `lastRegistration` is the live record: `declareToHost` hands promise-answering
+ * hosts callbacks that increment it later, so a copy taken when the declaration was
+ * made goes stale and `overview().sync` reports the load-time snapshot forever. Read
+ * through this everywhere the panel looks.
+ */
+function registrationCounters() {
+  return {
+    registered: lastRegistration.registered,
+    registerPending: lastRegistration.pending || 0,
+    registerErrors: lastRegistration.errors.slice(),
+  };
+}
+
+/**
  * Tell the running host which pools this plugin provides.
  *
  * The host API is positional — `pi.provider.register(name, config, extensionPath?)`
@@ -531,30 +669,45 @@ function declareToHost(declarations) {
   const api = hostPi();
   const provider = api && api.provider;
   if (!provider || typeof provider.register !== "function") {
-    return { available: false, registered: 0, errors: [] };
+    return { available: false, registered: 0, pending: 0, errors: [] };
   }
-  let registered = 0;
-  const errors = [];
+  // `registered` means "the host took this declaration", not "a call was made".
+  // Counting before the answer arrived reported 11 registered pools while all 11
+  // were being refused, which is the opposite of what the field is for.
+  const result = { available: true, registered: 0, pending: 0, errors: [] };
   for (const declaration of Array.isArray(declarations) ? declarations : []) {
     try {
       // Positional: the provider name first, then the object the manifest declares.
-      const pending = provider.register(declaration.id, declaration);
-      if (pending && typeof pending.then === "function") {
-        // A host that answers with a promise counted the call; a rejection cannot be
-        // awaited from here, so it is logged rather than claimed as a success.
-        pending.catch((cause) =>
-          log("warn", `could not declare ${declaration.id}: ${cause && cause.message}`),
+      const answer = provider.register(declaration.id, declaration);
+      if (answer && typeof answer.then === "function") {
+        // A promise cannot be awaited from here, so the declaration stays pending
+        // and is settled into `registered` or `errors` when the host answers.
+        result.pending += 1;
+        Promise.resolve(answer).then(
+          () => {
+            result.pending = Math.max(0, result.pending - 1);
+            result.registered += 1;
+          },
+          (cause) => {
+            result.pending = Math.max(0, result.pending - 1);
+            result.errors.push({
+              id: declaration.id,
+              error: cause instanceof Error ? cause.message : String(cause),
+            });
+            log("warn", `could not declare ${declaration.id}: ${cause && cause.message}`);
+          },
         );
+        continue;
       }
-      registered += 1;
+      result.registered += 1;
     } catch (error) {
-      errors.push({
+      result.errors.push({
         id: declaration.id,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   }
-  return { available: true, registered, errors };
+  return result;
 }
 
 /**
@@ -571,8 +724,12 @@ function declareAtLoad() {
   lastRegistration = result;
   if (result.available && result.errors.length === 0) hostDeclarations = text;
   if (lastSync) {
-    lastSync.registered = result.registered;
-    lastSync.registerErrors = result.errors;
+    // A host that answers with promises has not decided when this returns, and its
+    // answers land in `result` (the live record) afterwards. Copying the numbers here
+    // froze `pending` at N in the stored result while the callbacks updated a
+    // different object, so `overview().sync` reported "pending" forever — hence
+    // `registrationCounters()` below, read live wherever the panel looks.
+    Object.assign(lastSync, registrationCounters());
     lastSync.needsReload = text !== hostDeclarations;
   }
   if (!result.available) {
@@ -582,6 +739,8 @@ function declareAtLoad() {
       "warn",
       `declared ${result.registered}/${declarations.length} pools, ${result.errors[0].id} was refused: ${result.errors[0].error}`,
     );
+  } else if (result.pending > 0) {
+    log("info", `asked the host to take ${result.pending} pool declaration(s); it answers asynchronously`);
   }
   return result;
 }
@@ -607,8 +766,7 @@ function syncProviders(options = {}) {
       error: "sync disabled",
       fingerprint: lastSyncFingerprint,
       modelsMerged: 0,
-      registered: lastRegistration.registered,
-      registerErrors: lastRegistration.errors.slice(),
+      ...registrationCounters(),
       needsReload: Boolean(lastSync && lastSync.needsReload),
     };
     return lastSync;
@@ -616,15 +774,21 @@ function syncProviders(options = {}) {
 
   const { rows, error } = syncLib.readAppProviders(appProviderDbPath());
   const fingerprint = syncLib.providerFingerprint(rows, error);
-  if (!force && lastSync && fingerprint === lastSyncFingerprint) {
-    // The table has not moved since this catalogue was built from it.
-    return { ...lastSync, changed: false };
-  }
-  if (error && lastSync && !lastSync.error) {
+  if (error && lastSync) {
     // A failed read is not a provider-list change: rebuilding from an empty table
-    // would rewrite the manifest with the curated-only set and flip every card each
-    // time the database is locked. Keep the catalogue and report the error.
-    return { ...lastSync, changed: false, error };
+    // would rewrite the manifest with the curated-only set and flip every card every
+    // time the database is locked or missing. Keep the catalogue and report the
+    // error — and keep it *in the stored result*, because `overview()` reads `sync`
+    // from there: returning the error without storing it left a missing provider
+    // table looking healthy on every panel card.
+    lastSync = { ...lastSync, changed: false, error, at: Date.now() };
+    return lastSync;
+  }
+  if (!force && lastSync && fingerprint === lastSyncFingerprint) {
+    // The table has not moved since this catalogue was built from it. A previous
+    // read error ends here: the table is readable again and unchanged.
+    lastSync = { ...lastSync, changed: false, error: null, at: Date.now() };
+    return lastSync;
   }
   // What the running host holds is the manifest it read *before* this sync, so
   // that is captured before the write; only the load-time pass ever sees it.
@@ -668,8 +832,7 @@ function syncProviders(options = {}) {
     // Model ids the app's rows added to a card that already existed: the live case
     // is six curated NVIDIA models plus three bound in Settings, on one card.
     modelsMerged: syncLib.countAppOnlyModels(presets.CURATED, entries),
-    registered: lastRegistration.registered,
-    registerErrors: lastRegistration.errors.slice(),
+    ...registrationCounters(),
     // The running host cannot be handed a new list, so a change here is only
     // visible to its Settings list after a reload.
     needsReload: declarationText(declarations) !== hostDeclarations,
@@ -867,6 +1030,9 @@ function overview() {
       models: preset.models.map((model) => model.id),
       strategies: pool.STRATEGIES,
       error,
+      // What the reader had to repair to produce this card, or null. `droppedSave`
+      // is the file holding a save the `.bak` recovery could not carry over.
+      recovery: recoveryNote(preset.id, now),
       pinnedSessions: providerPool ? Object.keys(providerPool.affinity || {}).length : 0,
       pool: view,
     };
@@ -877,7 +1043,10 @@ function overview() {
       hostPi() && hostPi().net && typeof hostPi().net.fetch === "function",
     ),
     dataDir: store ? store.dir : null,
-    sync: lastSync,
+    // The stored result is a snapshot; the registration counters are read from the
+    // live record, so a host that answers asynchronously settles here instead of
+    // leaving "pending" on the panel forever.
+    sync: lastSync ? { ...lastSync, ...registrationCounters() } : lastSync,
     limits: {
       maxKeysPerProvider: pool.MAX_KEYS_PER_PROVIDER,
       minSecretLength: pool.MIN_SECRET_LENGTH,
@@ -886,9 +1055,21 @@ function overview() {
   };
 }
 
+/**
+ * A caller-supplied id, bounded for a message.
+ *
+ * The tools accept an arbitrary string: echoing it whole turned one 100 000-character
+ * argument into a 100 000-character tool error, which is a way to spend an agent's
+ * context on the input twice.
+ */
+function describeId(value) {
+  const text = String(value ?? "");
+  return text.length > 64 ? `${text.slice(0, 64)}…` : text;
+}
+
 function validateProviderId(providerId) {
   if (typeof providerId !== "string" || !presets.hasPreset(providerId)) {
-    throw new Error(`Unknown key pool provider: ${providerId}`);
+    throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
   }
   return providerId;
 }
@@ -900,6 +1081,11 @@ function validateProviderId(providerId) {
  * the plugin rather than of whichever window happens to be open — a panel left
  * open across an update cannot fall back to treating a comma list as one key.
  * A refusal is reported by mask, never by value.
+ *
+ * One paste is one transaction: the pool is read once, every key is added to it,
+ * and it is written once. A read-modify-write per key meant 50 keys cost 50 locks,
+ * 50 fsyncs and 50 backups — 1207 ms measured — and a crash mid-paste left half a
+ * batch on disk.
  */
 function addKeyBatch(providerId, text, options = {}) {
   const batch = pool.parseKeyBatch(text);
@@ -907,28 +1093,34 @@ function addKeyBatch(providerId, text, options = {}) {
   const label = typeof options.label === "string" ? options.label.trim() : "";
   const added = [];
   const rejected = [];
-  for (let index = 0; index < batch.secrets.length; index += 1) {
-    const secret = batch.secrets[index];
-    try {
-      const key = mutatePool(providerId, (current) =>
-        pool.addKey(
-          current,
-          {
-            // A batch gets numbered labels; a single key keeps the typed one.
-            label: batch.secrets.length > 1 ? `${label || "key"} ${index + 1}` : label,
-            secret,
-            weight: options.weight,
-          },
-          now,
-        ),
-      );
-      added.push({ id: key.id, label: key.label });
-    } catch (error) {
-      rejected.push({
-        masked: pool.maskSecret(secret),
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+  if (batch.secrets.length > 0) {
+    requireStore().withLock(providerId, () => {
+      const providerPool = readPool(providerId);
+      for (let index = 0; index < batch.secrets.length; index += 1) {
+        const secret = batch.secrets[index];
+        try {
+          const key = pool.addKey(
+            providerPool,
+            {
+              // A batch gets numbered labels; a single key keeps the typed one.
+              label: batch.secrets.length > 1 ? `${label || "key"} ${index + 1}` : label,
+              secret,
+              weight: options.weight,
+            },
+            now,
+          );
+          added.push({ id: key.id, label: key.label });
+        } catch (error) {
+          rejected.push({
+            masked: pool.maskSecret(secret),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      // Nothing accepted — a full pool, or every key refused: do not rewrite a file
+      // that did not change.
+      if (added.length > 0) writePool(providerPool);
+    });
   }
   return {
     added,
@@ -937,6 +1129,26 @@ function addKeyBatch(providerId, text, options = {}) {
     truncated: batch.truncated,
     total: batch.secrets.length,
   };
+}
+
+/**
+ * The audit line for a reveal.
+ *
+ * A reveal hands key material to the caller, so it is always recorded — but "at
+ * the operator's request" is a claim about a person, and the caller has to make
+ * it. It used to be written unconditionally, so the panel's old habit of asking
+ * for every key on every render put that sentence in the log twice a minute with
+ * nobody at the keyboard: the trail described a timer as an operator, which is
+ * exactly the line an incident report would quote. `operator: true` is sent by
+ * the panel and the dock from the click handler that started the call.
+ */
+function auditReveal(what, providerId, operator) {
+  log(
+    "warn",
+    operator
+      ? `revealed ${what} of ${providerId} at the operator's request`
+      : `revealed ${what} of ${providerId} unattended: the caller did not confirm an operator action`,
+  );
 }
 
 async function onPanelInvoke(channel, payload = {}) {
@@ -1048,9 +1260,10 @@ async function onPanelInvoke(channel, payload = {}) {
         const providerPool = readPool(providerId);
         const key = providerPool.keys.find((entry) => entry.id === String(payload.keyId));
         if (!key) throw new Error("Unknown key.");
-        // The one place a secret leaves the pool: an explicit click. The audit line
-        // records that it happened without ever containing the key.
-        log("warn", `revealed ${providerId}/${key.id} at the operator's request`);
+        // A secret leaves the pool here. The audit line records that it happened,
+        // never the key — and only calls the reveal an operator's request when the
+        // caller says a person made it.
+        auditReveal(`key ${key.id}`, providerId, payload.operator === true);
         return { ok: true, data: { secret: key.secret } };
       }
 
@@ -1070,8 +1283,8 @@ async function onPanelInvoke(channel, payload = {}) {
         const secrets = {};
         for (const key of providerPool.keys) secrets[key.id] = key.secret;
         // One audited call per card beats an unlock per row. The log records the
-        // request, never a value.
-        log("warn", `revealed ${providerPool.keys.length} key(s) of ${providerId} at the operator's request`);
+        // request, never a value, and only names an operator when the caller did.
+        auditReveal(`${providerPool.keys.length} key(s)`, providerId, payload.operator === true);
         return { ok: true, data: { secrets } };
       }
 
@@ -1293,7 +1506,7 @@ async function onLoad(ctx) {
       await api.agent.registerTool({
         name: "keypool_status",
         description:
-          "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; never returns key material.",
+          "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; each key appears as a short sha256 digest, so no prefix, suffix or length of any key is ever returned.",
         risk: "low",
         schema: statusSchema,
         execute: async (args) => toolStatus(args || {}),
@@ -1424,5 +1637,9 @@ module.exports = {
     // changed the pool" are different facts, and only the second is worth alerting on.
     probeDiscards,
     secretFingerprint,
+    // The provider-table path and the declaration call, so a test can assert what
+    // the tools and the panel actually use instead of guessing at it.
+    appProviderDbPath,
+    declareToHost,
   },
 };

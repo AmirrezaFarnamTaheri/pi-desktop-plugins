@@ -113,6 +113,7 @@
       "skills/goal-loop.md",
       "skills/global-agent-guardrails.md",
       "skills/review-animations.md",
+      "skills/review-animations-standards.md",
       "skills/folder-specific-claude-and-agents-md.md",
       "skills/writing-fragments.md",
       "skills/writing-shape.md",
@@ -142,6 +143,15 @@
           "skill",
           "review",
           "learn"
+        ]
+      },
+      {
+        "id": "learn",
+        "title": "Skill Hub: Distill a learned skill (/learn)",
+        "keywords": [
+          "skill",
+          "learn",
+          "distill"
         ]
       }
     ],
@@ -263,10 +273,8 @@
     "models.list",
     "agent.extension",
     "agent.complete",
-    "agent.prompt.inject",
     "background.service",
-    "notify",
-    "desktop.control"
+    "notify"
   ],
   "ui": {
     "panel": "renderer/index.html",

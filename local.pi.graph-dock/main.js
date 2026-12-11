@@ -29,7 +29,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { foldText } = require("./shared/lexical.cjs");
 const { sensitivePath: sensitiveContextPath, hasStrongSecret } = require("./shared/privacy.cjs");
-const { workspaceChanges, changeState } = require("./shared/git.cjs");
+const { changeState, runGit, parseStatusPorcelain, isSafeRelativePath } = require("./shared/git.cjs");
 
 const CODE_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -57,9 +57,19 @@ const GIT_TIMEOUT_MS = 5_000;
 
 /* ------------------------------------------------------------------ scanning */
 
-function walk(root, limit, diagnostics) {
+/**
+ * Directories and files this walk refuses to enter, named rather than vanishing.
+ *
+ * `SKIP_DIRS`, dot-directories and symlinks are outside the graph on purpose, but
+ * "out of scope" and "not there" are different facts: a repository whose sources
+ * live under `build/` used to produce a complete-looking graph of the ten files
+ * that were left. Each class has its own counter and its own list of names, so a
+ * caller can see what was excluded without treating it as evidence loss.
+ */
+function walk(root, limit, diagnostics, exclusions) {
   const files = [];
   const stack = [{ dir: root, depth: 0 }];
+  const nameOf = (full) => path.relative(root, full).split(path.sep).join("/");
   let inspected = 0;
   while (stack.length > 0 && files.length < limit && inspected < MAX_SCAN_ENTRIES) {
     const { dir, depth } = stack.pop();
@@ -81,12 +91,15 @@ function walk(root, limit, diagnostics) {
     for (const entry of entries) {
       if (files.length >= limit) break;
       const full = path.join(dir, entry.name);
+      // A symlink is never followed — it can point outside the workspace — but a
+      // dropped file is a fact the graph has to admit to, not one it may hide.
+      if (entry.isSymbolicLink()) { diagnostics.symlinkFiles += 1; exclusions.symlinks.push(nameOf(full)); continue; }
       // Known implementation directories are outside the ordinary graph scope.
       // Do not confuse their expected exclusion with missing in-scope evidence.
-      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
+      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) { diagnostics.excludedDirs += 1; exclusions.skipDirs.push(nameOf(full)); continue; }
       if (sensitiveContextPath(path.relative(root, full))) { diagnostics.pathSkipped++; continue; }
       if (entry.isDirectory()) {
-        if (entry.name.startsWith(".")) continue;
+        if (entry.name.startsWith(".")) { diagnostics.dotDirs += 1; exclusions.dotDirs.push(nameOf(full)); continue; }
         if (depth >= MAX_DEPTH) { diagnostics.depthSkipped++; continue; }
         dirs.push({ dir: full, depth: depth + 1 });
         continue;
@@ -99,6 +112,7 @@ function walk(root, limit, diagnostics) {
   }
   diagnostics.entryLimit = inspected >= MAX_SCAN_ENTRIES;
   diagnostics.fileLimit = files.length >= limit;
+  for (const key of Object.keys(exclusions)) exclusions[key].sort();
   return files;
 }
 
@@ -215,23 +229,36 @@ function resolveSpecifier(fromFile, spec, index) {
   return null;
 }
 
-/**
- * Build the graph for a project root.
- * Returns `{ nodes, edges, external, truncated }` where `nodes` carry the
- * project-relative id so the view never sees an absolute path.
+/*
+ * The scan, as a resumable sequence of steps.
+ *
+ * This used to be one synchronous function: 2 720 ms at 372 files with zero
+ * yields, so the panel's poll wedged the host event loop for the whole walk and
+ * no timer, IPC reply or cancellation could run. The same body now lives in a
+ * generator that pauses every `SCAN_CHUNK` files; `buildGraph` drains it in one
+ * go for tests and tools that want the answer inline, and `buildGraphAsync` hands
+ * the loop back between chunks so a long scan is interruptible instead of merely
+ * slow.
  */
-function buildGraph(root, options) {
+const SCAN_CHUNK = 8;
+
+function* graphSteps(root, options) {
+  // The first chunk runs before the first yield: a small tree is answered inside
+  // the caller's own turn, exactly as the synchronous builder was.
   const bounded = (value, maximum) => Number.isSafeInteger(value) && value > 0 ? Math.min(value, maximum) : maximum;
   const limit = bounded(options?.maxFiles, MAX_FILES);
   root = fs.realpathSync(path.resolve(root));
-  const scanDiagnostics = { inputBytes: 0, pathSkipped: 0, directoryErrors: 0, depthSkipped: 0, entryLimit: false, fileLimit: false, fileSizeSkipped: 0, budgetSkipped: 0, changedDuringRead: 0, invalidText: 0, credentialContent: 0, readErrors: 0 };
+  const scanDiagnostics = { inputBytes: 0, pathSkipped: 0, directoryErrors: 0, depthSkipped: 0, entryLimit: false, fileLimit: false, fileSizeSkipped: 0, budgetSkipped: 0, changedDuringRead: 0, invalidText: 0, credentialContent: 0, readErrors: 0, excludedDirs: 0, dotDirs: 0, symlinkFiles: 0 };
+  const exclusions = { skipDirs: [], dotDirs: [], symlinks: [] };
   const readSource = scanReader(root, scanDiagnostics, bounded(options?.maxInputBytes, MAX_SCAN_BYTES));
-  const absolute = walk(root, limit, scanDiagnostics);
+  const absolute = walk(root, limit, scanDiagnostics, exclusions);
   const nodes = [];
   const byPath = new Map();
   const symbolSources = options?.captureSymbols ? [] : null;
   let symbolPartial = absolute.length >= limit;
-  for (const file of absolute) {
+  for (let position = 0; position < absolute.length; position += 1) {
+    if (position > 0 && position % SCAN_CHUNK === 0) yield;
+    const file = absolute[position];
     let stat;
     try {
       stat = fs.lstatSync(file);
@@ -264,7 +291,9 @@ function buildGraph(root, options) {
   const edges = [];
   let external = 0, unresolved = 0, unreadable = 0, truncatedFiles=0;
   const unsupportedLanguages=new Set();
-  for (const node of nodes) {
+  for (let position = 0; position < nodes.length; position += 1) {
+    if (position > 0 && position % SCAN_CHUNK === 0) yield;
+    const node = nodes[position];
     // Documentation carries citations, not imports; the loop below reads it.
     if (node.docs) continue;
     const file = path.join(root, node.id);
@@ -323,20 +352,27 @@ function buildGraph(root, options) {
    * Nothing is dropped in silence: references that name no file, or that match
    * more than one file, are counted on `citations`.
    */
-  const citations = { docs: 0, edges: 0, references: 0, resolved: 0, unresolved: 0, ambiguous: 0, selfCitations: 0, fenced: 0, longLines: 0, backticked: 0, link: 0, bare: 0 };
+  const citations = { docs: 0, docsScanned: 0, docsUnread: 0, edges: 0, references: 0, resolved: 0, unresolved: 0, ambiguous: 0, selfCitations: 0, fenced: 0, longLines: 0, backticked: 0, link: 0, bare: 0, angleBracketed: 0 };
   const docNodes = nodes.filter((node) => node.docs === true);
   if (docNodes.length > 0) {
     const docIndex = pathcite.indexOf(nodes.map((node) => node.id));
-    for (const node of docNodes) {
+    for (let position = 0; position < docNodes.length; position += 1) {
+      if (position > 0 && position % SCAN_CHUNK === 0) yield;
+      const node = docNodes[position];
+      // `docs` is the documents *attempted*; whether one could be read at all is a
+      // separate fact. Counting the attempt as a scan is what let a budget-starved
+      // walk report "129 docs, 0 references" as if it had looked at them.
       citations.docs += 1;
       const source = readSource(path.join(root, node.id));
       if (source === null) {
+        citations.docsUnread += 1;
         if (node.size > MAX_READ_BYTES) truncatedFiles++; else unreadable++;
         continue;
       }
+      citations.docsScanned += 1;
       if (node.size > 0) node.loc = source.split("\n").length;
       const found = pathcite.citations(source, { from: node.id, index: docIndex });
-      for (const key of ["references", "resolved", "unresolved", "ambiguous", "selfCitations", "fenced", "longLines", "backticked", "link", "bare"]) {
+      for (const key of ["references", "resolved", "unresolved", "ambiguous", "selfCitations", "fenced", "longLines", "backticked", "link", "bare", "angleBracketed"]) {
         citations[key] += found.counters[key] || 0;
       }
       for (const edge of found.edges) {
@@ -347,16 +383,117 @@ function buildGraph(root, options) {
     }
   }
 
-  const partial = Object.entries(scanDiagnostics).some(([key, value]) => key !== "inputBytes" && Boolean(value)) || unsupportedLanguages.size > 0;
+  // `partial` used to be `truncated || analysisMode !== "exact"`, and the mode
+  // string is hardcoded, so every scan of every tree claimed to be partial. It is
+  // now graded: each real loss is named, and a complete scan reports nothing.
+  // The expected exclusions below are named on `exclusions` instead — a `build/`
+  // directory being out of scope is not evidence the graph is missing something.
+  const NOT_A_LOSS = new Set(["inputBytes", "excludedDirs", "dotDirs", "symlinkFiles"]);
+  const partialReasons = [];
+  for (const [reason, value] of Object.entries(scanDiagnostics)) {
+    if (NOT_A_LOSS.has(reason) || !value) continue;
+    partialReasons.push({ reason, count: value });
+  }
+  if (unsupportedLanguages.size > 0) partialReasons.push({ reason: "unsupportedLanguages", count: unsupportedLanguages.size });
+  const partial = partialReasons.length > 0;
   if (symbolSources) symbolSources.partial = symbolPartial || partial;
-  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: scanDiagnostics.fileLimit || scanDiagnostics.entryLimit || scanDiagnostics.budgetSkipped > 0, partial, scanDiagnostics,
+  return { root, nodes, edges, external, unresolved, unreadable, truncatedFiles, citations, unsupportedLanguages:[...unsupportedLanguages].sort(), analysisMode:"bounded-static-heuristic", truncated: scanDiagnostics.fileLimit || scanDiagnostics.entryLimit || scanDiagnostics.budgetSkipped > 0, partial, partialReasons, exclusions, scanDiagnostics,
     ...(symbolSources ? { symbolSources } : {}) };
+}
+
+/** The whole scan, drained without yielding. For tools and tests. */
+function buildGraph(root, options) {
+  const iterator = graphSteps(root, options);
+  let step = iterator.next();
+  while (!step.done) step = iterator.next();
+  return step.value;
+}
+
+/** The same scan, one macrotask per chunk, so the host stays responsive. */
+async function buildGraphAsync(root, options) {
+  const iterator = graphSteps(root, options);
+  let step = iterator.next();
+  while (!step.done) {
+    await new Promise((resolve) => setImmediate(resolve));
+    step = iterator.next();
+  }
+  return step.value;
 }
 
 /* -------------------------------------------------------------------- changes */
 
-function readGitChanges(root) {
-  return workspaceChanges(root, { timeoutMs: GIT_TIMEOUT_MS });
+/**
+ * A cheap identity for the tree a scan just read: every file's id, size and
+ * mtime. Two scans of an unchanged tree produce the same signature, which is what
+ * the working-tree cache is keyed by.
+ */
+function treeSignatureOf(graph) {
+  const digest = crypto.createHash("sha256");
+  for (const node of graph.nodes) digest.update(`${node.id}\u0000${node.size}\u0000${node.mtime}\n`);
+  return digest.digest("hex");
+}
+
+/** How many (root, tree) readings stay cached; a poll only ever needs the last few. */
+const GIT_CACHE_LIMIT = 8;
+let gitCache = new Map();
+
+/**
+ * Working-tree state, off the panel's blocking path and cached by the tree.
+ *
+ * `workspaceChanges` in `shared/git.cjs` is synchronous: it spawns git twice
+ * (`rev-parse --show-prefix`, then `status --porcelain=v1 -z -uall`) with
+ * `execFileSync`, so a cold `graph.data` used to spend the whole spawn waiting
+ * on the main thread — 55 ms in a plain folder, 113 ms in a repository, measured
+ * on the review box. The same two commands, the same parser and the same state
+ * mapping run here through that module's own async transport.
+ *
+ * The answer is cached by `signature`, the tree the scan just hashed, not by a
+ * clock: a 1 500 ms window was shorter than the read it cached, so nearly every
+ * poll paid for a spawn, and a tree that changed inside the window served a stale
+ * status. Here an unchanged tree reuses the reading however long it takes, and a
+ * changed one asks git again immediately. Callers that pass no signature (the
+ * older two-argument call sites) share one entry per root.
+ *
+ * The sync and async readings are pinned against each other in
+ * `test/report-fixes.test.js`, so this pair cannot drift apart in silence.
+ */
+function readGitChanges(root, signature) {
+  const key = `${root}\u0000${typeof signature === "string" ? signature : ""}`;
+  const cached = gitCache.get(key);
+  if (cached) return cached;
+  const value = gitChangesOf(root).catch((error) => ({
+    repo: false,
+    changes: Object.create(null),
+    errorCode: (error && error.code) || "GIT_FAILED",
+  }));
+  gitCache.set(key, value);
+  // Bounded: a long session must not accumulate one promise per tree it saw.
+  if (gitCache.size > GIT_CACHE_LIMIT) {
+    const oldest = gitCache.keys().next().value;
+    if (oldest !== key) gitCache.delete(oldest);
+  }
+  return value;
+}
+
+/** The async body of `workspaceChanges`, built from the same shared primitives. */
+async function gitChangesOf(root) {
+  const changes = Object.create(null);
+  try {
+    // Ask Git for the workspace prefix rather than comparing junction/symlink
+    // spellings returned by two different filesystem implementations.
+    const realWorkspace = fs.realpathSync.native(root);
+    const prefix = (await runGit(realWorkspace, ["rev-parse", "--show-prefix"], { timeoutMs: GIT_TIMEOUT_MS })).replace(/\r?\n$/, "");
+    const status = parseStatusPorcelain(await runGit(realWorkspace, ["status", "--porcelain=v1", "-z", "-uall"], { timeoutMs: GIT_TIMEOUT_MS }));
+    for (const entry of status.entries) {
+      const relative = entry.path.slice(prefix.length);
+      if (!entry.path.startsWith(prefix) || !relative || !isSafeRelativePath(relative)) continue;
+      const state = changeState(entry.x + entry.y);
+      if (state) changes[relative] = state;
+    }
+    return { repo: true, changes };
+  } catch (error) {
+    return { repo: false, changes, errorCode: /not a git repository/i.test(error.message || "") ? null : error.code || "GIT_FAILED" };
+  }
 }
 
 /* ------------------------------------------------------------------ the scan */
@@ -400,8 +537,10 @@ async function graphData(payload) {
   }
   if (!stat.isDirectory()) return { ok: false, error: `Not a folder: ${root}` };
 
-  const graph = buildGraph(root);
-  const git = readGitChanges(root);
+  // The scan yields between chunks, so the host stays responsive while it runs;
+  // the working tree is then read once for the tree this scan actually saw.
+  const graph = await buildGraphAsync(root);
+  const git = await readGitChanges(root, treeSignatureOf(graph));
 
   const nodes = graph.nodes.map((node) => ({ ...node, change: git.changes[node.id] || null }));
   const changed = nodes.filter((node) => node.change);
@@ -409,13 +548,15 @@ async function graphData(payload) {
     .filter((file) => git.changes[file] === "deleted" && !graph.nodes.some((node) => node.id === file))
     .map((file) => ({ id: file, change: "deleted" }));
 
-  // The structure questions a reviewer asks before touching a file. Four linear
-  // passes over an edge list that is already in memory — no extra IO.
-  const analysisLevels = analysis.levels(graph);
+  // The structure questions a reviewer asks before touching a file. Linear passes
+  // over an edge list that is already in memory — no extra IO. `levels` is handed
+  // the cycle pass computed here instead of running a second Tarjan sweep.
+  const cyclesFound = analysis.cycles(graph.nodes, graph.edges, { limit: Math.max(1, graph.nodes.length) });
+  const analysisLevels = analysis.levels(graph, { cycles: cyclesFound });
   const analysisData = {
     godNodes: analysis.godNodes(graph.nodes, graph.edges),
     communities: analysis.communities(graph.nodes, graph.edges),
-    cycles: analysis.cycles(graph.nodes, graph.edges),
+    cycles: cyclesFound,
     // A Map does not survive the panel bridge, so the payload carries plain data:
     // the level per file id, the acyclic maximum, and the residual cycle members.
     levels: {
@@ -451,6 +592,10 @@ async function graphData(payload) {
     citations: graph.citations,
     truncated: graph.truncated,
     partial: graph.partial,
+    partialReasons: graph.partialReasons,
+    // What the walk refused to enter, by name: an expected exclusion is not
+    // evidence loss, but it must not be invisible either.
+    exclusions: graph.exclusions,
     scanDiagnostics: graph.scanDiagnostics,
     stats: {
       files: nodes.length,
@@ -463,7 +608,12 @@ async function graphData(payload) {
     },
     scannedAt: now,
   };
-  cache = { root, at: now, data };
+  // Two overlapping scans can finish out of order: the graph is built before this
+  // line but the git read is awaited after it, so an older, slower scan reaches
+  // here last. Writing its entry would serve stale data for `CACHE_MS`, so the
+  // newer entry — one whose scan started at or after this one, for this root —
+  // stays.
+  if (cache.root !== root || now >= cache.at) cache = { root, at: now, data };
   return data;
 }
 
@@ -473,9 +623,24 @@ let symbolCache = { root: null, at: 0, data: null };
 const MAX_SYMBOL_FILES = 400;
 const MAX_SYMBOL_BYTES = 64 * 1024;
 
-/** Read the sources the symbol layer needs. Bounded; skips unreadable files. */
-function collectSymbolSources(root) {
-  return buildGraph(root, { captureSymbols: true }).symbolSources;
+/**
+ * `snapshotId` — a stable identity for the inputs the symbol graph was built from.
+ *
+ * Hashing the sources themselves meant up to 400 × 64 KiB per call, on the panel's
+ * path, for a string nobody reads byte by byte. Per-file digests plus the edge
+ * list answer the same question — same inputs, same id; any content or edge change,
+ * a new id — at a fraction of the cost.
+ */
+function snapshotIdOf(entries, edges) {
+  const digest = crypto.createHash("sha256");
+  for (const entry of entries || []) {
+    digest.update(`${entry.id}\u0000${entry.ext}\u0000`);
+    digest.update(crypto.createHash("sha256").update(String(entry.source ?? ""), "utf8").digest("hex"));
+    digest.update("\u0000");
+  }
+  digest.update("\u0001");
+  for (const edge of edges || []) digest.update(`${edge.from}\u0000${edge.to}\u0000${edge.kind}\n`);
+  return digest.digest("hex");
 }
 
 /**
@@ -496,9 +661,9 @@ async function symbolData(payload) {
     if (!fs.statSync(root).isDirectory()) return { ok: false, error: "Not a folder." };
   } catch { return { ok: false, error: "Project folder not found." }; }
   // Both layers consume the exact same bounded source reads, not matching mtimes.
-  const graph = buildGraph(root, { captureSymbols: true });
+  const graph = await buildGraphAsync(root, { captureSymbols: true });
   const entries = graph.symbolSources;
-  const snapshotId = crypto.createHash("sha256").update(JSON.stringify([entries, graph.edges])).digest("hex");
+  const snapshotId = snapshotIdOf(entries, graph.edges);
   const built = symbols.buildSymbolGraph(entries, graph.edges, {
     maxFiles: MAX_SYMBOL_FILES,
     maxSymbols: 4000,
@@ -525,7 +690,10 @@ const CONTEXT_MAX_CANDIDATES = 4000;
 const CONTEXT_MAX_MS = 5000;
 let activeContextPacks = 0;
 async function readContextFile(file) {
-  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  // `O_NOFOLLOW` is the same guard `scanReader` uses: after the caller's
+  // `realpath` + containment check, a symlink swapped in at that canonical path
+  // would otherwise be followed. Windows defines no `O_NOFOLLOW`, hence `|| 0`.
+  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
   try {
     const stat = await fd.stat();
     if (!stat.isFile() || stat.size > MAX_READ_BYTES) throw new Error("Not a bounded regular file");
@@ -566,18 +734,6 @@ function insideWorkspace(root, requested) {
   return absolute;
 }
 
-/** Read one file under the same per-file cap the scan uses. */
-function readWorkspaceFile(file) {
-  const handle = fs.openSync(file, "r");
-  try {
-    const buffer = Buffer.alloc(MAX_READ_BYTES);
-    const read = fs.readSync(handle, buffer, 0, MAX_READ_BYTES, 0);
-    return buffer.subarray(0, read).toString("utf8");
-  } finally {
-    fs.closeSync(handle);
-  }
-}
-
 /** How many of the query's tokens this chunk mentions (heading included). */
 function chunkScore(chunk, tokens) {
   if (tokens.length === 0) return 0;
@@ -591,6 +747,27 @@ function chunkScore(chunk, tokens) {
 function chunkHeader(entry) {
   const span = `[bytes ${entry.chunk.startByte}-${entry.chunk.endByte}]`;
   return entry.chunk.heading ? `--- ${entry.path} ${span} ${entry.chunk.heading}` : `--- ${entry.path} ${span}`;
+}
+
+/** A body line that would read as a chunk header, i.e. `--- path [bytes a-b]`. */
+const CHUNK_HEADER_LIKE = /^--- \S+ \[bytes \d+-\d+\]/;
+
+/**
+ * Escape body lines that look like a chunk header.
+ *
+ * Every included chunk is prefixed with `--- <path> [bytes a-b]`. A document that
+ * happens to contain such a line made the pack ambiguous: a reader (or a regex)
+ * could not tell the header the tool wrote from text the document contained. One
+ * leading backslash removes the ambiguity, and the count reports it.
+ */
+function defuseBodyLines(text) {
+  let escaped = 0;
+  const lines = String(text).split("\n").map((line) => {
+    if (!CHUNK_HEADER_LIKE.test(line)) return line;
+    escaped += 1;
+    return `\\${line}`;
+  });
+  return { text: lines.join("\n"), escaped };
 }
 
 async function contextPack(args, context = {}) {
@@ -622,11 +799,26 @@ async function contextPackOnce(args, context) {
   const requested = (Array.isArray(payload.paths) ? payload.paths : [])
     .filter((entry) => typeof entry === "string" && entry.trim());
   if (requested.length === 0) {
-    return { ok: false, error: "paths must be a non-empty array of workspace-relative file paths." };
+    // Two different mistakes, two different answers: an array with no usable
+    // strings was given (the entries were wrong), while an empty or absent one
+    // was not given at all.
+    const given = Array.isArray(payload.paths) && payload.paths.length > 0;
+    return {
+      ok: false,
+      error: given
+        ? "paths entries must be non-empty workspace-relative path strings."
+        : "paths must be a non-empty array of workspace-relative file paths.",
+    };
   }
 
-  const rawBudget = Number(payload.budgetChars);
-  const budgetChars = Number.isFinite(rawBudget) && rawBudget >= 1
+  // A caller asking for a smaller pack than 1 character gets a refusal, not a
+  // silent 12000-character default it did not ask for.
+  const budgetValue = typeof payload.budgetChars === "string" ? payload.budgetChars.trim() : payload.budgetChars;
+  const rawBudget = budgetValue === undefined || budgetValue === null || budgetValue === "" ? NaN : Number(budgetValue);
+  if (Number.isFinite(rawBudget) && rawBudget < 1) {
+    return { ok: false, error: "budgetChars must be at least 1." };
+  }
+  const budgetChars = Number.isFinite(rawBudget)
     ? Math.min(CONTEXT_MAX_BUDGET, Math.floor(rawBudget))
     : CONTEXT_DEFAULT_BUDGET;
   const query = typeof payload.query === "string" ? payload.query.trim().slice(0, 4096) : "";
@@ -645,7 +837,13 @@ async function contextPackOnce(args, context) {
     if (expired()) { skip(requestedPath, "processing deadline"); continue; }
     if (requestedPath.length > 4096) return { ok: false, error: "Path must be at most 4096 characters." };
     const absolute = insideWorkspace(root, requestedPath);
-    if (!absolute) return { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    if (!absolute) {
+      // A path that resolves to the root itself names a directory, not a file:
+      // it is refused for that reason, not accused of escaping the workspace.
+      return path.resolve(root, requestedPath) === root
+        ? { ok: false, error: `Path must name a file inside the workspace root, not the root itself: ${requestedPath}` }
+        : { ok: false, error: `Path is outside the workspace root: ${requestedPath}` };
+    }
     if (path.isAbsolute(requestedPath)) return { ok: false, error: "Path must be workspace-relative." };
     if (sensitiveContextPath(path.relative(root, absolute))) {
       skip(requestedPath, "sensitive path");
@@ -699,7 +897,9 @@ async function contextPackOnce(args, context) {
     const filePath = path.relative(root, absolute).split(path.sep).join("/");
     if (entries.length >= CONTEXT_MAX_CANDIDATES || expired()) { skip(filePath, "candidate or processing limit"); continue; }
     if (cancelled()) return { ok: false, error: "Context pack cancelled." };
-    const { chunks, stats } = chunker.chunkText(read.source, { maxChunks: Math.min(400, CONTEXT_MAX_CANDIDATES - entries.length) });
+    // The path rides in the chunk id: two byte-identical files must not return the
+    // same provenance id for different spans of the project.
+    const { chunks, stats } = chunker.chunkText(read.source, { path: filePath, maxChunks: Math.min(400, CONTEXT_MAX_CANDIDATES - entries.length) });
     if (stats.truncated) scanTruncated = true;
     if (!chunks.length) { skip(filePath, "no text chunks"); continue; }
     files.push({ path: filePath, sourceHash: read.sourceHash, bytes: read.bytes, candidates: chunks.length, chunkerTruncated: stats.truncated });
@@ -721,8 +921,13 @@ async function contextPackOnce(args, context) {
   let usedChars = 0;
   let omitted = 0;
   let smallest = Infinity;
+  let escapedBodyLines = 0;
   for (const entry of ranked) {
-    const block = `${chunkHeader(entry)}\n${entry.chunk.text}`;
+    // A body line that reads like `--- path [bytes a-b]` would be indistinguishable
+    // from a real chunk header, so it is escaped before it lands in the pack; the
+    // count says how often the ambiguity had to be broken.
+    const body = defuseBodyLines(entry.chunk.text);
+    const block = `${chunkHeader(entry)}\n${body.text}`;
     const cost = usedChars > 0 ? block.length + 1 : block.length;
     if (cost < smallest) smallest = cost;
     if (usedChars + cost > budgetChars) {
@@ -734,6 +939,7 @@ async function contextPackOnce(args, context) {
     blocks.push(block);
     kept.push(entry);
     usedChars += cost;
+    escapedBodyLines += body.escaped;
   }
   if (kept.length === 0) {
     return {
@@ -767,6 +973,7 @@ async function contextPackOnce(args, context) {
     usedChars,
     included: kept.length,
     omitted,
+    escapedBodyLines,
     // Honest about both kinds of loss: chunks this budget dropped, and files the
     // chunker itself capped.
     truncated: omitted > 0 || scanTruncated || skipped.length > 0,
@@ -857,6 +1064,7 @@ async function onLoad(ctx) {
 async function onUnload() {
   cache = { root: null, at: 0, data: null };
   symbolCache = { root: null, at: 0, data: null };
+  gitCache = new Map();
   const api = hostPi();
   if (api && api.commands && typeof api.commands.unregister === "function") {
     try {
@@ -880,7 +1088,13 @@ async function onPanelInvoke(channel, payload = {}) {
     switch (channel) {
       case "graph.data": {
         const root = await resolveRoot();
-        if (!root || (payload.root && path.resolve(payload.root) !== path.resolve(root))) return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        // One state, one message: no workspace at all is not the same thing as a
+        // workspace that changed under a stale request, and `context_pack` already
+        // words the first case. The panel gets the same words as the tool.
+        if (!root) return { ok: false, error: "No verified workspace is open." };
+        if (payload.root && path.resolve(payload.root) !== path.resolve(root)) {
+          return { ok: false, error: "Workspace changed or closed; refresh the graph." };
+        }
         const data = await graphData({ root });
         return data.ok ? { ok: true, data } : data;
       }
@@ -900,7 +1114,10 @@ async function onPanelInvoke(channel, payload = {}) {
           return { ok: false, error: "This build cannot reveal files." };
         }
         const root=await resolveRoot();
-        if(!root||payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
+        // Same two states, same two messages as `graph.data`: a closed workspace
+        // and a stale request are not the same mistake.
+        if(!root)return {ok:false,error:"No verified workspace is open."};
+        if(payload.root&&payload.root!==root)return {ok:false,error:"Workspace changed or closed; refresh the graph."};
         const absolute=path.resolve(root,target),relative=path.relative(root,absolute);
         if(!relative||relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative))return {ok:false,error:"File is outside the current workspace."};
         const realRoot = fs.realpathSync(root);
@@ -986,17 +1203,19 @@ module.exports = {
   deactivate: onUnload,
   __internals: {
     buildGraph,
+    buildGraphAsync,
+    snapshotIdOf,
     specifiersOf,
     changeState,
     readGitChanges,
     graphData,
     symbolData,
-    collectSymbolSources,
     analysis,
     symbols,
     chunker,
     pathcite,
     contextPack,
+    readContextFile,
     registerContextTool,
     CONTEXT_TOOL,
   },

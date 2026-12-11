@@ -10,8 +10,8 @@
 
 "use strict";
 
+const { createHash } = require("node:crypto");
 const cdp = require("./cdp.js");
-
 const SNAPSHOT_SOURCE = require("node:fs").readFileSync(
   require("node:path").join(__dirname, "..", "snapshot.js"),
   "utf8"
@@ -33,8 +33,19 @@ function fingerprint(info) {
     actions: info.actions,
     scroll: info.scroll,
   };
-  const crypto = require("node:crypto");
-  return crypto.createHash("sha256").update(JSON.stringify(content)).digest("hex");
+  return createHash("sha256").update(JSON.stringify(content)).digest("hex");
+}
+
+/**
+ * Identity of one observation: which document, in which state.
+ *
+ * `jev_act` takes the key from `jev_observe` and rejects the call when the page
+ * moved on. Without that, the index the model saw and the index it acts on are
+ * resolved against the same fresh observation, so no check can ever fail.
+ */
+function observationKey(info) {
+  const content = { page_key: info?.page_key ?? null, marker: info?.marker ?? null };
+  return createHash("sha256").update(JSON.stringify(content)).digest("hex").slice(0, 32);
 }
 
 /** Re-observe the page: inject snapshot.js and read the info object. */
@@ -116,9 +127,10 @@ async function act(action, page, text = null) {
       if (action.kind === 'select') {
         if (e.tagName !== 'SELECT' || ![...e.options].some(o => o.value === action.value &&
             !o.disabled && !o.closest('optgroup[disabled]'))) return null;
+        // Only the value is written here: dispatching the events belongs to a
+        // second evaluate, so a page handler that throws cannot turn this into a
+        // generic "Page evaluate failed" after the DOM was already mutated.
         e.value = action.value;
-        e.dispatchEvent(new Event('input', { bubbles: true }));
-        e.dispatchEvent(new Event('change', { bubbles: true }));
       }
       return { x, y };
     })(${JSON.stringify(action)})`
@@ -129,6 +141,11 @@ async function act(action, page, text = null) {
       throw new Error("Dropdown execution was not confirmed; inspect before retrying.");
     }
     throw new StalePageError("Target changed or is covered. Observe again.");
+  }
+
+  if (kind === "select") {
+    await dispatchSelectEvents(action);
+    return { executed: action.id };
   }
 
   if (kind !== "select") {
@@ -150,5 +167,38 @@ async function act(action, page, text = null) {
   }
   return { executed: action.id };
 }
+/**
+ * Second phase of a select: dispatch the events a page listens for, after the
+ * value is already written.
+ *
+ * Splitting the write from the dispatch matters because the evaluate wrapper
+ * turns any page exception into a generic "Page evaluate failed", which the loop
+ * treats as fatal — the DOM would already be mutated with no retry. Here a
+ * throwing handler is swallowed: the value was set, the framework's own change
+ * detection may still have run, and nothing is lost.
+ */
+async function dispatchSelectEvents(action) {
+  try {
+    await cdp.evaluate(
+      `(action => {
+        const e = window.__jevFast?.nodes.get(action.node);
+        if (!e) return false;
+        const fire = (type) => {
+          try {
+            e.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
+          } catch { /* a page handler threw: the value is already set */ }
+        };
+        fire('input');
+        fire('change');
+        return true;
+      })(${JSON.stringify({ node: action.node, value: action.value })})`
+    );
+  } catch {
+    // The document may have navigated in response to the value being set; the
+    // select already happened, so this is not a failure.
+  }
+}
 
-module.exports = { observe, fresh, act, StalePageError, fingerprint, MARKER_EXPR };
+
+
+module.exports = { observe, fresh, act, StalePageError, fingerprint, observationKey, MARKER_EXPR };

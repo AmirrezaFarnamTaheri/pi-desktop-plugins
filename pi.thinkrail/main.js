@@ -12,6 +12,7 @@
 const { host } = require("./lib/host.js");
 const { createTools, toolNames } = require("./lib/tools/index.js");
 const { indexStatus, onPanelInvoke } = require("./lib/panel.js");
+const { DEFAULT_LOCALE, messages, setLocale } = require("./lib/messages.js");
 const { resetProjects } = require("./lib/project.js");
 
 const VIEW_ID = "thinkrail";
@@ -37,24 +38,12 @@ const WORK_PANEL_SHORTCUT = "Mod+J";
 
 const TOOL_NAMES = toolNames();
 
-const MESSAGES = {
-	en: {
-		specs: "Specs",
-		toast: (page) =>
-			`ThinkRail lives in the work panel. Press ${WORK_PANEL_SHORTCUT}, then choose ThinkRail (${page}).`,
-	},
-	"zh-CN": {
-		specs: "Spec 图",
-		toast: (page) => `ThinkRail 在右侧工作面板里。按 ${WORK_PANEL_SHORTCUT}，再选 ThinkRail（${page}）。`,
-	},
-};
 
 let hint = { token: 0, view: "specs" };
-let locale = "en";
 
 async function onLoad() {
 	const pi = host();
-	locale = await readLocale(pi);
+	await readLocale(pi);
 	registerTools(pi);
 	registerCommands(pi);
 }
@@ -62,10 +51,11 @@ async function onLoad() {
 async function readLocale(pi) {
 	try {
 		const value = await pi.app?.getLocale?.();
-		if (typeof value === "string" && MESSAGES[value]) return value;
+		if (typeof value === "string") return setLocale(value);
 	} catch {
+		// no locale API: keep the default language
 	}
-	return "en";
+	return setLocale(DEFAULT_LOCALE);
 }
 
 function registerTools(pi) {
@@ -94,10 +84,15 @@ function registerCommands(pi) {
 
 async function announce(pi, view) {
 	hint = { token: hint.token + 1, view };
-	const strings = MESSAGES[locale] ?? MESSAGES.en;
+	const strings = messages();
 	const page = strings.specs;
 	console.log(`[thinkrail] ${VIEW_ID}/${view} requested`);
-	await pi.ui.showToast(strings.toast(page), "info").catch(() => {});
+	try {
+		await pi.ui.showToast(strings.toast(WORK_PANEL_SHORTCUT, page), "info");
+	} catch (error) {
+		// `notify` is declared in the manifest; if the host still refuses, say so instead of hiding it.
+		console.warn(`[thinkrail] could not announce ${VIEW_ID}/${view}: ${error?.message ?? error}`);
+	}
 }
 
 async function onUnload() {
@@ -131,7 +126,7 @@ module.exports = {
 		hint: () => ({ ...hint }),
 		resetHint: () => {
 			hint = { token: 0, view: "specs" };
-			locale = "en";
+			setLocale(DEFAULT_LOCALE);
 		},
 	},
 };

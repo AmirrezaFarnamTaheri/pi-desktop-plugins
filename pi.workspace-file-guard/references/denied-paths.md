@@ -46,6 +46,20 @@
 
 一次性文件始终允许：`$PI_SCRATCH_DIR`（会话草稿是 `~/.pi-desktop/scratch/` 时也算）。
 
+
 不能当垃圾倾倒场：`~/.codex/tmp`、sessions、visualizations、`~/.pi-desktop/logs`。
 
 不能当项目根：名为 `Temp` 的倾倒目录、桌面/下载本身、用户主目录、AppData、系统临时目录、Windows / Program Files。
+
+## 永不放行的凭据位置
+
+这些位置即使 `explicit=true` 也拒绝。写入按目录拒绝；读取按其中的凭据文件拒绝（见括号），两侧不再互相矛盾：
+
+- `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`~/.kube/`、`~/.docker/`
+- `~/.config/gh/`、`~/.config/gcloud/`（写侧是整个目录；读侧只覆盖 `hosts.yml` / `hosts.yaml` 与 `application_default_credentials.json`，同一目录下的其他配置不受影响）
+- `~/.pi-desktop/secrets/`
+- `~/.netrc`、`~/.pypirc`、`~/.npmrc`、`~/.pgpass`、`~/.git-credentials`
+
+## 网络路径
+
+`\\server\share\…`、`//server/share/…` 和 `\\?\…` 设备路径按字符串直接拒绝，不探测共享，也不当项目根。

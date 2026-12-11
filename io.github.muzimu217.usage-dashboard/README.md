@@ -22,8 +22,13 @@ The panel bridge is read-only, so the plugin process does all host access
 
 1. `onLoad` (and the `usageDashboard.open` command) walks the full history:
    windows of 365 days walked backwards from now (`toMs = previous fromMs − 1`),
-   each window paged by cursor until `nextCursor = null`; the first fully empty
-   window ends the walk; a `turnId` set dedupes across window seams.
+  each window paged by cursor until `nextCursor = null`; two consecutive
+  fully empty windows end the walk (one empty window is a legitimate
+  >1-year gap, so it must not truncate older history); a `turnId` set dedupes
+  across window seams. The walk is bounded at 8 windows and 64 pages per
+  window: a bound that stops it early publishes the turns already read and
+  marks the scan truncated, with `scan.coverageFrom` saying how far back the
+  board reaches — so the panel never prints "all history" for a partial board.
 2. The deduped turns go through the pure aggregator `lib/aggregate.js`
    (`aggregateCube(turns, nowMs)`, clock injected for testability).
 3. The cube is published via `pi.plugin.setSettings({ usageCube, scanState })`;
@@ -52,14 +57,18 @@ The panel bridge is read-only, so the plugin process does all host access
 ## Privacy
 
 Read-only aggregation over the official interface. Counts only — never message
-text, tool arguments, project paths or credentials. At most an 8-character
-session id prefix is kept. Nothing is written outside this plugin's own
-settings, and no network request is made. Every number stays on this device.
+text, tool arguments, project paths or credentials. Only a short session id
+prefix is kept (8 characters, longer only when two sessions share it), and
+session titles and model ids are clamped to 120 characters. Nothing is written
+outside this plugin's own settings, and no network request is made. Every
+number stays on this device.
 
 ## Permissions
 
 - `ui.panel` — the dashboard panel
 - `usage.read` — read aggregate token usage through the host's official interface
+- `notify` — one warning toast when a scan walk fails (`scanState` carries the
+  same message for the panel)
 
 ## Panel
 

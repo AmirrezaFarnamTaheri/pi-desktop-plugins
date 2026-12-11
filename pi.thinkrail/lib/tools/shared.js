@@ -6,11 +6,33 @@ const { createFio, serializeMutation } = require("../fio.js");
 
 const indexes = new Map();
 
-function indexFor(key, pi) {
-	let index = indexes.get(key);
+function sessionOf(key) {
+	if (key !== null && typeof key === "object") return String(key.sessionId ?? "");
+	return key === undefined || key === null ? "" : String(key);
+}
+
+/** The host resolves every fs call against the workspace of the calling session. */
+async function workspaceOf(pi) {
+	try {
+		const current = await pi?.workspace?.get?.();
+		if (current && typeof current.path === "string") return current.path;
+	} catch {
+		// no project attached: the tools then fail with the host's own error
+	}
+	return "";
+}
+
+/**
+ * One SpecIndex per (session, workspace) pair. A session that switches project
+ * must not read the other project's files from a cache built for it.
+ */
+async function indexFor(key, pi) {
+	const root = await workspaceOf(pi);
+	const cacheKey = `${sessionOf(key)}\u0000${root}`;
+	let index = indexes.get(cacheKey);
 	if (!index) {
-		index = new SpecIndex(key, createFio(pi));
-		indexes.set(key, index);
+		index = new SpecIndex(root, createFio(pi));
+		indexes.set(cacheKey, index);
 	}
 	return index;
 }
@@ -35,7 +57,7 @@ function textTool({ name, description, risk = "low", parameters, run }) {
 		schema: parameters,
 		async execute(args, ctx) {
 			try {
-				const invoke = () => run(args ?? {}, ctx);
+				const invoke = () => run(args ?? {}, ctx ?? {});
 				const result = await (risk === "low" ? invoke() : serializeMutation(invoke));
 				if (result !== null && typeof result === "object" && typeof result.error === "string") {
 					return { error: result.error };
@@ -49,4 +71,8 @@ function textTool({ name, description, risk = "low", parameters, run }) {
 	};
 }
 
-module.exports = { indexFor, params, textTool };
+function resetIndexes() {
+	indexes.clear();
+}
+
+module.exports = { indexFor, params, resetIndexes, textTool };

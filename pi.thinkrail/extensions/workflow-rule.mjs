@@ -33,12 +33,23 @@ export const ONBOARDING_SKILLS = ["setting-up-a-project", "importing-a-codebase"
 
 export const STATE_MARK = "[thinkrail-state]";
 
+/**
+ * The fail-open half of the gate, stated as a rule the model can act on: the host
+ * reports a plugin tool's `{ error }` payload as a SUCCESSFUL result, so a
+ * `spec_validate` that never got to answer looks like an ordinary result. Any
+ * result without the state line opens the gate on purpose, and this sentence is
+ * what stops "the gate is open" from being read as "the graph is fine".
+ */
+export const NO_STATE_LINE_RULE =
+	"5. A `spec_validate` result with no state line (no workspace open, arguments rejected, an error, the tool not registered) proves nothing about the graph: continue without onboarding, never build a graph such a result may have claimed exists, and say once in your reply that the spec graph was not verified in this session.";
+
 export const WORKFLOW_RULE = [
 	"ThinkRail is installed in this project, and two of its steps are enforced by a tool gate: an action that skips them is refused with that reason, so treat them as required, not advisory.",
 	"1. Before your first action in a session that changes state or runs a command (bash, edit, write, task, browser, spec_create/update/delete), call `spec_validate`. It answers with a `[thinkrail-state] specs=N` line and changes nothing.",
 	"2. If N is 0, onboarding comes first, whatever the user asked: read the `setting-up-a-project` skill (Skill tool, id `pi.thinkrail/setting-up-a-project`) and follow it before touching the project, then return to the original request and finish it. A task-spec under `.thinkrail/context/` is a draft, never a spec graph; a chat with no project attached is not a project session.",
 	"3. If N is above 0, do not onboard: do not create a graph that already exists.",
 	"4. Either way, read `choosing-a-workflow` (Skill tool, id `pi.thinkrail/choosing-a-workflow`) and follow it for every new piece of work — it routes to the workflow skill that governs it, or says none applies. At the first request in a project session, if source code exists but no durable spec graph exists, finish project setup before handling that request, whatever it asks, then return to it.",
+	NO_STATE_LINE_RULE,
 ].join("\n");
 
 export const WORKFLOW_BLOCK = `<${WORKFLOW_SECTION}>\n${WORKFLOW_RULE}\n</${WORKFLOW_SECTION}>`;
@@ -129,7 +140,8 @@ export function gateDecision(state, toolName) {
 				`ThinkRail gate: this session has not checked the project's spec graph yet, so \`${toolName}\` did not run. ` +
 				"Next call: `spec_validate` — it is read-only and answers with `[thinkrail-state] specs=N`. " +
 				"If N is 0, onboarding takes priority: load the `pi.thinkrail/setting-up-a-project` skill and follow it before changing the project. " +
-				`Then retry \`${toolName}\`.`,
+				`Then retry \`${toolName}\`.` +
+				`\n${NO_STATE_LINE_RULE}`,
 		};
 	}
 	if (state.specs === 0 && !state.onboarded) {
@@ -138,7 +150,8 @@ export function gateDecision(state, toolName) {
 			reason:
 				`ThinkRail gate: \`spec_validate\` reported 0 durable specs, so first-time project setup takes priority over \`${toolName}\`, whatever the request asks. ` +
 				"Next: load the `pi.thinkrail/setting-up-a-project` skill (Skill tool) and follow it — it routes a code-only project to `importing-a-codebase` and an empty workspace with an idea to `starting-a-new-project`. " +
-				`After the first spec graph exists, retry \`${toolName}\` and finish the original request.`,
+				`After the first spec graph exists, retry \`${toolName}\` and finish the original request.` +
+				`\n${NO_STATE_LINE_RULE}`,
 		};
 	}
 	return null;

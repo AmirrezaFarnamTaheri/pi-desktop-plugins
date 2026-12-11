@@ -202,31 +202,21 @@ describe("manifest, personas, prompts", () => {
 });
 
 
-describe("workbench persona isolation", () => {
-  it("uses plugin data instead of the native agent directory and cleans up on unload", async () => {
-    const { dirs, pi, main } = setup();
-    pi.app = { runtime: "workbench" };
+describe("the plugin app object the host passes", () => {
+  it("carries no runtime field: the workers go to the shared sub-agent folder, and a user edit survives unload", async () => {
+    const { dirs, pi, main, target } = setup();
+    pi.app = {
+      getVersion: () => "0.24.0", getLocale: () => "en", getCapabilities: () => ({ fs: true }),
+      getAppearance: () => ({ theme: "dark" }), setTheme: () => {},
+    };
     await main.onLoad();
-    try {
-      assert.ok(fs.existsSync(path.join(dirs.data, "subagents", "superagent-writer.md")));
-      assert.ok(!fs.existsSync(path.join(dirs.home, ".agents", "subagents")));
-    } finally {
-      await main.onUnload();
-    }
-    assert.ok(!fs.existsSync(path.join(dirs.data, "subagents", "superagent-writer.md")));
-  });
-});
-
-
-describe("workbench persona ownership", () => {
-  it("preserves a user-edited fallback list on unload", async () => {
-    const { dirs, pi, main } = setup();
-    pi.app = { runtime: "workbench" };
-    await main.onLoad();
-    const file = path.join(dirs.data, "subagents", "superagent-writer.md");
-    const edited = fs.readFileSync(file, "utf8").replace(/^fallbackModels:.*\n?/m, "").replace(/^(thinkingLevel:.*)$/m, "$1\nfallbackModels: [custom/model]");
-    fs.writeFileSync(file, edited);
+    assert.ok(fs.existsSync(path.join(target, "superagent-writer.md")), "the folder the host reads sub-agents from");
+    assert.equal(fs.existsSync(path.join(dirs.data, "subagents")), false, "the plugin data folder is no sub-agent folder");
+    const file = path.join(target, "superagent-writer.md");
+    const mine = fs.readFileSync(file, "utf8").replace("## Report", "## Report\n\nMy own rule: add nothing else.");
+    fs.writeFileSync(file, mine);
     await main.onUnload();
-    assert.equal(fs.readFileSync(file, "utf8"), edited);
+    assert.equal(fs.readFileSync(file, "utf8"), mine, "a user edit is kept");
+    assert.ok(!fs.existsSync(path.join(target, "superagent-reader.md")), "an untouched definition is removed");
   });
 });

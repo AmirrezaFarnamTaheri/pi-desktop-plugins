@@ -1,7 +1,6 @@
 ---
 name: ask-matt
-description: Ask which skill or flow fits your situation. A router over the skills in this repo.
-disable-model-invocation: true
+description: "Use when the user asks which of the bundled Matt skills or flows fits their situation, or where to start, and wants a route through the bundled skills rather than the work itself."
 ---
 
 # Ask Matt

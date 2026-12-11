@@ -1,3 +1,8 @@
+---
+name: context-format
+description: Use when writing or reviewing a CONTEXT.md or CONTEXT-MAP.md: its structure, the term rules, and the single vs multi-context layout.
+---
+
 # CONTEXT.md Format
 
 ## Structure

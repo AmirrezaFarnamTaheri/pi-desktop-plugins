@@ -261,30 +261,15 @@ function isFresh(quota, now, options) {
   return true;
 }
 
-/**
- * The smallest remaining percentage across the windows (not the first window's).
- * Explicit `remainingPercent` is only used for a window whose `usedPercent` is
- * missing. Values are clamped to 0..100; windows with no usable number are
- * ignored. Returns `null` when nothing usable is present.
- */
-function remainingPercent(windows) {
-  let minimum = null;
-  for (const window of usableWindows(windows)) {
-    let remaining = null;
-    const used = usedPercentOf(window);
-    if (used !== null) remaining = 100 - used;
-    else remaining = numberOrNull(window.remainingPercent);
-    if (remaining === null || !Number.isFinite(remaining)) continue;
-    const clamped = clamp(remaining, 0, 100);
-    if (minimum === null || clamped < minimum) minimum = clamped;
-  }
-  return minimum;
-}
+// `isFresh`/`remainingPercent` used to be exported, documented and tested but
+// imported nowhere. `isFresh` is now the cache gate in `main.js` (a window that
+// reset after collection makes the cached percentages obsolete);
+// `remainingPercent` had no caller and was removed rather than kept as coverage
+// that proves nothing about behaviour.
 
 module.exports = {
   DEFAULTS,
   nextDelayMs,
   backoffDelayMs,
   isFresh,
-  remainingPercent,
 };

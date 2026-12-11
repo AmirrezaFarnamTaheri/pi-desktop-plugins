@@ -66,4 +66,23 @@ function buildGraph(entries) {
 	return { nodes, edges, forward, reverse, duplicateIds };
 }
 
-module.exports = { LINK_KINDS, linkTargets, buildGraph };
+
+/**
+ * The edge kinds this graph can be traversed by. `covers` and the other list link
+ * kinds exist only in a graph where some spec declares them; the traversal
+ * defaults (`parent`, `depends-on`) are always offered so a plain `neighbors`
+ * walk never fails on a graph with no edges of that kind.
+ */
+function availableEdgeKinds(graph) {
+	const offered = new Set([FIELDS.parent, FIELDS.dependsOn]);
+	for (const node of graph.nodes.values()) {
+		const fm = node.frontmatter;
+		if (!fm || typeof fm !== "object") continue;
+		for (const kind of LINK_KINDS) {
+			if (Object.prototype.hasOwnProperty.call(fm, kind)) offered.add(kind);
+		}
+	}
+	return LINK_KINDS.filter((kind) => offered.has(kind));
+}
+
+module.exports = { LINK_KINDS, availableEdgeKinds, linkTargets, buildGraph };

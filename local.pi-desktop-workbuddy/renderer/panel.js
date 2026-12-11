@@ -120,6 +120,7 @@ var EN = {
   "foot.version": "v{version}",
   "foot.shim": "endpoint {url}",
   "foot.shimOff": "endpoint not listening",
+  "foot.hostKey": "host key {path} — paste its contents into this provider's API key",
   "foot.refresh": "catalog refresh every {min} min",
   "err.bridge": "The panel bridge is unavailable.",
   "tag.free": "free",
@@ -1038,6 +1039,12 @@ function renderFooter() {
   var shim = state.shim;
   foot.appendChild(el("span", shim && shim.running ? null : "muted",
     shim && shim.running ? t("foot.shim", { url: shim.baseUrl }) : t("foot.shimOff")));
+  // The credential the host sends lives in a file, not in the UI: show where it
+  // is and what to do with it, never the token itself.
+  var hostToken = state.hostToken;
+  if (hostToken && hostToken.path) {
+    foot.appendChild(el("span", hostToken.present ? "muted" : null, t("foot.hostKey", { path: hostToken.path })));
+  }
   if (state.refreshMinutes) foot.appendChild(el("span", null, t("foot.refresh", { min: state.refreshMinutes })));
 }
 

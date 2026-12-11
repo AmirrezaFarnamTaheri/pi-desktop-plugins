@@ -35,6 +35,7 @@ and asks the view to switch to that page.
 | Permission | Why |
 |---|---|
 | `ui.view` | the ThinkRail tab in the right work panel |
+| `notify` | the toast both commands show, telling you where the panel is (`ui.showToast`) |
 | `agent.tool.register` | the 7 tools |
 | `agent.prompt.inject` | the 11 skills |
 | `agent.extension` | one module, `extensions/workflow-rule.mjs` — the standing rule plus the `tool_call` gate. It runs inside the agent process with the agent's tool permissions, so it is **not** covered by the fs gateway below. No imports, no fs, no network. |
@@ -130,9 +131,9 @@ frontmatter carries `id` and `type`). Before exploring the code, planning, or im
    (`spec_update` for frontmatter, the normal edit tools for prose).
 ```
 
-A test (`tests/manifest-host-check.test.mjs`) renders this block with the sidecar's own
-`pluginSkillsPrompt`, so a skill that loses its id, its description, or slips past 240 characters
-fails the suite instead of silently degrading the prompt.
+The skill ids and descriptions are declared in `manifest.json` and checked against it; this
+checkout carries no sidecar-prompt harness, so a description that degrades the catalog is caught in
+review rather than by the suite.
 
 ## The standing rule
 
@@ -164,8 +165,7 @@ that mechanism until 1.5.1; PI-Desktop 0.20.x replaced the runner, so the rule n
 1. **Section channel** (PI-Desktop 0.15.x–0.19.x, and upstream pi): write into `sections`, which works
    because that runner hands extensions a mutable copy of the prompt options and adopts it afterwards.
    Section names must match the host's own pattern (`/^[a-z][a-z0-9_-]*$/`, never `preamble`; a bad
-   name throws while the prompt is composed, so `tests/manifest-host-check.test.mjs` checks ours
-   against the host's live regex).
+   name throws while the prompt is composed).
 2. **Append channel** (PI-Desktop 0.20.x and newer): that runner hard-codes `systemPromptOptions` to an
    empty object and its merger only reads a returned `systemPrompt` string, so writing `sections` there
    is a silent no-op — which is exactly why the router stopped firing. The module therefore appends the
@@ -283,6 +283,6 @@ the feature:
 
 ## Verification and host limits
 
-The local full suite passes 85 tests: 42 core, 12 engine, 13 gate, 13 panel and 5 installed-host checks, with no skips. The host process test uses actual host code with simulated API responses; this does not establish full Electron permission-UI behavior or real model routing. See the session procedure for unobserved paths.
+This checkout carries two suites: `tests/thinkrail.test.js` (argument validation for the seven tools and the workflow gate) and `tests/defects.test.js` (27 regression tests for the defects reported against this plugin). Run one with `node --test --test-timeout=30000 tests/<file>.test.js`; both pass here. The installed-host, engine and panel suites the port was developed with are not part of this checkout, so full Electron permission-UI behavior, rendered panel checks and real model routing are **not** established by these runs. See the session procedure for the unobserved paths.
 
 The host offers overwrite writes, without exclusive creation or compare-and-swap. Plugin serialization and content checks prevent observed conflicts, but an external writer can race after the last check. Window project checks reject observed switches; an A→B→A transition entirely between checks cannot be detected without a host generation or fixed-root API. New workspace checks add IPC overhead; previous timing measurements have not been repeated.

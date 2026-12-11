@@ -82,7 +82,6 @@
   },
   "permissions": [
     "ui.view",
-    "ui.panel",
     "agent.tool.register"
   ],
   "engines": {

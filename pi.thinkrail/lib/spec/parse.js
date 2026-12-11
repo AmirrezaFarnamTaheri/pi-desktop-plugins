@@ -32,9 +32,9 @@ const SPEC_STATUSES = ["draft", "active", "stale", "done", "deprecated"];
 
 const SINGLE_LINK_FIELDS = [FIELDS.parent];
 
-const LIST_LINK_FIELDS = [FIELDS.dependsOn, FIELDS.references, FIELDS.implements];
+const LIST_LINK_FIELDS = [FIELDS.dependsOn, FIELDS.references, FIELDS.implements, FIELDS.covers];
 
-const LIST_FIELDS = [...LIST_LINK_FIELDS, FIELDS.covers, FIELDS.tags];
+const LIST_FIELDS = [...LIST_LINK_FIELDS, FIELDS.tags];
 
 const FIELD_ORDER = [
 	FIELDS.id,
@@ -90,18 +90,64 @@ function splitFrontmatter(content) {
 	return { fmText, body };
 }
 
+/** Ids must stay usable in flow lists and links: no whitespace, no newlines. */
+const SPEC_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
 /**
+ * Why a file that *looks* like a spec could not be read as one.
+ *
+ * `parseFile` returns `frontmatter: null` for both kinds of failure, so without
+ * this the file simply leaves the graph and nothing names it. `null` here means
+ * "this is not a spec-looking file at all", which is not a defect.
  */
+function frontmatterReason(content) {
+	const normalized = content.startsWith(BOM) ? content.slice(1) : content;
+	const lines = normalized.split("\n");
+	let fence = -1;
+	for (let i = 0; i < lines.length && i < 8; i += 1) {
+		const line = (lines[i] ?? "").trim();
+		if (line === "") continue; // a leading blank line before the fence
+		if (line === FENCE) fence = i;
+		break;
+	}
+	if (fence === -1) {
+		return looksLikeSpecHeader(lines)
+			? "the file declares `id` and `type` but has no `---` frontmatter fence"
+			: null;
+	}
+	const closed = lines.slice(fence + 1).some((line) => (line ?? "").trim() === FENCE);
+	if (!closed) return "the `---` frontmatter fence is never closed";
+	if (fence > 0) {
+		return `a blank line before the \`---\` fence puts the frontmatter on line ${fence + 1} instead of line 1`;
+	}
+	return null;
+}
+
+/** A hand-written spec often starts with the fields and no fence at all. */
+function looksLikeSpecHeader(lines) {
+	let id = false;
+	let type = false;
+	for (const line of lines.slice(0, 40)) {
+		const trimmed = (line ?? "").trim();
+		if (/^id\s*:/.test(trimmed)) id = true;
+		if (/^type\s*:/.test(trimmed)) type = true;
+	}
+	return id && type;
+}
+
 function parseFile(content) {
 	const { fmText, body } = splitFrontmatter(content);
-	if (fmText === null) return { frontmatter: null, body };
+	if (fmText === null) return { frontmatter: null, body, reason: frontmatterReason(content) };
 	let loaded;
 	try {
 		loaded = parseYaml(fmText);
-	} catch {
-		return { frontmatter: null, body: content };
+	} catch (error) {
+		const message = String(error?.message ?? error).split("\n")[0].trim();
+		return { frontmatter: null, body: content, reason: `frontmatter is not valid YAML${message ? ` (${message})` : ""}` };
 	}
-	return { frontmatter: toFrontmatter(loaded), body };
+	const frontmatter = toFrontmatter(loaded);
+	if (frontmatter === null) return { frontmatter: null, body: content, reason: "frontmatter is not a YAML map" };
+	return { frontmatter, body };
 }
 
 function scalar(fm, key) {
@@ -161,6 +207,39 @@ function docList(doc, key) {
 	return values.filter((v) => v !== null && v !== undefined).map(String);
 }
 
+function describeValue(value) {
+	if (value === null) return "null";
+	if (Array.isArray(value)) return "an array";
+	if (typeof value === "object") return "an object";
+	if (typeof value === "string") return "a string";
+	return `a ${typeof value}`;
+}
+
+/** set only writes scalars: a map/list would be dropped by toFrontmatter after the write. */
+function scalarSetError(key, value) {
+	return {
+		error: `set.${key} must be a scalar value (string, number or boolean); got ${describeValue(value)}. A map would be dropped when the file is read back, so the edit is refused. Use remove to drop a field.`,
+	};
+}
+
+/** addList/removeList need real arrays; a string would otherwise be spread per character. */
+function listEditEntries(value, key, kind) {
+	if (!Array.isArray(value)) {
+		return {
+			error: `${kind}["${key}"] must be an array of ids; got ${describeValue(value)}. Pass [\"root-goal\"] instead of \"root-goal\".`,
+		};
+	}
+	const entries = [];
+	for (const entry of value) {
+		if (entry === null || typeof entry === "object") {
+			return { error: `${kind}["${key}"] must contain only scalar ids; got ${describeValue(entry)}.` };
+		}
+		const text = String(entry);
+		if (text !== "") entries.push(text);
+	}
+	return { entries };
+}
+
 /**
  *
  *
@@ -178,11 +257,25 @@ function updateFrontmatterText(fileText, edit) {
 		return { error: "File frontmatter is not valid YAML." };
 	}
 
+	for (const [name, value] of [["addList", edit.addList], ["removeList", edit.removeList]]) {
+		if (value === undefined) continue;
+		if (value === null || typeof value !== "object" || Array.isArray(value)) {
+			return { error: `${name} must be an object keyed by list field name; got ${describeValue(value)}.` };
+		}
+	}
+
 	for (const [key, value] of Object.entries(edit.set ?? {})) {
-		if (key === FIELDS.id) return { error: "Cannot rename a spec's id via set." };
+		if (key === FIELDS.id) {
+			return {
+				error:
+					"Cannot rename a spec's id via set: `id` is the file's identity and there is no spec_rename tool. Fix a duplicate or malformed id by editing that one file's frontmatter with the edit tools, then re-run spec_validate.",
+			};
+		}
 		if (LIST_FIELDS.includes(key)) {
 			return { error: `Use addList/removeList to edit the list field "${key}".` };
 		}
+		if (value === undefined) continue;
+		if (value === null || typeof value === "object") return scalarSetError(key, value);
 		doc.set(key, value);
 	}
 	for (const key of edit.remove ?? []) {
@@ -193,12 +286,22 @@ function updateFrontmatterText(fileText, edit) {
 	}
 	for (const field of LIST_FIELDS) {
 		const add = edit.addList?.[field];
-		if (add?.length) doc.set(field, doc.createNode([...new Set([...docList(doc, field), ...add])]));
+		if (add !== undefined) {
+			const parsed = listEditEntries(add, field, "addList");
+			if ("error" in parsed) return { error: parsed.error };
+			if (parsed.entries.length > 0) {
+				doc.set(field, doc.createNode([...new Set([...docList(doc, field), ...parsed.entries])]));
+			}
+		}
 		const remove = edit.removeList?.[field];
-		if (remove?.length) {
-			const next = docList(doc, field).filter((v) => !remove.includes(v));
-			if (next.length) doc.set(field, doc.createNode(next));
-			else doc.delete(field);
+		if (remove !== undefined) {
+			const parsed = listEditEntries(remove, field, "removeList");
+			if ("error" in parsed) return { error: parsed.error };
+			if (parsed.entries.length > 0) {
+				const next = docList(doc, field).filter((v) => !parsed.entries.includes(v));
+				if (next.length) doc.set(field, doc.createNode(next));
+				else doc.delete(field);
+			}
 		}
 	}
 
@@ -222,6 +325,8 @@ module.exports = {
 	LIST_LINK_FIELDS,
 	LIST_FIELDS,
 	FIELD_ORDER,
+	SPEC_ID_PATTERN,
+	frontmatterReason,
 	parseFile,
 	scalar,
 	list,

@@ -1,3 +1,8 @@
+---
+name: phase-boundaries
+description: Use when a phase of work is ending and the decision is whether to continue in this session or split the rest across sub-agents and sessions.
+---
+
 # Phase boundaries
 
 A **phase** is a chunk of work inside a session: the grilling, the implementation, the QA. The definition is fuzzy on purpose: a phase ends when you think *"ok, we're done with that"*.

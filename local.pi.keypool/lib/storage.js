@@ -34,13 +34,29 @@
  *     rename is retried a bounded number of times with a short delay before the
  *     original error is reported. One `.bak` of the file being replaced is kept
  *     beforehand, which is what makes the recovery path above reachable.
+ *   - **Break an abandoned lock.** `<name>.json.lock` is created exclusively, so a
+ *     writer that dies inside the critical section leaves the provider locked
+ *     forever. The lock records its owner — a token minted per acquisition, plus the
+ *     pid and the host — and a lock is reclaimed only when its record names this
+ *     host and a pid that is not running here. A record that names another host, or
+ *     that carries no token at all (a pid-only file from an older build), is left
+ *     for the operator. Elapsed time is not evidence: a writer paused for an
+ *     hour inside a slow `fsync` still owns its lock, and dispossessing it is how
+ *     one pool file ends up with two writers. See `lib/owner-lock.cjs` for the
+ *     rename-and-verify protocol that makes the removal and the release safe
+ *     against a lock that was replaced in between.
  *
  * No dependency, no child process, and no file handle is held open across calls.
  */
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const durable = require("./durable-file.cjs");
+// The lock is plugin-local: `durable-file.cjs` is a byte-synced copy of a module
+// three plugins share, and the ownership-aware protocol below cannot live there
+// without rewriting every copy of it.
+const locks = require("./owner-lock.cjs");
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
@@ -55,6 +71,7 @@ const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Suffix constants, exported so a test can name a file without re-deriving it. */
 const BACKUP_SUFFIX = ".bak";
 const CORRUPT_SUFFIX = ".corrupt-";
+const LOCK_SUFFIX = ".lock";
 
 /** Observable counters: "the write succeeded" is not enough to diagnose Windows. */
 const stats = {
@@ -64,6 +81,7 @@ const stats = {
   backups: 0,
   quarantined: 0,
   recoveries: 0,
+  staleLocksCleared: 0,
 };
 
 function getStats() {
@@ -139,6 +157,80 @@ function renameWithRetry(from, to) {
   throw lastError;
 }
 
+/* --------------------------------------------------------------- stale locks */
+
+/** Is a process with this pid running? EPERM means it exists but is not ours. */
+function processIsRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+/**
+ * Why a `<file>.lock` may be broken, or null when it must be left alone.
+ *
+ * A writer records its pid in the lock, so a lock whose owner is gone is a lock
+ * nobody will ever release: before this check, one crashed write disabled that
+ * provider for good — `onProviderOAuth` refused every request with "Store locked by
+ * another writer" and no code path could clear it.
+ *
+ * Only a dead owner is evidence. Age is not: this used to hand a lock over after
+ * ten minutes, which dispossessed a writer that was merely paused inside a slow
+ * `fsync`, let a second writer in, and left the first overwriting the pool and
+ * deleting the replacement lock on its way out. A pid is not proof either — numbers
+ * are reused — and a reused number can only make a dead writer's lock look live,
+ * which costs a refusal and a manual removal instead of a lost save.
+ *
+ * Two records are therefore not judged at all:
+ *
+ *   - **A record that names another host.** A shared data directory is written by
+ *     more than one machine, and this process cannot ask another host whether its
+ *     pid is running.
+ *   - **A record that names no owner identity** — a pid-only file, which is what a
+ *     build before the token existed left behind, or an empty one from a crash
+ *     between create and write. A pid number on its own identifies nobody: it is
+ *     reused, and it says nothing about which host wrote it. Such a record is left
+ *     for the operator, who can see the machine; guessing at it is how the wrong
+ *     writer is dispossessed.
+ */
+function staleLockReason(file, now, observation) {
+  const seen = observation || locks.observeLock(`${file}${LOCK_SUFFIX}`);
+  if (!seen) return null;
+  // No token means no identity that could be verified, so there is nothing here to
+  // judge. See `locks.parseLockRecord`: token-less records are reported as legacy.
+  if (!seen.token) return null;
+  if (seen.host && seen.host !== os.hostname()) return null;
+  const age = Math.max(0, wallClock(now) - Number(seen.mtimeMs || 0));
+  const pid = Number(seen.pid);
+  if (Number.isInteger(pid) && pid > 0 && !processIsRunning(pid)) {
+    return `its owner (pid ${pid}) is not running; the lock is ${Math.round(age / 1000)}s old`;
+  }
+  return null;
+}
+
+/**
+ * Remove an abandoned lock. Returns the reason when it removed one, else null.
+ *
+ * The reclamation is ownership-aware: `locks.reclaimLock` renames the lock to a
+ * private claim path first and only deletes the record it verified, so a lock that
+ * a faster writer acquired in the meantime is put back instead of removed.
+ */
+function breakStaleLock(file, now) {
+  const result = locks.reclaimLock(`${file}${LOCK_SUFFIX}`, (observation) => staleLockReason(file, now, observation));
+  if (!result.removed) return null;
+  stats.staleLocksCleared += 1;
+  return result.reason;
+}
+
+/** The wall clock, with an injectable override so a test can age a lock. */
+function wallClock(now) {
+  const value = Number(now);
+  return Number.isFinite(value) && value > 0 ? value : Date.now();
+}
 /**
  * Flush one path to disk. Open, flush, close — a handle is never held across
  * calls, and a platform that refuses the flush (a directory on Windows, an
@@ -180,23 +272,54 @@ function backupPathFor(file) {
 }
 
 /**
- * `<name>.corrupt-<timestamp>`, with the timestamp in a form Windows accepts:
+ * Take `<name>.corrupt-<timestamp>`, with the timestamp in a form Windows accepts:
  * `:` and `.` are illegal in a file name there, so an ISO string is flattened
  * rather than trimmed to something ambiguous.
+ *
+ * The name is **claimed** (`open … wx`), not merely chosen. Asking whether a path
+ * existed and then renaming onto it was a window: two corruptions reported in the
+ * same millisecond both picked the same free name, and the second rename overwrote
+ * the first — the only bytes of a save that did not parse. An exclusive create is a
+ * decision, so exactly one caller can own a name.
  */
 function quarantinePathFor(file, date) {
   const stamp = (date instanceof Date ? date : new Date()).toISOString().replace(/[:.]/g, "-");
   const base = `${file}${CORRUPT_SUFFIX}${stamp}`;
-  if (!fs.existsSync(base)) return base;
-  // Two corruptions inside one millisecond must not overwrite each other.
-  for (let attempt = 2; attempt < 100; attempt += 1) {
-    const candidate = `${base}-${attempt}`;
-    if (!fs.existsSync(candidate)) return candidate;
+  for (let attempt = 1; attempt < 100; attempt += 1) {
+    const candidate = attempt === 1 ? base : `${base}-${attempt}`;
+    if (claimPath(candidate)) return candidate;
   }
-  return `${base}-${process.pid}`;
+  // A hundred corruptions of one file inside one millisecond: name the claim after
+  // this process rather than hand back a path somebody else already owns.
+  const fallback = `${base}-${process.pid}`;
+  if (claimPath(fallback)) return fallback;
+  throw new Error(`No free quarantine name for ${path.basename(file)}`);
 }
 
-/** Move an unreadable file out of the way so the pool keeps working. */
+/** Create `target` exclusively: true when this caller now owns the name. */
+function claimPath(target) {
+  let handle = null;
+  try {
+    handle = fs.openSync(target, "wx", FILE_MODE);
+    return true;
+  } catch (error) {
+    if (error && error.code === "EEXIST") return false;
+    throw error;
+  } finally {
+    if (handle !== null) {
+      try { fs.closeSync(handle); } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
+ * Move an unreadable file out of the way so the pool keeps working.
+ *
+ * The name was claimed before the rename, so the bytes can only land where this
+ * caller owns the path. A rename that fails gives the (still empty) claim back:
+ * nothing moved, and a stray empty `.corrupt-` file would read as a save that
+ * failed to parse.
+ */
 function quarantineFile(file, date) {
   const target = quarantinePathFor(file, date);
   try {
@@ -204,6 +327,7 @@ function quarantineFile(file, date) {
     stats.quarantined += 1;
     return { path: target, error: null };
   } catch (error) {
+    try { fs.unlinkSync(target); } catch { /* the claim itself is harmless */ }
     return { path: null, error: error instanceof Error ? error.message : String(error) };
   }
 }
@@ -211,7 +335,7 @@ function quarantineFile(file, date) {
 /**
  * Read one JSON document, repairing what can be repaired.
  *
- * Returns `{ value, source, file, quarantined, backup, reason }`:
+ * Returns `{ value, source, file, quarantined, backup, reason, droppedSave }`:
  *
  *   `source: "absent"`   — no file or usable backup yet.
  *   `source: "file"`     — the pool file parsed.
@@ -219,6 +343,12 @@ function quarantineFile(file, date) {
  *                          primary; restoration is attempted without replacing the backup.
  *   `source: "empty"`    — the pool file was corrupt and there is no usable
  *                          `.bak`: an empty document, reported as such.
+ *
+ * `droppedSave` is the quarantined file whose save the recovery could not carry
+ * over. A `.bak` is always one save behind, so recovering from it loses the most
+ * recent one — the bytes are kept in that file, but a result that only says
+ * "recovered" reads as "nothing was lost", and that is the difference between an
+ * operator checking the file and never knowing.
  *
  * A structural problem (an absurdly large file) still throws: that is not a
  * corruption to route around, it is a file this plugin must not load.
@@ -267,12 +397,14 @@ function readJsonReported(file, validate = () => true) {
     if (valid) {
       let restoreError = null;
       // Do not save over a primary that failed quarantine: writeJsonAtomic would
-      // back up the corrupt bytes over the good backup. A missing primary can be
-      // restored atomically without touching .bak.
-      if (!fs.existsSync(file)) {
-        try {
-          writeJsonAtomic(file, value, { skipBackup: true });
-        } catch (error) {
+      // back up the corrupt bytes over the good backup. The restore itself is an
+      // exclusive create rather than an existence check followed by a write, so a
+      // save that landed between reading the backup and publishing it is never
+      // replaced by this older document. EEXIST is that outcome, not a failure.
+      try {
+        writeJsonAtomic(file, value, { skipBackup: true, exclusive: true });
+      } catch (error) {
+        if (!error || error.code !== "EEXIST") {
           restoreError = error instanceof Error ? error.message : String(error);
         }
       }
@@ -280,6 +412,10 @@ function readJsonReported(file, validate = () => true) {
       return {
         value, source: "backup", file, quarantined: quarantine.path, backup,
         reason: reason || "primary file is missing", quarantineError: quarantine.error, restoreError,
+        // The backup is one save behind: whatever the corrupt primary held is not
+        // in the document returned here. It survives in the quarantined file, and
+        // the caller is told which one.
+        droppedSave: quarantine.path || null,
       };
     }
   }
@@ -288,7 +424,13 @@ function readJsonReported(file, validate = () => true) {
     return { value: null, source: "absent", file, quarantined: null, backup: null, reason: null };
   }
   if (!reason && raw === null) reason = "Backup exists but is unreadable or invalid";
-  return { value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason, quarantineError: quarantine.error };
+  return {
+    value: null, source: "empty", file, quarantined: quarantine.path, backup: null, reason,
+    quarantineError: quarantine.error,
+    // Nothing was recovered at all, so the quarantined file is the only copy of
+    // what was there. Say so in the same field the recovery path uses.
+    droppedSave: quarantine.path || null,
+  };
 }
 
 /** The parsed document only (see `readJsonReported` for the path taken). */
@@ -298,7 +440,43 @@ function readJson(file) {
 
 /* ---------------------------------------------------------------- writing */
 
-function writeJsonAtomic(file, value, { validate = () => true, skipBackup = false } = {}) {
+/**
+ * Publish `from` at `to` only when `to` does not exist.
+ *
+ * `COPYFILE_EXCL` is an exclusive create, so the claim is atomic: two writers
+ * racing to restore the same provider produce one file and one `EEXIST`, never one
+ * save overwritten by another. `EEXIST` is the answer and is not retried; the three
+ * Windows sharing codes are, exactly as for a rename.
+ *
+ * @returns {number} retries taken
+ */
+function publishExclusive(from, to) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= RENAME_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+      fsyncPath(to, "r");
+      return attempt - 1;
+    } catch (error) {
+      lastError = error;
+      const code = error && error.code;
+      if (code === "EEXIST" || !RETRYABLE_RENAME_CODES.has(code) || attempt === RENAME_RETRY_ATTEMPTS) break;
+      stats.renameRetries += 1;
+      sleepSync(RENAME_RETRY_DELAY_MS);
+    }
+  }
+  if (!lastError || lastError.code !== "EEXIST") stats.renameFailures += 1;
+  throw lastError;
+}
+
+/**
+ * Save one document durably under `<file>`.
+ *
+ * `exclusive` publishes only when the destination does not exist yet, which is what
+ * a recovery from `.bak` needs: it must not replace a save that another writer
+ * created after the backup was read.
+ */
+function writeJsonAtomic(file, value, { validate = () => true, skipBackup = false, exclusive = false } = {}) {
   if (!validate(value)) throw new Error("Invalid pool document schema; refusing to write");
   const payload = JSON.stringify(value, null, 2) + "\n";
   const bytes = Buffer.byteLength(payload, "utf8");
@@ -312,7 +490,10 @@ function writeJsonAtomic(file, value, { validate = () => true, skipBackup = fals
       try { if (validate(JSON.parse(raw))) previous = raw; } catch { /* preserve the last valid backup */ }
     }
   }
-  const retries = durable.atomicWrite(file, payload, { mode: FILE_MODE, replace: renameWithRetry });
+  const retries = durable.atomicWrite(file, payload, {
+    mode: FILE_MODE,
+    replace: exclusive ? publishExclusive : renameWithRetry,
+  });
   // Only publish a backup of previously validated bytes. If updating the backup
   // fails, the new primary is durable and the older backup remains untouched.
   let backedUp = false;
@@ -333,6 +514,9 @@ function createStore(dir, options) {
   ensureDir(dir);
   const settings = options && typeof options === "object" ? options : {};
   const onReport = typeof settings.onReport === "function" ? settings.onReport : null;
+  // An injectable clock, so a test can age a lock instead of sleeping on one. It is
+  // only used for the age quoted in a report: abandonment is decided by the owner.
+  const clock = () => wallClock(settings.now);
   const validPool = (providerId) => (value) => Boolean(value && typeof value === "object" &&
     value.version === 1 && Array.isArray(value.keys) &&
     (value.providerId === undefined || value.providerId === providerId) &&
@@ -359,11 +543,27 @@ function createStore(dir, options) {
   function withLock(providerId, fn) {
     const file = poolFile(dir, providerId);
     if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
-    return durable.withLock(file, () => {
-      held.add(file);
-      try { return fn(); }
-      finally { held.delete(file); }
-    });
+    // A lock left behind by a process that died inside the critical section used to
+    // disable this provider for good: every later read and every credential request
+    // failed with "Store locked by another writer" and nothing could clear it. The
+    // reclaim happens inside `locks.withLock`, under this policy, so taking the
+    // lock and reclaiming an abandoned one is a single ownership-aware step instead
+    // of a "clear, then take" pair that a second writer can slip into.
+    return locks.withLock(
+      file,
+      () => {
+        held.add(file);
+        try { return fn(); }
+        finally { held.delete(file); }
+      },
+      {
+        isAbandoned: (observation) => staleLockReason(file, clock(), observation),
+        onReclaim: (reason) => {
+          stats.staleLocksCleared += 1;
+          notify({ source: "lock", file, reason });
+        },
+      },
+    );
   }
   // Internal calls made by an existing synchronous transaction reuse its lock.
   const access = (providerId, fn) => held.has(poolFile(dir, providerId)) ? fn() : withLock(providerId, fn);
@@ -435,4 +635,7 @@ module.exports = {
   RETRYABLE_RENAME_CODES,
   BACKUP_SUFFIX,
   CORRUPT_SUFFIX,
+  LOCK_SUFFIX,
+  staleLockReason,
+  breakStaleLock,
 };

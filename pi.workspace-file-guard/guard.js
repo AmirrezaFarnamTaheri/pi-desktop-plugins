@@ -42,6 +42,21 @@ function isAbsolutePath(target) {
   return false;
 }
 
+/**
+ * A UNC share (`\\server\share\x`) or a Windows device path (`\\?\C:\x`).
+ *
+ * The guard must refuse these before it touches the filesystem: `lstatSync` on a
+ * UNC path is a synchronous SMB round-trip, so an unreachable or black-holed host
+ * blocks the whole tool call for seconds, and the probe itself contacts a host the
+ * user never named. Look at the string, not at the disk.
+ */
+function isNetworkPath(target) {
+  const raw = String(target ?? "").trim();
+  if (!raw) return false;
+  const expanded = expandEnv(raw);
+  return expanded.startsWith("\\\\") || expanded.startsWith("//");
+}
+
 function resolvePath(input, base) {
   const expanded = expandUser(input);
   try {
@@ -252,10 +267,28 @@ function posixSystemRoots() {
   ];
 }
 
+/**
+ * Directories whose contents run at sign-in. A write here is logon persistence,
+ * not junk: `%APPDATA%\...\Start Menu\Programs\Startup\x.cmd` is a command and
+ * `~/.config/autostart/x.desktop` is an autostart entry.
+ */
+function persistenceRoots() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu"),
+    process.env.APPDATA && path.join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu"),
+    path.join(h, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"),
+    path.join(h, ".config", "autostart"),
+    path.join(h, "Library", "LaunchAgents"),
+    path.join(h, "Library", "LaunchDaemons"),
+  ]);
+}
+
 function junkRoots() {
   const h = home();
   const roots = [
     ...userMediaRoots(h),
+    ...persistenceRoots(),
     os.tmpdir(),
     path.join(h, "AppData", "Local", "Temp"),
     path.join(h, "Library", "Caches"),
@@ -379,14 +412,36 @@ function owningProjectFromTemp(target) {
   return found;
 }
 
+function requireDirectory(target) {
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    return "project root does not exist";
+  }
+  return stat.isDirectory() ? null : "project root is not a directory";
+}
+
 function validateProjectRoot(input) {
   const expanded = expandUser(input);
   if (!isAbsolutePath(expanded)) {
     return { ok: false, error: "project root must be an absolute path" };
   }
+  if (isNetworkPath(expanded)) {
+    return { ok: false, error: "project root must be a local path, not a UNC/network share" };
+  }
   const resolved = resolvePath(expanded);
+  // A root that does not exist cannot own anything: canonicalPath() used to
+  // canonicalize the nearest existing ancestor and return the candidate anyway,
+  // which blessed `C:\no\such\dir` as a project root.
+  const missing = requireDirectory(resolved);
+  if (missing) return { ok: false, error: missing };
   const owner = owningProjectFromTemp(resolved);
   const candidate = owner || resolved;
+  if (candidate !== resolved) {
+    const ownerProblem = requireDirectory(candidate);
+    if (ownerProblem) return { ok: false, error: ownerProblem };
+  }
   const info = canonicalPath(candidate);
   if (!info.ok || info.hadSymlink) {
     return { ok: false, error: "project root cannot be safely canonicalized" };
@@ -400,6 +455,7 @@ function validateProjectRoot(input) {
 function safeScratchCandidate(input) {
   const expanded = expandUser(input);
   if (!isAbsolutePath(expanded)) return null;
+  if (isNetworkPath(expanded)) return null; // never stat a share to find out
   const resolved = resolvePath(expanded);
   const info = canonicalPath(resolved);
   if (!info.ok || info.hadSymlink || isFilesystemRoot(info.path)) return null;
@@ -407,7 +463,19 @@ function safeScratchCandidate(input) {
     const junkInfo = canonicalPath(junk);
     return junkInfo.ok && isRelativeTo(info.path, junkInfo.path);
   });
-  return blocked ? null : resolved;
+  if (blocked) return null;
+  // A candidate that *is* a reserved root, or would contain the home directory, is
+  // not a scratch directory: `PI_SCRATCH_DIR=%USERPROFILE%` made every path under
+  // home "inside PI scratch", including `AppData\Roaming`. Reserved roots are
+  // refused as project roots for the same reason they are refused here.
+  if (isReservedRoot(resolved) || isReservedRoot(info.path)) return null;
+  if (isRelativeTo(home(), info.path)) return null;
+  // A credential store is not a scratch directory either: with `PI_SCRATCH_DIR`
+  // pointing at `~/.ssh` (or `secrets/`) every temp file the tools write would
+  // land in a private-key store. Refuse the candidate and fall back to the
+  // default scratch, so the environment variable cannot widen the write target.
+  if (credentialStoreOf(resolved)) return null;
+  return resolved;
 }
 
 function safeRelativeTo(target, root) {
@@ -415,14 +483,33 @@ function safeRelativeTo(target, root) {
   return info.ok && isRelativeTo(target, info.path);
 }
 
+/**
+ * The one allowed exception is the plugin's own directory: it may rewrite its own
+ * files. The list used to also bless `~/.codex/AGENTS.md`, `config.toml`,
+ * `~/.pi/agent` and the whole `plugins` directory, which makes `explicit:true` a
+ * self-asserted write to the agent's instructions and to another plugin's code.
+ */
 function allowedExceptions() {
-  return uniquePaths([
-    path.join(piHome(), "plugins"),
-    path.join(piAgentHome(), "agent"),
-    path.join(codexHome(), "skills"),
-    path.join(codexHome(), "config.toml"),
+  return uniquePaths([path.resolve(__dirname)]);
+}
+
+const PLUGIN_DIR_NAME = path.basename(path.resolve(__dirname));
+
+/** Agent instructions and another plugin's code: `explicit` cannot lift these. */
+function isProtectedToolPath(target) {
+  const resolved = resolvePath(target);
+  const configFiles = uniquePaths([
     path.join(codexHome(), "AGENTS.md"),
+    path.join(codexHome(), "config.toml"),
+    path.join(piAgentHome(), "AGENTS.md"),
+    path.join(piAgentHome(), "config.toml"),
+    path.join(piAgentHome(), "agent", "AGENTS.md"),
   ]);
+  if (configFiles.some((file) => compareKey(file) === compareKey(resolved))) return true;
+  const plugins = path.join(piHome(), "plugins");
+  if (!isRelativeTo(resolved, plugins)) return false;
+  const owner = path.relative(resolvePath(plugins), resolved).split(/[\\/]+/)[0];
+  return compareKey(owner) !== compareKey(PLUGIN_DIR_NAME);
 }
 
 function isToolInternal(target) {
@@ -437,6 +524,94 @@ function isToolInternal(target) {
     path.join(piHome(), "cache"),
   ]);
   return roots.some((root) => safeRelativeTo(target, root));
+}
+
+/**
+ * Credential stores: whole directories whose contents are secret, and single files
+ * that always are. Project output has no business there, and neither has a write
+ * the model merely *claims* the user asked for — `explicit` is unverifiable, so it
+ * cannot lift a credential store. This is also the write-side mirror of the read
+ * policy in `lib/permission-policy.cjs`, which refuses `cat ~/.ssh/id_rsa`; the two
+ * halves must not disagree about whether `.ssh` is ordinary.
+ */
+function credentialRoots() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, ".ssh"),
+    path.join(h, ".aws"),
+    path.join(h, ".gnupg"),
+    path.join(h, ".kube"),
+    path.join(h, ".docker"),
+    path.join(h, ".config", "gh"),
+    path.join(h, ".config", "gcloud"),
+    path.join(piHome(), "secrets"),
+  ]);
+}
+
+function credentialFiles() {
+  const h = home();
+  return uniquePaths([
+    path.join(h, ".netrc"),
+    path.join(h, ".pypirc"),
+    path.join(h, ".npmrc"),
+    path.join(h, ".pgpass"),
+    path.join(h, ".git-credentials"),
+  ]);
+}
+
+/** One path component as Win32 resolves it: no `:stream` suffix, no trailing dots. */
+function sanitizeComponent(part) {
+  return String(part).replace(/:[^\\/]*$/, "").replace(/[. ]+$/, "");
+}
+
+/**
+ * The path with every component sanitised, for comparison only.
+ *
+ * `.npmrc:ads` is an alternate data stream of `.npmrc` (proven to create and read
+ * in this runtime), and Win32 strips a trailing dot before it resolves a name, so
+ * `.netrc.` is the directory `.netrc`. Comparing canonical paths alone let both of
+ * those walk past the credential-file list.
+ */
+function sanitizedPath(target) {
+  const resolved = resolvePath(target);
+  const parsed = path.parse(resolved);
+  const parts = resolved
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map(sanitizeComponent);
+  if (!parts.length) return resolved;
+  return path.join(parsed.root || path.sep, ...parts);
+}
+
+/** The credential store that contains this path, or null. */
+function credentialStoreOf(target) {
+  const info = canonicalPath(target);
+  if (!info.ok) return null;
+  for (const root of credentialRoots()) {
+    const rootInfo = canonicalPath(root);
+    if (rootInfo.ok && isRelativeTo(info.path, rootInfo.path)) return rootInfo.path;
+  }
+  for (const file of credentialFiles()) {
+    const fileInfo = canonicalPath(file);
+    if (fileInfo.ok && compareKey(fileInfo.path) === compareKey(info.path)) return fileInfo.path;
+  }
+  // The same names reached through a rewrite: an ADS suffix, a trailing dot, or a
+  // credential *file* used as a directory (`.netrc./x`). Node's own fs answers
+  // ENOENT for the dotted forms, but a shell resolves them, so refuse on the
+  // string rather than on what this process can open.
+  const sanitized = sanitizedPath(target);
+  for (const root of credentialRoots()) {
+    const rootInfo = canonicalPath(root);
+    const rootPath = rootInfo.ok ? sanitizedPath(rootInfo.path) : sanitizedPath(root);
+    if (isRelativeTo(sanitized, rootPath)) return rootPath;
+  }
+  for (const file of credentialFiles()) {
+    const fileInfo = canonicalPath(file);
+    const filePath = fileInfo.ok ? sanitizedPath(fileInfo.path) : sanitizedPath(file);
+    if (isRelativeTo(sanitized, filePath)) return filePath;
+  }
+  return null;
 }
 
 function defaultProjectRoot({ workspace, explicit } = {}) {
@@ -534,11 +709,23 @@ function formatEnv(mapping, shell) {
 
 function classify(inputPath, projectRoot, options = {}) {
   const root = resolvePath(projectRoot);
-  const rootPolicy = validateProjectRoot(projectRoot);
   const scratch = options.scratch
     ? safeScratchCandidate(options.scratch) || scratchRoot()
     : scratchRoot();
   const target = resolvePath(inputPath, root);
+  // A UNC/device path is refused on the string alone, before any fs call: stat-ing
+  // a share is a synchronous SMB round-trip that can block the tool call for
+  // seconds and contacts a host the user never named.
+  if (isNetworkPath(inputPath) || isNetworkPath(target)) {
+    return {
+      path: target,
+      projectRoot: root,
+      scratch,
+      allowed: false,
+      reasons: ["UNC/network path: refused without contacting the share"],
+    };
+  }
+  const rootPolicy = validateProjectRoot(projectRoot);
   if (!rootPolicy.ok) {
     return {
       path: target,
@@ -574,6 +761,21 @@ function classify(inputPath, projectRoot, options = {}) {
   const canonicalTarget = targetInfo.path;
   const canonicalRoot = rootInfo.path;
   const canonicalScratch = scratchInfo.path;
+  // Both containment approvals come after this: a project root opened at ~/.ssh,
+  // or PI_SCRATCH_DIR=~/.ssh, is still a credential store, and containment is a
+  // statement about junk — not about secrets. Moving this check first is what
+  // makes `check_path({path: "id_rsa", root: "~/.ssh"})` refuse.
+  const credential = credentialStoreOf(canonicalTarget);
+  if (credential) {
+    const reasons = [
+      `credential store ${credential} is never writable through this tool, even with explicit:true`,
+    ];
+    // Only claim "outside project root" when it is actually outside; a store
+    // inside the root is refused because of the store, not because of containment.
+    if (!isRelativeTo(canonicalTarget, canonicalRoot)) reasons.push("outside project root");
+    return { path: target, projectRoot: root, scratch, allowed: false, reasons };
+  }
+
   if (isRelativeTo(canonicalTarget, canonicalRoot)) {
     return {
       path: target,
@@ -629,10 +831,23 @@ function classify(inputPath, projectRoot, options = {}) {
     }
   }
 
+  // Logon persistence and self-asserted writes to the agent's own instructions or
+  // to another plugin's code: `explicit` cannot lift these, because the claim is
+  // the model's and the effect outlives the session. Lexical on purpose — the
+  // Startup folder may not exist yet, and a shell resolves the dotted forms.
+  if (persistenceRoots().some((persist) => isRelativeTo(canonicalTarget, persist))) {
+    reasons.push("logon-persistence path: Startup/autostart entries run at sign-in");
+  }
+  if (isProtectedToolPath(canonicalTarget)) {
+    reasons.push("agent instructions or another plugin's code: refused, explicit cannot lift it");
+  }
+
   const blockedByPolicy = reasons.some(
     (reason) =>
       reason.startsWith("system/user junk path") ||
-      reason.includes("internal temp/log/visualization")
+      reason.includes("internal temp/log/visualization") ||
+      reason.startsWith("logon-persistence path") ||
+      reason.startsWith("agent instructions")
   );
 
   if (options.explicit && !blockedByPolicy) {
@@ -657,11 +872,14 @@ function classify(inputPath, projectRoot, options = {}) {
 module.exports = {
   TMP_DIRNAME,
   classify,
+  credentialRoots,
+  credentialStoreOf,
   defaultProjectRoot,
   defaultShell,
   driveOf,
   envAssignments,
   formatEnv,
+  isNetworkPath,
   isRelativeTo,
   isReservedRoot,
   junkRoots,

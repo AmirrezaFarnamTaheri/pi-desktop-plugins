@@ -137,10 +137,14 @@ applies, capped at six hours:
 | `server` | 5xx | 10 s |
 | `network` | no response | 15 s |
 
-A `Retry-After` header wins when it is longer than the local guess, but never
-shortens the floor — otherwise a server answering "retry in 1s" would keep the
-pool in a hot loop. A successful probe clears the cooldown and the backoff level.
-Re-enabling a key clears them too, because that is you overriding the guess.
+A `Retry-After` header wins when it is longer than the local guess — including when
+it is longer than the six-hour cap, which is this plugin's guess and not the
+provider's — but never shortens the floor, otherwise a server answering "retry in
+1s" would keep the pool in a hot loop. A header beyond a **seven-day safety
+ceiling** is not a window anyone can plan around (a year, an overflowed
+millisecond count), so the six-hour maximum applies instead of an unusable value. A
+successful probe clears the cooldown and the backoff level. Re-enabling a key clears
+them too, because that is you overriding the guess.
 
 ## When a probe result is thrown away
 
@@ -186,7 +190,48 @@ situation instead:
    document.
 
 Which of the three paths was taken is reported in the plugin log, with both file
-names, so the bad copy can be found without grepping the directory.
+names, and kept for the panel: a card whose pool was recovered carries a
+`recovery` note (`source`, `reason`, the quarantined file) for ten minutes.
+A `.bak` is **not** always exactly one save behind. The primary is replaced first
+and the previous bytes are saved as the backup afterwards, so a backup write that
+fails leaves an older `.bak` in place while later primary saves still succeed.
+Recovering from it can therefore lose one or more saves, and how many cannot be
+known from the files. Two different things can be left behind, and they are not
+equally good:
+
+- the quarantined `<provider>.json.corrupt-<timestamp>` file holds the newest bytes
+  exactly as they were on disk — but they are the bytes that failed to parse, so it
+  is a copy to inspect and repair by hand, not a guaranteed intact save;
+- when the primary was missing rather than corrupt there is no quarantined copy at
+  all, and the saves the backup does not carry are simply gone.
+
+The recovery result names the quarantined file in `droppedSave`, so nobody has to
+guess which file holds the newest bytes.
+
+A pool file is written under `<provider>.json.lock`. The lock names its owner: a
+random token minted for that acquisition, the writing pid, and the host. If a writer
+crashes inside that critical section the lock stays behind, and the next reader
+reclaims it — but only when the record names this host and a pid that is not running
+here, and that removal is reported.
+**Elapsed time is never the reason**: a writer paused for an hour inside a slow
+`fsync` still owns its lock, and dispossessing it is how one pool file gets two
+writers and one lost save. A record that names another host is not judged at all —
+this process cannot ask another machine whether its pid is running — and neither is
+a pid-only record, which is what a build before the token existed left behind: a pid
+number identifies nobody on its own. Those are left for you. If a crashed writer's
+pid was reused by an unrelated process the lock looks live and the plugin refuses
+rather than guessing: check that the writer is stopped and remove the file by hand.
+
+Reclaiming and releasing are both ownership-aware. Neither deletes a lock at a path
+it merely checked — an identity check followed by `unlink` is racy, because the path
+can be swapped between the two calls. Instead the lock is first **renamed** to a
+private claim path named after a fresh uuid (`rename` is atomic, so exactly one
+caller can win), the moved record is then compared with the identity that was
+observed, and only a matching record is deleted. A record that does not match is put
+back with a hard link, which fails rather than overwrite a newer lock. Two writers
+that both decide the same lock is abandoned therefore cannot delete each other's
+locks: the loser puts the winner's lock back. A lock held by a live process is still
+an error — two writers must never interleave.
 
 The atomic replace itself retries. A rename onto a pool file can fail with
 `EPERM`, `EACCES` or `EBUSY` — access denied, **sharing violation, lock
@@ -256,6 +301,14 @@ no longer relies on a fixed list:
    provider list changes](#when-your-provider-list-changes) for what takes effect
    without a reload.
 
+**The committed `manifest.json` declares the curated starters only.** A provider
+that came from the app's provider table exists on *your* machine and nowhere else:
+shipping its id would leave every other install with a card the running host cannot
+resolve, and connecting it fails with "Unknown key pool provider". So a synced
+provider is runtime-only — declared to the host at load, written to the local
+`manifest.json` so a restart still reads it, and never part of the file in this
+repository. `test/manifest.test.js` fails if a `p_…` id is committed.
+
 **The card id never moves.** For an endpoint the catalogue knows, the card keeps
 the endpoint-derived id (`openrouter`, `openai`, …) whichever side of the app the
 provider was configured on. An endpoint it does not know uses `p_` plus the app's
@@ -320,9 +373,13 @@ node tools/build-manifest.js          # re-sync + rewrite the manifest now
 - A key is only ever sent to the endpoint printed on its card. Probes put the
   credential in a request header, never in the URL, because the host records
   outbound URLs in its audit log.
-- The panel shows `sk-…` masked to a fixed width, so the mask does not even leak
-  a key's length. No key is ever written to a log line, a transcript or a tool
-  result.
+- A key is shown as `sha256:1a2b3c` — the first six hex characters of the SHA-256
+  of the secret, and nothing else. No prefix, no suffix, no length: the digest is
+  what tells two keys of a pool apart in the panel, in `keypool_status` rows and in
+  every `overview` payload, and it cannot be turned back into the key (a truncated
+  cryptographic hash is not reversible, and six hex characters are 24 bits of
+  identity, not information about the secret). No key is ever written to a log
+  line, a transcript or a tool result.
 - The agent tools can read pool state and change enablement/strategy. They
   **cannot add or reveal a key**: that only happens through the panel, where you
   are the one typing.
@@ -354,6 +411,9 @@ node --test test/sync.test.js          # provider-table sync and the manifest bu
 node --test test/accounts.test.js      # session affinity and the commit rule
 node --test test/storage.test.js       # quarantine/recover, retrying atomic replace
 node --test test/probe-race.test.js    # a probe that lands after its key changed
+node --test test/defects.test.js      # the regressions a real-host pass found
+node --test test/lock.test.js          # the lock: live owners keep it, reclaim is owner-aware
+node --test test/docs.test.js          # the claims this README makes about loss and locks
 ```
 
 All of them are offline: no network, no clock dependence, no real key files.
@@ -363,6 +423,8 @@ lib/pool.js        rotation engine — pure functions over a JSON pool
 lib/ratelimit.js   rate-limit header normalisation
 lib/probe.js       probe request building + result classification
 lib/storage.js     synchronous, atomic pool persistence
+lib/owner-lock.cjs the pool-file lock: owner identity, rename-and-verify reclaim
+lib/durable-file.cjs  byte-synced copy of shared/durable-file.cjs (reads, atomic replace)
 lib/presets.js     upstream catalogue (drives the manifest and the probes)
 main.js            host integration: credentials, panel bridge, tools
 renderer/          the full panel

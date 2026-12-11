@@ -61,6 +61,19 @@ pwsh -File tools/pack.ps1     # 产出 dist/local.pi-desktop-workbuddy-<版本>.
 1. **模型选择器**里会出现两个分组：`pi-desktop-workbuddy（国内版）` 与 `pi-desktop-workbuddy（国际版）`；
 2. 打开 **插件 → pi-desktop-workbuddy** 面板，可以看到池健康状态、每个账号的令牌有效期 / 积分包 / 签到 / 冷却；
 3. 面板「模型」页勾选你想要的模型后点「保存」——回环端点随即只对宿主发布这些模型，模型选择器会跟着更新（无需重载插件）。
+4. **一次性接上 provider（本版必做）**：插件把宿主用的**持久令牌**写在
+   `<插件数据目录>/shim-token.txt`——文件不存在时在加载时生成，之后每次运行都复用，卸载时也不删除
+   （需要更换时用命令 `pi-desktop-workbuddy: Rotate Host Token`，或直接删掉该文件再关闭/打开插件，见下）。
+   这个文件的读取权限：POSIX 平台以 `0600` 创建；**Windows 的 NTFS 不支持 POSIX mode**，
+   因此在该平台的保密性**等同于插件数据目录自身的 ACL**——同一用户下的其他进程可以读到它。
+   这是本插件凭据模型的已知边界，这里如实说明而不是宣称一个不存在的保证。
+   文件存在但内容为空 / 只有空白时，插件**不会**悄悄改写它（那等于在没有告知的情况下换掉宿主的凭据）：
+   面板与「连接检查」会把它报成 `unusable`，并提示删掉该文件、关闭再打开插件以重新生成。
+   把这个文件的**内容**粘贴到 PI-Desktop 里本插件的 provider **API key** 字段：
+   *设置 → 模型 → `pi-desktop-workbuddy（国内版）` 或 `pi-desktop-workbuddy（国际版）` → API key*
+   （Windows 用 `Get-Content <路径>` 或 `type <路径>` 读取，macOS/Linux 用 `cat`）。
+   面板页脚与「连接检查」里的 `host-credential` 一行都会显示这个文件的**完整路径**。
+   粘贴之前宿主的请求不带任何凭据，回环端点会按设计返回 `401`（无响应体）。
 
 ### 池里怎么多账号？
 
@@ -96,6 +109,7 @@ pwsh -File tools/pack.ps1     # 产出 dist/local.pi-desktop-workbuddy-<版本>.
 - `pi-desktop-workbuddy: Clear All Cooldowns`
 - `pi-desktop-workbuddy: Daily Check-in (All Accounts)` —— 一次领取所有账号的今日奖励
 - `pi-desktop-workbuddy: Run Connection Check`
+- `pi-desktop-workbuddy: Rotate Host Token` —— 换一个新的持久令牌（旧值在下一次请求就失效）
 
 设置项（**插件 → pi-desktop-workbuddy**）：
 
@@ -127,16 +141,16 @@ WorkBuddy 桌面 App 登录文件（只读）
 
 两个端点各自绑定自己网关的账号切片：国内版的请求**永远不会**被国际版账号接手（两个网关的令牌不通用），一侧出问题也不会影响另一侧。
 
-端口固定（41831/41832 与 41841/41842，每侧两个候选）是刻意的：宿主在插件进程启动**之前**就从 manifest 读取 provider 的 `baseUrl`，因此端点必须每次回到同一个端口，否则已发布的 provider 行会指向空地址。这四个端口避开了单账号连接插件使用的 41811/41812 与 41821/41822，两个插件可以同时安装。
+端口固定（国内版 `41831`、国际版 `41841`，**每侧只有一个候选端口**）是刻意的：宿主在插件进程启动**之前**就从 manifest 读取 provider 的 `baseUrl`，因此端点必须每次回到同一个端口，否则已发布的 provider 行会指向空地址。这两个端口避开了单账号连接插件使用的 41811/41812 与 41821/41822，两个插件可以同时安装。若端口被别的进程（通常是上一轮还没退出的插件进程）占用，本次运行会退到系统分配的临时端口继续服务，并把 `portFallback` 与解决办法写进面板 /「连接检查」；manifest 仍然写首选端口，因为宿主下次加载读的是它。
 
 ---
 
 ## 6. 权限与数据边界
 
 - **只读发现**：只读取 WorkBuddy 桌面 App 自己的登录文件，不另行发起登录；
-- **不复制凭据**：插件不在自己的数据目录里另存令牌副本（数据目录只写 `doctor.txt` 诊断报告）；
+- **不复制上游凭据**：插件不在自己的数据目录里另存 WorkBuddy 令牌副本（数据目录只写 `doctor.txt` 诊断报告与 `shim-token.txt` 这个本机托管令牌）；
 - **令牌不外流**：仅作为 `Authorization: Bearer` 发往腾讯 WorkBuddy / CodeBuddy 自己的接口；
-- **回环端点**：只监听 `127.0.0.1`，校验 `Host`/`Origin` 必须是回环，并接受宿主的无密钥哨兵 `pi-desktop-no-auth`（因为 provider 声明为 `authKind: "none"`）；伪造的 bearer 一律 401；
+- **回环端点**：只监听 `127.0.0.1`，校验 `Host`/`Origin` 必须是回环，并且**只接受一枚凭据**——`shim-token.txt` 里的持久令牌（宿主用，粘贴到本插件的 provider API key 字段；同一枚令牌同时解锁国内版与国际版两个网关，无法只发给其中一个），用常量时间比较（定长缓冲、`timingSafeEqual`）。缺失 header、空 bearer、宿主的 `pi-desktop-no-auth` 哨兵、以及任何错误 / 截短 / 加长 / 上一轮的 bearer 一律 **401 且无响应体**（`Content-Length: 0`），拿不到任何关于端点状态的信息；令牌本身不会出现在任何响应体、响应头或日志里。`shim-token.txt` 在插件卸载时**不会**被删除——它是宿主的凭据，删掉就等于把 provider 断开，直到再粘贴一次；令牌按请求重新读取（64 字节），所以「Rotate Host Token」写下的新值在下一次请求就生效。
 - **无遥测、无第三方服务器**。
 
 `manifest.json` 的 `contributes.providers` 由插件在加载时**写进它自己的包内**（这是宿主暴露给插件的唯一 provider 通道），不改动这个包以外的任何文件。模型列表本身则由宿主从本插件的回环端点 `/v1/models` 读取，因此保存后立即生效。
@@ -147,6 +161,15 @@ WorkBuddy 桌面 App 登录文件（只读）
 
 - **模型列表按你的选择发布**：本插件的回环端点在对宿主返回 `/v1/models` 时只列出你在「模型」页勾选的模型
   （以及图片输入、上下文上限），因此**保存后模型选择器会跟着变**，不需要重启应用。
+- **回环端点要凭据**：除 `/healthz` 之外（它只回 `{ok: true}` 存活信号，不含任何池状态），
+  任何请求都必须带 `Authorization: Bearer <shim-token.txt 当前的内容>`；比对按常量时间进行
+  （定长缓冲 + `timingSafeEqual`），其余取值一律 401 且无响应体。文件存在但内容为空 / 只有空白时
+  **不会**被悄悄重新生成：面板把该状态报成 `unusable`，「连接检查」对应 FAIL 并给出「删掉该文件、
+  关闭再打开插件」的修复办法——静默换掉凭据只会让宿主手里那枚旧 key 无声失效，比明确报错更糟。
+  本插件的 provider 现在声明为 `authKind: "api_key"`：宿主对 `"none"` 会在发送前把凭据剥掉，
+  于是请求到达时没有 header、只能拿到 401。改成 API key 后，宿主会把它存的那把 key
+  以 `Authorization: Bearer` 发过来——那把 key 就是 `shim-token.txt` 的内容，粘贴一次即可；
+  这一条不会每轮都变，因为文件在卸载与重载之间保持不变。
 - **保存是即时的**：面板「模型」页点「保存」会写入插件设置文件并立刻生效；若写入失败，面板会明确报错，
   不会假装成功。
 - **宿主设置页改的模型选择也会生效**：宿主在保存后会推送 `plugin:settingsChanged`，插件收到后立即重新应用，

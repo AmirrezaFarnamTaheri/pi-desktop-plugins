@@ -23,6 +23,26 @@ function atomicWrite(targetPath, content) {
 }
 
 /**
+ * One definition of a legal skill id, used by save, delete and the panel's
+ * config writes.
+ *
+ * The old validation message promised "lowercase letters, digits or hyphens"
+ * while the regex accepted `A-Z`, and the renderer additionally let a dot
+ * through — so the panel accepted `my.skill` and the store rejected it. A
+ * leading dot is refused because the scanner skips dot-entries, which would
+ * make the skill invisible to the plugin that just created it.
+ */
+const SKILL_ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const MAX_SKILL_ID = 64;
+const SKILL_ID_MESSAGE =
+  "Skill id must be lowercase letters, digits, dot, dash or underscore, must start with a letter or digit, and be at most 64 characters";
+
+function isValidSkillId(value) {
+  const id = String(value === null || value === undefined ? "" : value).trim();
+  return Boolean(id) && id.length <= MAX_SKILL_ID && SKILL_ID_RE.test(id);
+}
+
+/**
  * Return every possible global skill root directory
  */
 function getGlobalCandidateDirs() {
@@ -166,38 +186,70 @@ function parseSkillFile(filePath, skillName, scope) {
 }
 
 /**
- * Recursively scan all skills under a root (supports subdirectory SKILL.md and single-file *.md)
+ * What an entry really is, following links.
+ *
+ * `entry.isDirectory()` / `entry.isFile()` are both false for symlinks and NTFS
+ * junctions, so a dotfile-managed skill directory (`~/.agents/skills/foo` ->
+ * `~/dotfiles/skills/foo`) was invisible to every part of the plugin. Follow
+ * the link and ask the target; a broken link is simply not a skill.
+ */
+function entryKind(entry, fullPath) {
+  if (!entry) return "other";
+  if (entry.isDirectory()) return "dir";
+  if (entry.isFile()) return "file";
+  if (typeof entry.isSymbolicLink === "function" && entry.isSymbolicLink()) {
+    try {
+      const target = fs.statSync(fullPath); // statSync follows the link
+      if (target.isDirectory()) return "dir";
+      if (target.isFile()) return "file";
+    } catch {
+      return "other";
+    }
+  }
+  return "other";
+}
+
+/**
+ * Every skill under a root: subdirectory SKILL.md and single-file *.md, in a
+ * defined name order so the injected index is stable across filesystems.
  */
 function scanSkillsInDir(rootDir, scope) {
   const result = [];
   if (!rootDir || !fs.existsSync(rootDir)) return result;
-  
-  try {
-    const entries = fs.readdirSync(rootDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
 
-      if (entry.isDirectory()) {
-        const skillPath = path.join(rootDir, entry.name, "SKILL.md");
-        if (fs.existsSync(skillPath)) {
-          const parsed = parseSkillFile(skillPath, entry.name, scope);
-          if (parsed) result.push(parsed);
-        }
-      } else if (entry.isFile() && entry.name.endsWith(".md") && !/^readme/i.test(entry.name)) {
-        const skillName = path.basename(entry.name, ".md");
-        const skillPath = path.join(rootDir, entry.name);
-        const parsed = parseSkillFile(skillPath, skillName, scope);
+  let entries = [];
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  for (const entry of entries) {
+    if (!entry.name || entry.name.startsWith(".")) continue;
+    const fullPath = path.join(rootDir, entry.name);
+    const kind = entryKind(entry, fullPath);
+
+    if (kind === "dir") {
+      const skillPath = path.join(fullPath, "SKILL.md");
+      if (fs.existsSync(skillPath)) {
+        const parsed = parseSkillFile(skillPath, entry.name, scope);
         if (parsed) result.push(parsed);
       }
+    } else if (kind === "file" && entry.name.endsWith(".md") && !/^readme/i.test(entry.name)) {
+      const skillName = path.basename(entry.name, ".md");
+      const parsed = parseSkillFile(fullPath, skillName, scope);
+      if (parsed) result.push(parsed);
     }
-  } catch (err) {
-    // Ignore unreadable entries
   }
   return result;
 }
 
 /**
- * Aggregate all enabled global skills
+ * Aggregate the global skills across every candidate root.
+ *
+ * The dedupe key is lowercased: on a case-insensitive filesystem `Foo` and
+ * `foo` are the same skill, and the old case-sensitive `Set` listed both.
  */
 function scanAllGlobalSkills() {
   const candidates = getGlobalCandidateDirs();
@@ -206,14 +258,14 @@ function scanAllGlobalSkills() {
 
   for (const dir of candidates) {
     if (!fs.existsSync(dir)) continue;
-    const list = scanSkillsInDir(dir, "global");
-    for (const item of list) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        all.push(item);
-      }
+    for (const item of scanSkillsInDir(dir, "global")) {
+      const key = String(item.id).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push(item);
     }
   }
+  all.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return all;
 }
 
@@ -222,8 +274,8 @@ function scanAllGlobalSkills() {
  */
 function saveSkill(payload, currentWorkspace) {
   const name = String(payload.name || payload.id || "").trim();
-  if (!name || !/^[a-zA-Z0-9_-]+$/.test(name)) {
-    throw new Error("Skill id must be lowercase letters, digits or hyphens");
+  if (!isValidSkillId(name)) {
+    throw new Error(SKILL_ID_MESSAGE);
   }
 
   const scope = payload.scope === "project" ? "project" : "global";
@@ -261,7 +313,7 @@ function saveSkill(payload, currentWorkspace) {
  */
 function deleteSkill(id, scope, currentWorkspace) {
   const cleanId = String(id || "").trim();
-  if (!cleanId || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+  if (!isValidSkillId(cleanId)) {
     throw new Error("Invalid skill id");
   }
 
@@ -290,6 +342,23 @@ function deleteSkill(id, scope, currentWorkspace) {
 
   return false;
 }
+
+/**
+ * The one normalisation for a skill description.
+ *
+ * Anything that reports the text a rewrite will write — the panel preview and
+ * the writer itself — must go through this, or the preview promises text that
+ * never reaches the file (the writer used to turn every internal double quote
+ * into an apostrophe after the preview had already reported the quotes).
+ */
+function normalizeDescription(value) {
+  return String(value || "")
+    .replace(/\\+"/g, '"')
+    .replace(/^["\s\\]+|["\s\\]+$/g, "")
+    .replace(/"/g, "'")
+    .trim();
+}
+
 /**
  * Update the description of a skill file and write it back to disk
  */
@@ -297,11 +366,7 @@ function updateSkillDescription(filePath, newDesc) {
   if (!fs.existsSync(filePath)) return false;
   try {
     const raw = fs.readFileSync(filePath, "utf8");
-    const cleanDesc = (newDesc || "")
-      .replace(/\\+"/g, '"')
-      .replace(/^["\s\\]+|["\s\\]+$/g, "")
-      .replace(/"/g, "'")
-      .trim();
+    const cleanDesc = normalizeDescription(newDesc);
 
     // A description written as a YAML block scalar spans indented lines below the
     // key. Replacing only the key line would leave the folded text behind as stray
@@ -337,6 +402,11 @@ function updateSkillDescription(filePath, newDesc) {
 }
 
 module.exports = {
+  SKILL_ID_RE,
+  SKILL_ID_MESSAGE,
+  MAX_SKILL_ID,
+  isValidSkillId,
+  getGlobalCandidateDirs,
   getPrimaryGlobalDir,
   getProjectSkillsDir,
   scanSkillsInDir,
@@ -345,6 +415,7 @@ module.exports = {
   deleteSkill,
   parseSkillFile,
   updateSkillDescription,
+  normalizeDescription,
   atomicWrite,
   ensureDir
 };

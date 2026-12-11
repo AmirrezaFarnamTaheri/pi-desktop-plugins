@@ -1,3 +1,8 @@
+---
+name: out-of-scope
+description: Use when a feature request is rejected and the reason should persist: how to record it in `.out-of-scope/` so it can be surfaced later.
+---
+
 # Out-of-Scope Knowledge Base
 
 The `.out-of-scope/` directory in a repo stores persistent records of rejected feature requests. It serves two purposes:

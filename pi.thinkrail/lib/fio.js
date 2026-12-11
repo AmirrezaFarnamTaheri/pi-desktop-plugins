@@ -19,7 +19,7 @@ function isMissing(error) {
  */
 function createFio(pi) {
 	const fs = pi.fs;
-	return {
+	const fio = {
 		glob: (pattern) => fs.glob(pattern),
 		stat: (rel) => fs.stat(rel),
 		readText: (rel) => fs.readText(rel),
@@ -39,6 +39,11 @@ function createFio(pi) {
 			}
 		},
 	};
+	// Optional host capabilities: both are forwarded only when the host offers them,
+	// so a caller can test for the function instead of guessing at the host version.
+	if (typeof fs.realpath === "function") fio.realpath = (rel) => fs.realpath(rel);
+	if (typeof fs.mkdir === "function") fio.mkdir = (rel) => fs.mkdir(rel);
+	return fio;
 }
 
 module.exports = { createFio, isMissing, serializeMutation };

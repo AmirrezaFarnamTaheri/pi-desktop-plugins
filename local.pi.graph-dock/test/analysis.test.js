@@ -232,7 +232,7 @@ test("buildGraph tags every edge with a confidence", () => {
       "a .js specifier matching a .ts source is inferred",
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -255,7 +255,7 @@ test("graphData carries analysis alongside the file graph", async () => {
     assert.equal(data.analysis.levels.byId["src/app.ts"], 1);
     assert.equal(data.analysis.levels.byId["lib/util.ts"], 0, "a leaf is level 0");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -280,5 +280,5 @@ test("symbol capture is taken from the same source reads as file dependencies", 
     fs.writeFileSync(path.join(root, "src/app.ts"), "export const changed = true;\n");
     assert.ok(entries.find(entry => entry.id === "src/app.ts").source.includes("./run"));
     assert.equal(__internals.buildGraph(root).symbolSources, undefined, "ordinary panel scans retain no source bodies");
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });

@@ -63,14 +63,14 @@
       },
       {
         "default": [],
-        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, method?, body?, token?, headers?, windows?: [{ path, period?, usedField?, remainingField?, remainingScale?, resetField?, minutesField? }] }.",
+        "description": "Configure an endpoint for a vendor without a built-in adapter: { vendor, label, url, method?, body?, token?, headers?, windows?: [{ path, period?, usedField?, remainingField?, remainingScale?, resetField?, minutesField? }] }. path and every *Field accept a dotted lookup such as limits.0.quota.used_percent; period is session, day, week, month, credit or other.",
         "key": "sources",
         "title": "Custom quota sources (JSON array)",
         "type": "json"
       },
       {
         "default": [],
-        "description": "Fill windows by hand: { id, label, plan?, windows: [{ period, label?, used?, limit?, unit?, usedPercent?, resetsAt? }] }; period takes session, weekly or monthly.",
+        "description": "Fill windows by hand: { id, label, plan?, windows: [{ period, label?, used?, limit?, unit?, usedPercent?, resetsAt? }] }; period takes session, day, week, month, credit or other (weekly and monthly are accepted as aliases of week and month).",
         "key": "accounts",
         "title": "Manual quota (JSON array, offline)",
         "type": "json"
@@ -95,12 +95,12 @@
     "en": {
       "name": "Subscription Quotas",
       "description": "Visualize the remaining quota of your subscription accounts in the work panel — Anthropic (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter and more — as 5-hour / weekly / monthly / credit windows with remaining percentage, reset countdown and a progress bar (green = remaining, grey = used). Only accounts signed in on this machine are shown.",
-      "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist, which includes loopback (127.0.0.1) so a quota source can address a language server running on this machine; that entry is only usable by a source you configure yourself, and shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
+      "safetyNotes": "Plugin OAuth accounts and manual tokens are displayed separately; optional CLI credentials are a fallback. Priorities and quota recommendations are advisory only and never switch host chat accounts. Never reads PI-Desktop's secret store. OAuth tokens are encrypted via Node fs in this plugin's getDataPath directory (quota-oauth.enc); quota-oauth.key is stored alongside it, so protection relies on OS file permissions, not an OS keychain. Those modes (0600 on the key, 0700 on the directory) are a POSIX feature and are ignored on Windows, where any process running as the same user can read the key and decrypt the stored tokens; no DPAPI/safeStorage is used. During browser login Node HTTP listens only on 127.0.0.1:1455/53692 and closes on completion or timeout. Tokens are never logged or returned to the panel. Requests use net.fetch's allowlist, which includes loopback (127.0.0.1) so a quota source can address a language server running on this machine; that entry is only usable by a source you configure yourself, and shell.openExternal opens vendor authorization pages. Account emails/usernames come from locally parsed OAuth tokens, same-origin vendor endpoints (Claude /api/oauth/profile) and quota responses, with no new network domains and no logging. Removal deletes only the selected plugin account, not host/CLI logins or vendor grants."
     },
     "zh-CN": {
       "name": "订阅配额监控",
       "description": "在工作面板中可视化 Claude、ChatGPT、GitHub Copilot、OpenRouter 等订阅账号的 5 小时/周/月/余额剩余配额与重置倒计时。",
-      "safetyNotes": "OAuth 令牌使用本地加密保存在插件专属数据目录，不读取 PI-Desktop 主密钥库，推荐结果仅供参考且绝不自动切换宿主对话账号。"
+      "safetyNotes": "OAuth 令牌使用本地加密保存在插件专属数据目录，不读取 PI-Desktop 主密钥库，推荐结果仅供参考且绝不自动切换宿主对话账号。密钥文件（quota-oauth.key）与密文同目录，其文件权限（密钥 0600、目录 0700）只在 POSIX 系统生效：Windows 上这些权限不会被强制，也没有使用 DPAPI/safeStorage，因此同一用户下的其他进程可以读取密钥并解密已保存的令牌。"
     }
   },
   "id": "io.github.czp0312.subscription-quota",
@@ -129,7 +129,7 @@
     "net.fetch",
     "shell.openExternal"
   ],
-  "safetyNotes": "Plugin OAuth accounts and manual tokens are listed separately, with CLI discovery only as a fallback. Priority and recommendations are for manual switching and never control the host conversation. It does not read the PI-Desktop key store. OAuth tokens are encrypted with Node fs into this plugin's data directory (quota-oauth.enc); the local key (quota-oauth.key) sits beside it and relies on filesystem permissions rather than a system keychain. While signing in it listens only on 127.0.0.1:1455/53692 and closes on timeout or completion. Tokens are never logged or sent to the view; network access goes through the net.fetch allowlist and shell.openExternal only opens the provider's authorisation page. Account email and username come from local OAuth token parsing, same-origin provider endpoints and quota responses.",
+  "safetyNotes": "Plugin OAuth accounts and manual tokens are listed separately, with CLI discovery only as a fallback. Priority and recommendations are for manual switching and never control the host conversation. It does not read the PI-Desktop key store. OAuth tokens are encrypted with Node fs into this plugin's data directory (quota-oauth.enc); the local key (quota-oauth.key) sits beside it and relies on filesystem permissions rather than a system keychain. Those permissions (0600 on the key, 0700 on the directory) are POSIX-only: on Windows they are not enforced and no DPAPI/safeStorage is used, so any process running as the same user can read the key and decrypt the stored tokens. While signing in it listens only on 127.0.0.1:1455/53692 and closes on timeout or completion. Tokens are never logged or sent to the view; network access goes through the net.fetch allowlist and shell.openExternal only opens the provider's authorisation page. Account email and username come from local OAuth token parsing, same-origin provider endpoints and quota responses.",
   "schemaVersion": 1,
   "ui": {
     "height": 680,

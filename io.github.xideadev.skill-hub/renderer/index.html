@@ -3,6 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+      No remote code and no inline event handlers: the panel is one inline script
+      plus inline styles, so both keep 'unsafe-inline' and everything else is
+      limited to the plugin's own files.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
     <meta name="pi-plugin-chrome" content="v3" />
     <title>Skill Hub</title>
     <style>
@@ -478,6 +487,38 @@
         margin-top: 10px;
       }
 
+      /* --------------------------------------------------------------- report */
+
+      .report {
+        margin: 0 12px 12px;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface, transparent);
+        font-size: 12px;
+      }
+
+      .report-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+
+      .report-list {
+        margin: 0;
+        padding-left: 16px;
+        max-height: 132px;
+        overflow: auto;
+        font-family: var(--mono, ui-monospace, monospace);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+
+      .report-list:empty {
+        display: none;
+      }
+
       /* ---------------------------------------------------------------- toast */
 
       .toast {
@@ -651,6 +692,15 @@
       <p class="empty" id="emptyState" hidden></p>
     </main>
 
+    <section class="report" id="normalizeReport" aria-live="polite" hidden>
+      <div class="report-head">
+        <strong id="normalizeReportTitle">Rewrite report</strong>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-quiet" id="dismissReportBtn">Dismiss</button>
+      </div>
+      <ul class="report-list" id="normalizeReportList"></ul>
+    </section>
+
     <div class="toast" id="hubToast" role="status" aria-live="polite"></div>
 
     <script>
@@ -723,6 +773,39 @@
         toastTimer = setTimeout(() => node.classList.remove('show'), 2400);
       }
       let toastTimer = null;
+
+      /**
+       * The plugin never rejects a panel call: it resolves `{ ok: false, error }`.
+       * Every mutation has to read its reason through here, not assume success.
+       */
+      function failureReason(res) {
+        if (!res) return 'no answer from the plugin';
+        if (typeof res.error === 'string' && res.error) return res.error;
+        return 'the plugin rejected the request';
+      }
+
+      /* -------------------------------------------------------------- report */
+
+      /*
+       * A toast is gone after 2.4 s and an id is not enough to tell a global skill
+       * from a project one that shares it, so a rewrite is reported here: named by
+       * scope and path, and it stays until the user dismisses it.
+       */
+      function reportRewrite(title, entries) {
+        el('normalizeReportTitle').textContent = title;
+        const list = el('normalizeReportList');
+        list.textContent = '';
+        for (const entry of entries) {
+          const item = document.createElement('li');
+          item.textContent = `${entry.id} · ${entry.scope || 'global'} · ${entry.path || '(no path)'}`;
+          list.append(item);
+        }
+        el('normalizeReport').hidden = false;
+      }
+
+      function dismissReport() {
+        el('normalizeReport').hidden = true;
+      }
 
       function countBy(scope) {
         if (scope === 'learned') return state.skills.filter((skill) => skill.learned).length;
@@ -905,13 +988,37 @@
           el('formDesc').value = skill.desc || '';
           el('formTriggers').value = (skill.triggers || []).join(', ');
           el('formInjectionType').value = skill.injectionType || 'index';
-          el('formContent').value = skill.content || '';
+          el('formContent').value = '';
+          void loadSkillBody(skill);
         }
 
         el('editorSection').hidden = false;
         setDirty(false);
         el('formDesc').focus();
         el('editorSection').scrollIntoView({ block: 'nearest' });
+      }
+
+      /**
+       * Fetch the one body the editor is about to show.
+       *
+       * `skills.list` carries metadata only, so the body arrives through
+       * `skills.read` on demand instead of shipping every SKILL.md over IPC.
+       */
+      async function loadSkillBody(skill) {
+        try {
+          const res = await invoke('skills.read', { id: skill.id, scope: skill.scope });
+          if (state.editingId !== skill.id) return; // the user moved on
+          if (res && res.ok === true && typeof res.content === 'string') {
+            el('formContent').value = res.content;
+            return;
+          }
+          el('formContent').value = '';
+          toast(`Could not read ${skill.id}: ${failureReason(res)}`);
+        } catch (error) {
+          console.error('skills.read failed', error);
+          el('formContent').value = '';
+          toast(`Could not read ${skill.id}: ${failureReason(error)}`);
+        }
       }
 
       function closeEditor({ force } = {}) {
@@ -936,8 +1043,10 @@
           el('formId').focus();
           return;
         }
-        if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
-          toast('Use letters, digits, dot, dash or underscore in the id');
+        // Same rule as the plugin's store: lowercase, and no leading dot (a dot-file
+        // would be invisible to the scanner that builds this list).
+        if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+          toast('Use lowercase letters, digits, dot, dash or underscore, starting with a letter or digit');
           el('formId').focus();
           return;
         }
@@ -965,14 +1074,21 @@
         const save = el('saveBtn');
         save.disabled = true;
         try {
-          await invoke('skills.save', { skill: payload, injectionType });
+          const res = await invoke('skills.save', { skill: payload, injectionType });
+          // The plugin never rejects: it resolves `{ ok: false, error }`. Treating
+          // any resolved value as success closed the editor and toasted "Saved"
+          // over a rejected id, losing the edits.
+          if (!res || res.ok !== true) {
+            toast(`Could not save ${id}: ${failureReason(res)}`);
+            return;
+          }
           setDirty(false);
           closeEditor({ force: true });
           toast(`Saved ${id}`);
           await loadSkills({ quiet: true });
         } catch (error) {
           console.error('skills.save failed', error);
-          toast('Could not save the skill');
+          toast(`Could not save ${id}: ${failureReason(error)}`);
         } finally {
           save.disabled = false;
         }
@@ -988,13 +1104,17 @@
         }
         const skill = state.skills.find((entry) => entry.id === id);
         try {
-          await invoke('skills.delete', { id, scope: (skill && skill.scope) || 'project' });
+          const res = await invoke('skills.delete', { id, scope: (skill && skill.scope) || 'project' });
+          if (!res || res.ok !== true) {
+            toast(`Could not delete ${id}: ${failureReason(res)}`);
+            return;
+          }
           closeEditor({ force: true });
           toast(`Deleted ${id}`);
           await loadSkills({ quiet: true });
         } catch (error) {
           console.error('skills.delete failed', error);
-          toast('Could not delete the skill');
+          toast(`Could not delete ${id}: ${failureReason(error)}`);
         }
       }
 
@@ -1005,12 +1125,13 @@
         skill.enabled = enabled; // optimistic: the checkbox is the control
         render();
         try {
-          await invoke('skills.toggle', { id, enabled });
+          const res = await invoke('skills.toggle', { id, enabled });
+          if (!res || res.ok !== true) throw new Error(failureReason(res));
         } catch (error) {
           console.error('skills.toggle failed', error);
           skill.enabled = previous;
           render();
-          toast('Could not change that skill');
+          toast(`Could not change ${id}: ${failureReason(error)}`);
         }
       }
 
@@ -1020,21 +1141,35 @@
         button.disabled = true;
         button.textContent = 'Normalizing…';
         try {
-          const res = await invoke('skills.organize');
-          if (res && res.ok) {
-            await loadSkills({ quiet: true });
-            const updated = res.updatedCount || 0;
-            toast(
-              updated > 0
-                ? `Rewrote ${updated} description${updated === 1 ? '' : 's'}`
-                : `All ${res.total || state.skills.length} descriptions already read the same way`,
-            );
-          } else {
-            toast('Nothing to normalize');
+          // The main process never rewrites frontmatter on its own: this button is
+          // the user saying yes, and every rewritten skill comes back with its
+          // scope and path — a global and a project skill can share an id.
+          // Apply one scope at a time: the global corpus is only rewritten when the
+          // global tab asked for it, and the report names every file that changed.
+          const scope = state.tab === 'global' ? 'global' : 'project';
+          const res = await invoke('skills.organize', { apply: true, scope });
+          if (!res || res.ok !== true) {
+            toast(`Normalize failed: ${failureReason(res)}`);
+            return;
           }
+          await loadSkills({ quiet: true });
+          const changes = Array.isArray(res.changes) ? res.changes : [];
+          const rewritten = changes.filter((entry) => entry.applied);
+          const updated = res.updatedCount || rewritten.length;
+          const skipped = changes.filter((entry) => entry.applied === false);
+          if (updated > 0) {
+            reportRewrite(`Rewrote ${updated} description${updated === 1 ? '' : 's'}`, rewritten);
+            toast(`Rewrote ${updated} description${updated === 1 ? '' : 's'} — see the report below`);
+            return;
+          }
+          reportRewrite(
+            `No description changed (${res.total || changes.length || state.skills.length} checked)`,
+            skipped,
+          );
+          toast(`All descriptions already read the same way`);
         } catch (error) {
           console.error('skills.organize failed', error);
-          toast('Normalize failed');
+          toast(`Normalize failed: ${failureReason(error)}`);
         } finally {
           button.disabled = false;
           button.textContent = label;
@@ -1064,6 +1199,7 @@
       el('reviewQueueBtn').addEventListener('click', drainReviewQueue);
       el('refreshBtn').addEventListener('click', () => loadSkills());
       el('saveBtn').addEventListener('click', saveSkill);
+      el('dismissReportBtn').addEventListener('click', dismissReport);
       el('cancelBtn').addEventListener('click', () => closeEditor());
       el('btnDeleteSkill').addEventListener('click', deleteSkill);
 

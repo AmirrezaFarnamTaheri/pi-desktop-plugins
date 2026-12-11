@@ -188,13 +188,23 @@ describe("entry bounds and lifetime", () => {
       createGate({ now: () => Number.NaN }),
     ];
     for (const gate of gates) {
-      for (const action of [null, 42, circular, "x".repeat(5000), { get boom() { throw new Error("getter"); } }]) {
+      for (const action of [null, 42, circular, "x".repeat(5000)]) {
         const first = gate.request(action);
         assert.equal(first.state, "pending");
         // Whatever the input, the same input again is the confirmation.
         assert.equal(gate.request(action).state, "confirmed");
         gate.reset();
       }
+      // A payload the gate cannot read is never confirmable: it must not confirm
+      // another unreadable action, or itself.
+      const unreadable = {
+        get boom() {
+          throw new Error("getter");
+        },
+      };
+      assert.equal(gate.request(unreadable).state, "pending");
+      assert.equal(gate.request(unreadable).state, "pending");
+      gate.reset();
       assert.ok(gate.size() >= 0);
     }
   });
@@ -216,3 +226,30 @@ describe("entry bounds and lifetime", () => {
     assert.equal(gate.request(second).state, "pending", "a different deep payload is not a repeat");
     assert.equal(gate.request(first).state, "confirmed", "the first payload still confirms");
   });
+
+it("never lets one unreadable payload confirm a different one", () => {
+  // Both used to canonicalise to "<unreadable>", so a second, different action
+  // the user never saw could confirm the first.
+  const first = {
+    get boom() {
+      throw new Error("a");
+    },
+  };
+  const second = {
+    tag: "b",
+    get bang() {
+      throw new Error("b");
+    },
+  };
+  const keyFirst = canonicalKey(first);
+  const keySecond = canonicalKey(second);
+  assert.equal(typeof keyFirst, "string");
+  assert.notEqual(keyFirst, keySecond);
+  assert.ok(keyFirst.length <= MAX_KEY_CHARS);
+
+  const gate = createGate({ now: fakeClock().now });
+  assert.equal(gate.request(first).state, "pending");
+  assert.equal(gate.request(second).state, "pending", "a different unreadable action is not a repeat");
+  assert.equal(gate.request(first).state, "pending", "an unreadable action cannot confirm itself");
+  assert.equal(gate.request(second).state, "pending");
+});

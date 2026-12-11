@@ -1,6 +1,6 @@
 "use strict";
 
-const { readText, atomicWrite, withLock } = require("./durable-file.cjs");
+const { readText, atomicWrite, withLock, isAbandonedLock } = require("./durable-file.cjs");
 
 const MAX_ENTRIES = 1024;
 const MAX_BYTES = 256 * 1024;
@@ -49,10 +49,20 @@ function createCooldownLedger(file) {
       if (entry.retryAt > now) entries.set(key, { retryAt: entry.retryAt, status: entry.status });
       atomicWrite(file, JSON.stringify({ version: 1, entries: [...entries].sort((a, b) => a[0].localeCompare(b[0])) }) + "\n");
       return entries.get(key) || null;
-    });
+    }, { isAbandoned: isAbandonedLock });
   }
 
-  return { file, lookup, record };
+  /**
+   * The live entries, for a caller that issues many requests in one pass: the
+   * disk read (`openSync`/`readSync` + `JSON.parse`) happens once here instead
+   * of once per request. `record` still re-reads under the lock, so a write
+   * cannot lose another writer's entry.
+   */
+  function snapshot(now) {
+    return load(now);
+  }
+
+  return { file, lookup, record, snapshot };
 }
 
 module.exports = { createCooldownLedger };

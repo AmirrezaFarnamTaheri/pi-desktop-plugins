@@ -13,6 +13,7 @@ description: 把测试文件、临时文件、草稿脚本、日志、转储、�
 - `check_path` — 判断写入路径是否允许（`allowed=true|false`）。看 `allowed`，不要看 `ok`。相对路径相对工作区解析，不是插件进程 cwd。
 - `temp_env` — TMP / TEMP / 缓存相关环境变量赋值
 - `tmp_layout` — 推荐的 `$project/Temp/{tests,scripts,cache,out}`
+- `assess_command` — 在跑之前给命令行做体检（`allow` / `ask` / `deny`）。凭据读取永远是 `ask` 起，不是 `allow`。
 
 路径在当前机器上解析。不要假设 `C:`、`D:`、`/Users/foo` 或某个用户名。`check_path` / `temp_env` 永远不要把插件安装目录当成项目根。
 
@@ -75,6 +76,8 @@ description: 把测试文件、临时文件、草稿脚本、日志、转储、�
 - 编辑用户级 PI 配置，例如 `~/.pi/agent/AGENTS.md`
 - 在 `$CODEX_HOME/skills` 安装 Codex skill
 - 用户本轮点名的绝对路径或其他卷。`explicit=true` 只是模型自称，工具无法核实；桌面、下载、文档和系统临时目录仍然禁止。
+- 凭据位置（`~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`~/.kube/`、`~/.docker/`、`~/.pi-desktop/secrets/`、`~/.netrc` 等）**永不**因 `explicit=true` 放行，也不要主动去读；需要值就问用户。
+- UNC / 网络路径（`\\server\share\…`、`//server/share/…`、`\\?\…`）一律拒绝，不要试图探测共享。
 
 仍然拒绝：把测试、草稿脚本或垃圾文件倒到桌面、下载、文档或系统临时目录，就算图方便也不行。
 

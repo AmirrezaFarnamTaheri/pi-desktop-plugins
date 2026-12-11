@@ -4,7 +4,7 @@ General workflow tools, not code-specific.
 
 ## User-invoked
 
-Reachable only when you type them (Claude Code: `disable-model-invocation: true`; Codex: `policy.allow_implicit_invocation: false` in `agents/openai.yaml`).
+Reachable by the model as well as by you: the Claude-only `disable-model-invocation` flag is stripped in this package, so every skill below carries a `description` and PI-Desktop can reach it by itself.
 
 - **[grill-me](./grill-me/grill-me.md)**: Get relentlessly interviewed about a plan or design until every branch of the design tree is resolved.
 - **[handoff](./handoff/handoff.md)**: Compact the current conversation into a handoff document so another agent can continue the work.

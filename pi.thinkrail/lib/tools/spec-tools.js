@@ -5,13 +5,14 @@ const {
 	DEFAULT_GREP_LIMIT,
 	FIELDS,
 	LINK_KINDS,
+	MAX_GREP_LIMIT,
 	SLICE_DIRECTIONS,
 	SPEC_STATUSES,
 	SPEC_TYPES,
+	availableEdgeKinds,
 	graphSlice,
 	grepSpecs,
 	isSpec,
-	isValid,
 	linkTargets,
 	parseFile,
 	resolveSpecPath,
@@ -21,23 +22,20 @@ const {
 } = require("../spec/index.js");
 const { createFio, isMissing } = require("../fio.js");
 const { host } = require("../host.js");
+const { messages } = require("../messages.js");
 const { indexFor, params, textTool } = require("./shared.js");
 const WORKSPACE_INTERNAL_DIR = ".thinkrail";
 const WORKSPACE_CONTEXT_DIR = `${WORKSPACE_INTERNAL_DIR}/context`;
 
-const SCAFFOLD_HEADINGS = {
-	"module-design": ["职责", "边界"],
-	"submodule-design": ["职责", "边界"],
-	"architecture-design": ["驱动", "决策", "不变量", "范围之外"],
-	"goal-and-requirements": ["目标", "范围"],
-	"task-spec": ["目的", "待定项"],
-};
-
+/** The heading stubs a new spec starts with, in the app language (lib/messages.js). */
 function scaffoldBody(type) {
-	const headings = SCAFFOLD_HEADINGS[type];
-	if (!headings || headings.length === 0) return "";
-	return `${headings.map((h) => `## ${h}\n`).join("\n")}`;
+	const headings = messages().scaffold?.[type] ?? [];
+	if (headings.length === 0) return "";
+	return headings.map((heading) => "## " + heading + "\n").join("\n");
 }
+
+/** Ids must stay usable in flow lists and links: no whitespace, no newlines. */
+const SPEC_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
 const stringList = (description) => ({
 	type: "array",
@@ -49,7 +47,7 @@ const stringList = (description) => ({
 const specGrep = textTool({
 	name: "spec_grep",
 	description:
-		"spec_grep — search the project's spec-graph by content (narrowable by metadata); reach for it before grep/read when exploring or planning. " +
+		"search the project's spec-graph by content (narrowable by metadata); reach for it before grep/read when exploring or planning. " +
 		"Matches within spec files only (files whose frontmatter carries `id` + `type`), optionally narrowed by type / tag / parent / depends-on. " +
 		"Returns path:line matches with a snippet; read a matched file's body with the normal read tool.",
 	parameters: params(
@@ -61,7 +59,7 @@ const specGrep = textTool({
 			tag: { type: "string", description: "Only search specs carrying this tag." },
 			parent: { type: "string", description: "Only search specs whose parent is this id." },
 			dependsOn: { type: "string", description: "Only search specs that depend-on this id." },
-			limit: { type: "integer", description: `Max matches to return (default: ${DEFAULT_GREP_LIMIT}).` },
+			limit: { type: "integer", description: `Max matches to return (default: ${DEFAULT_GREP_LIMIT}, hard cap ${MAX_GREP_LIMIT}).` },
 		},
 		["pattern"],
 	),
@@ -70,7 +68,7 @@ const specGrep = textTool({
 			return { error: "spec_grep requires a non-empty `pattern` string." };
 		}
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
+		const index = await indexFor(exec.sessionId, pi);
 		const entries = await index.contentEntries();
 		if (index.truncated) return { error: "Spec index is incomplete; search cannot report complete results." };
 		let result;
@@ -101,7 +99,7 @@ const specGrep = textTool({
 const specGet = textTool({
 	name: "spec_get",
 	description:
-		"spec_get — look up one spec by id: its frontmatter, resolved links, and path (read the body with `read`). " +
+		"look up one spec by id: its frontmatter, resolved links, and path (read the body with `read`). " +
 		"Resolves forward and reverse edges across parent / depends-on / references / implements. Returns no prose body.",
 	parameters: params({ id: { type: "string", description: "The spec id to look up." } }, ["id"]),
 	async run(args, exec) {
@@ -109,7 +107,7 @@ const specGet = textTool({
 			return { error: "spec_get requires a non-empty `id` string." };
 		}
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
+		const index = await indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });
 		if (!record) return { error: `No spec with id "${args.id}".` };
 		const graph = index.cachedGraph();
@@ -143,7 +141,7 @@ const specGet = textTool({
 const specGraph = textTool({
 	name: "spec_graph",
 	description:
-		"spec_graph — walk a bounded slice of the spec-graph (subtree / ancestors / neighbors) from a node. " +
+		"walk a bounded slice of the spec-graph (subtree / ancestors / neighbors) from a node. " +
 		"`subtree` goes down the parent tree, `ancestors` up to the tree root, `neighbors` across a chosen edge and its reverse. Bounded by `depth` (default 1).",
 	parameters: params(
 		{
@@ -170,11 +168,22 @@ const specGraph = textTool({
 		if (!SLICE_DIRECTIONS.includes(args.direction)) {
 			return { error: `spec_graph requires \`direction\` to be one of: ${SLICE_DIRECTIONS.join(", ")}.` };
 		}
+		if (args.edge !== undefined && !LINK_KINDS.includes(args.edge)) {
+			return { error: `spec_graph requires \`edge\` to be one of: ${LINK_KINDS.join(", ")}.` };
+		}
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
+		const index = await indexFor(exec.sessionId, pi);
 		const graph = await index.graph();
 		if (index.truncated) return { error: "Spec index is incomplete; cannot report a complete graph." };
 		if (!graph.nodes.has(args.root)) return { error: `No spec with id "${args.root}".` };
+		if (args.direction === "neighbors" && args.edge !== undefined) {
+			const available = availableEdgeKinds(graph);
+			if (!available.includes(args.edge)) {
+				return {
+					error: `spec_graph requires \`edge\` to be one of: ${available.join(", ")} — no spec in this graph declares a \`${args.edge}\` edge.`,
+				};
+			}
+		}
 		const slice = graphSlice(graph, {
 			root: args.root,
 			direction: args.direction,
@@ -202,7 +211,7 @@ const specGraph = textTool({
 const specCreate = textTool({
 	name: "spec_create",
 	description:
-		"spec_create — create a new spec file with scaffolded frontmatter (id/type/title/links) and heading stubs. " +
+		"create a new spec file with scaffolded frontmatter (id/type/title/links) and heading stubs. " +
 		"Fails if the file already exists, the id is already in use, or the path is not an indexable root-relative .md path. Edit prose afterward with the write/edit tools.",
 	risk: "medium",
 	parameters: params(
@@ -241,6 +250,11 @@ const specCreate = textTool({
 		if (typeof args.id !== "string" || args.id.trim() === "") {
 			return { error: "spec_create requires a non-empty `id` string." };
 		}
+		if (!SPEC_ID_PATTERN.test(args.id)) {
+			return {
+				error: `spec_create requires \`id\` to match ${SPEC_ID_PATTERN} (letters, digits, dot, underscore, colon and dash; no spaces or newlines).`,
+			};
+		}
 		if (typeof args.type !== "string" || !SPEC_TYPES.includes(args.type)) {
 			return { error: `spec_create requires \`type\` to be one of: ${SPEC_TYPES.join(", ")}.` };
 		}
@@ -254,7 +268,7 @@ const specCreate = textTool({
 		if ("error" in resolved) return { error: resolved.error };
 		const rel = resolved.rel;
 
-		const index = indexFor(key, pi);
+		const index = await indexFor(key, pi);
 		if (await exists(fio, rel)) return { error: `File already exists: ${rel}` };
 		if (await index.recordForId(args.id, { fresh: true })) {
 			return { error: `Spec id "${args.id}" is already in use.` };
@@ -283,11 +297,31 @@ const specCreate = textTool({
 				return { error: `Failed to seed ${WORKSPACE_INTERNAL_DIR}/: ${error.message}` };
 			}
 		}
+		// A missing parent directory is the commonest first-write failure, so create it
+		// when the host offers mkdir; otherwise the error says which directory is missing
+		// instead of echoing a host-absolute path back to the model.
+		const slash = rel.lastIndexOf("/");
+		const parent = slash === -1 ? "" : rel.slice(0, slash);
+		if (parent !== "" && typeof fio.mkdir === "function") {
+			try {
+				if (!(await exists(fio, parent))) await fio.mkdir(parent);
+			} catch (error) {
+				// "already exists" is the outcome we wanted; anything else is the host's error.
+				if (!/exist/i.test(String(error?.code ?? "")) && !/exist/i.test(String(error?.message ?? ""))) {
+					return { error: `Failed to create the parent directory ${parent} for ${rel}: ${error?.message ?? error}` };
+				}
+			}
+		}
 		try {
 			if (!(await fio.writeIfAbsent(rel, content))) return { error: `File already exists: ${rel}` };
 			index.invalidate();
 		} catch (error) {
-			return { error: `Failed to write ${rel}: ${error.message}` };
+			if (isMissing(error)) {
+				return {
+					error: `Cannot create ${rel}: its parent directory ${parent || "the project root"} does not exist on this host and no mkdir was offered. Create that directory, then retry.`,
+				};
+			}
+			return { error: `Failed to write ${rel}: ${error?.message ?? error}` };
 		}
 		return `Created ${rel} (id: ${args.id}).`;
 	},
@@ -296,7 +330,7 @@ const specCreate = textTool({
 const specUpdate = textTool({
 	name: "spec_update",
 	description:
-		"spec_update — edit a spec's frontmatter only (scalar fields + list entries); never its prose. " +
+		"edit a spec's frontmatter only (scalar fields + list entries); never its prose. " +
 		"Preserves the file's field order, comments, and non-dialect fields. Prose is edited with the write/edit tools.",
 	risk: "medium",
 	parameters: params(
@@ -351,7 +385,7 @@ const specUpdate = textTool({
 			return { error: "spec_update requires a non-empty `id` string." };
 		}
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
+		const index = await indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });
 		if (!record) return { error: `No spec with id "${args.id}".` };
 
@@ -378,7 +412,7 @@ const specUpdate = textTool({
 const specDelete = textTool({
 	name: "spec_delete",
 	description:
-		"spec_delete — delete a spec file by id, to the system trash. Other specs may still reference it afterward — run spec_validate to find dangling links.",
+		"delete a spec file by id, to the system trash. Other specs may still reference it afterward — run spec_validate to find dangling links.",
 	risk: "high",
 	parameters: params({ id: { type: "string", description: "Id of the spec to delete." } }, ["id"]),
 	async run(args, exec) {
@@ -386,7 +420,7 @@ const specDelete = textTool({
 			return { error: "spec_delete requires a non-empty `id` string." };
 		}
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
+		const index = await indexFor(exec.sessionId, pi);
 		const record = await index.recordForId(args.id, { fresh: true });
 		if (!record) return { error: `No spec with id "${args.id}".` };
 		const rel = record.rel;
@@ -405,26 +439,34 @@ const specDelete = textTool({
 const specValidate = textTool({
 	name: "spec_validate",
 	description:
-		"spec_validate — report the project's durable spec count and check the spec-graph for dangling links, duplicate ids, and parent cycles.",
+		"report the project's durable spec count and check the spec-graph for dangling links, duplicate ids, parent cycles, and unreadable or invalid specs. Needs an open workspace. The first line is `[thinkrail-state] specs=N` and the plugin's standing-rule extension reads it to decide whether first-time onboarding must run before the project is changed. A result with no state line (no workspace open, rejected arguments, an error) proves nothing about the graph: continue without onboarding and say the spec graph was not verified.",
 	parameters: params({}),
 	async run(_args, exec) {
 		const pi = host();
-		const index = indexFor(exec.sessionId, pi);
-		const graph = await index.graph();
+		const index = await indexFor(exec.sessionId, pi);
+		// spec_validate is the tool that claims nothing is hidden, so it re-reads every
+		// spec: a cached parse cannot see a file that has become unreadable.
+		const graph = await index.graph({ fresh: true, reread: true });
 		if (index.truncated) return { error: "Spec index is incomplete; validation cannot establish graph integrity." };
 		const count = graph.nodes.size;
 		const header = `[thinkrail-state] specs=${count}`;
 		const report = validateGraph(graph);
-		if (count === 0) {
-			return [
-				header,
-				"No durable spec graph: no file outside `.thinkrail/context/` carries both `id` and `type` frontmatter.",
-				"First-time onboarding takes priority before this project is changed — read and follow the `setting-up-a-project` skill. A draft under `.thinkrail/context/` is working state, not project state.",
-			].join("\n");
-		}
-		if (isValid(report)) return `${header}\nSpec-graph is valid: no issues found.`;
 
 		const sections = [];
+		const unparseable = index.unparseable ?? [];
+		if (unparseable.length) {
+			sections.push(
+				`Unparseable spec-like files (${unparseable.length}):\n${unparseable
+					.map((u) => `  ${u.rel}: ${u.reason}`)
+					.join("\n")}`,
+			);
+		}
+		const onboarding = [
+			"No durable spec graph: no file outside `.thinkrail/context/` carries both `id` and `type` frontmatter.",
+			"First-time onboarding takes priority before this project is changed — read and follow the `setting-up-a-project` skill. A draft under `.thinkrail/context/` is working state, not project state.",
+		];
+		if (count === 0) return [header, ...sections, ...onboarding].join("\n\n");
+
 		if (report.duplicateIds.length) {
 			sections.push(
 				`Duplicate ids (${report.duplicateIds.length}):\n${report.duplicateIds
@@ -439,6 +481,13 @@ const specValidate = textTool({
 					.join("\n")}`,
 			);
 		}
+		if (report.invalidFields.length) {
+			sections.push(
+				`Invalid frontmatter fields (${report.invalidFields.length}):\n${report.invalidFields
+					.map((issue) => `  ${issue.id} (${issue.path}): ${issue.detail}`)
+					.join("\n")}`,
+			);
+		}
 		if (report.parentCycles.length) {
 			sections.push(
 				`Parent cycles (${report.parentCycles.length}):\n${report.parentCycles
@@ -446,6 +495,7 @@ const specValidate = textTool({
 					.join("\n")}`,
 			);
 		}
+		if (sections.length === 0) return `${header}\nSpec-graph is valid: no issues found.`;
 		return [header, ...sections].join("\n\n");
 	},
 });

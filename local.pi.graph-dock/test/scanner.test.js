@@ -70,7 +70,7 @@ test("the walk skips vendored and hidden directories, but keeps documentation", 
     assert.equal(graph.nodes.filter((node) => node.docs).length, 1);
     assert.deepEqual(graph.unsupportedLanguages, [], "markdown is handled, not an unsupported language");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -85,7 +85,7 @@ test("relative, extensionless, index and @/ imports all resolve", () => {
     assert.ok(edges.includes("src/deep/index.ts->lib/util.ts"), "parent traversal");
     assert.equal(edges.some((edge) => edge.includes("node:fs")), false, "built-ins are not nodes");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -99,7 +99,7 @@ test("package imports are counted, not drawn", () => {
       false,
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -117,7 +117,7 @@ test("node ids are project-relative and groups are top-level folders", () => {
     assert.equal(app.ext, "ts");
     assert.ok(app.loc > 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -157,7 +157,7 @@ test("scanner excludes sensitive paths, strong credential contents and malformed
     assert.ok(graph.scanDiagnostics.credentialContent >= 1);
     assert.ok(graph.scanDiagnostics.invalidText >= 1);
     assert.equal(graph.partial, true);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });
 
 test("scanner has deterministic traversal and reports aggregate source budget omissions", () => {
@@ -169,7 +169,7 @@ test("scanner has deterministic traversal and reports aggregate source budget om
     assert.ok(first.scanDiagnostics.inputBytes <= 64);
     assert.ok(first.scanDiagnostics.budgetSkipped > 0);
     assert.equal(first.partial, true);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });
 
 test("panel graph requests cannot select a different workspace root", async () => {
@@ -182,8 +182,8 @@ test("panel graph requests cannot select a different workspace root", async () =
     assert.match(result.error, /workspace/i);
   } finally {
     globalThis.pi = old;
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(other, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -195,7 +195,7 @@ test("ordinary excluded implementation directories do not falsely mark an otherw
     const graph = buildGraph(root);
     assert.equal(graph.partial, false);
     assert.equal(graph.scanDiagnostics.pathSkipped, 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });
 
 test("reveal refuses an alias that points outside the verified workspace", async () => {
@@ -210,7 +210,7 @@ test("reveal refuses an alias that points outside the verified workspace", async
     assert.equal(revealed.length, 0);
   } finally {
     globalThis.pi = old;
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(other, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

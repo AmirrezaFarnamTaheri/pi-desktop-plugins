@@ -9,7 +9,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { readText, atomicWrite, withLock } = require("./durable-file.cjs");
+const { readText, atomicWrite, withLock, isAbandonedLock } = require("./durable-file.cjs");
 const MAX_PROFILE_BYTES = 1024 * 1024;
 const guard = require("./entry-guard.js");
 const recall = require("./failure-recall.js");
@@ -49,7 +49,11 @@ const POLICY = [
   "The store redacts credentials mechanically on write (keys, tokens, passwords) and truncates oversized entries. That is a backstop, not permission: do not store secrets.",
 ].join("\n");
 
-/** A short, value-free note for a write result when the guard changed the text. */
+/**
+ * A short, value-free note for a write result when the guard actually redacted
+ * or truncated something. It is empty otherwise: `sanitizeEntry` also reports a
+ * whitespace normalisation as `changed`, and `sanitized: ""` said nothing.
+ */
 function sanitizeNote(clean) {
   const parts = [];
   if (clean.redactions.length) parts.push(`redacted: ${clean.redactions.join(", ")}`);
@@ -78,19 +82,51 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
+/** A UTF-8 BOM (Windows editor saving as "UTF-8 with BOM") is not JSON. */
+function stripBom(text) {
+  return String(text).replace(/^\uFEFF/, "");
+}
+
 function readJson(file, fallback) {
   try {
     const text = readText(file, MAX_PROFILE_BYTES);
     if (text === null) return fallback;
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(stripBom(text));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
   } catch {
     return fallback;
   }
 }
 
+/**
+ * config.json is the one file whose failure used to be silent: `loadConfig` must
+ * return defaults so the plugin keeps working, which is indistinguishable from
+ * "the user saved the defaults". Read it once and keep the reason.
+ */
+function readConfig(root) {
+  let text;
+  try {
+    text = readText(configPath(root), MAX_PROFILE_BYTES);
+  } catch {
+    return { status: "unreadable", value: {} };
+  }
+  if (text === null) return { status: "missing", value: {} };
+  try {
+    const parsed = JSON.parse(stripBom(text));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { status: "unreadable", value: {} };
+    return { status: "ok", value: parsed };
+  } catch {
+    return { status: "unreadable", value: {} };
+  }
+}
+
+/** "missing" | "ok" | "unreadable" — for status output, never for control flow. */
+function configStatus(root) {
+  return readConfig(root).status;
+}
+
 function loadConfig(root) {
-  return clampConfig(readJson(configPath(root), {}));
+  return clampConfig(readConfig(root).value);
 }
 
 function saveConfig(root, config) {
@@ -163,18 +199,6 @@ function readEntries(root, target) {
   } catch {
     return [];
   }
-}
-
-function writeEntries(root, target, entries) {
-  const file = fileFor(root, target);
-  const body = serializeEntries(entries);
-  if (!body) {
-    ensureDir(root);
-    atomicWrite(file, "");
-    return file;
-  }
-  atomicWrite(file, body);
-  return file;
 }
 
 function snapshot(root, target, config) {
@@ -292,7 +316,13 @@ function applyAction(root, rawConfig, params) {
   const target = String(params?.target || "").trim();
   if (target !== "user" && target !== "memory") return applyActionUnlocked(root, rawConfig, params);
   try {
-    return withLock(fileFor(root, target), () => applyActionUnlocked(root, rawConfig, params));
+    // Reclaim a lock left by a writer that died: without this, one crash blocks
+    // this store forever. A live writer's lock is still a refusal.
+    return withLock(
+      fileFor(root, target),
+      () => applyActionUnlocked(root, rawConfig, params),
+      { isAbandoned: isAbandonedLock },
+    );
   } catch (error) {
     return { success: false, target, error: error.code === "STORE_LOCKED" ? error.message : "Memory write failed; prior revision preserved." };
   }
@@ -354,12 +384,13 @@ function applyActionUnlocked(root, rawConfig, params) {
   if (action === "add") {
     const cleanAdd = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
     const next = cleanAdd.text;
+    const addNote = sanitizeNote(cleanAdd);
     if (!next) return fail(before, "content is required for add");
     if (entries.some((e) => e === next)) {
       return ok(before, {
         duplicate: true,
         message: "no duplicate added",
-        ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
+        ...(addNote ? { sanitized: addNote } : {}),
       });
     }
     // Admission runs before the write and before the budget check: a near-duplicate
@@ -384,7 +415,7 @@ function applyActionUnlocked(root, rawConfig, params) {
     }
     return commitGoverned(root, target, config, before, entries.concat([next]), records.concat([governance.recordFor()]), {
       added: true,
-      ...(cleanAdd.changed ? { sanitized: sanitizeNote(cleanAdd) } : {}),
+      ...(addNote ? { sanitized: addNote } : {}),
     });
   }
 
@@ -411,6 +442,7 @@ function applyActionUnlocked(root, rawConfig, params) {
 
   const cleanReplace = guard.sanitizeEntry(content, { maxChars: guard.MAX_ENTRY_CHARS });
   const next = cleanReplace.text;
+  const replaceNote = sanitizeNote(cleanReplace);
   if (!next) return fail(before, "content is required for replace");
   if (entries[idx] === next) return ok(before, { duplicate: true, message: "entry unchanged" });
   if (entries.some((entry, i) => i !== idx && entry === next)) return fail(before, "Replacement duplicates another existing entry; remove the superseded entry instead.");
@@ -427,7 +459,7 @@ function applyActionUnlocked(root, rawConfig, params) {
   }
   return commitGoverned(root, target, config, before, entries, records, {
     replaced: true,
-    ...(cleanReplace.changed ? { sanitized: sanitizeNote(cleanReplace) } : {}),
+    ...(replaceNote ? { sanitized: replaceNote } : {}),
   });
 }
 
@@ -634,13 +666,13 @@ module.exports = {
   ensureDir,
   atomicWrite,
   loadConfig,
+  configStatus,
   saveConfig,
   clampConfig,
   charCount,
   parseEntries,
   serializeEntries,
   readEntries,
-  writeEntries,
   snapshot,
   inspect,
   applyAction,

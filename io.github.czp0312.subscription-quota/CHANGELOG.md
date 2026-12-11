@@ -15,10 +15,31 @@
 - 面板拿到的快照新增 `refreshPlan: { delayMs, reason }`，把这次选中的间隔与原因（`exhausted-until-reset`、`low-remaining`、`reset-soon`、`base`，非活跃账号再带 `+idle`）显式回传；关闭该设置时该字段为 `null`，原有固定节奏**完全不变**。
 - 新增 `lib/refresh-policy.cjs`：纯函数模块，时钟与随机源由调用方注入，没有定时器、没有 I/O、没有新依赖，也不发任何请求。阈值、间隔、抖动比例、上限都能通过 `options` 覆盖。除 `nextDelayMs` 外还提供：
   - `backoffDelayMs`：失败后的重试间隔，`Retry-After` 优先（最低 5 秒），否则按 `baseMs · 2^min(failures, 6)` 指数退避，两者都以 6 小时封顶；
-  - `isFresh`：超过 1 小时、时间戳跑到未来、或某个窗口在取数之后已经重置的额度判为过期；
-  - `remainingPercent`：取所有窗口里**最小**的剩余百分比，而不是第一个窗口的。
+  - `isFresh`：超过 1 小时、时间戳跑到未来、或某个窗口在取数之后已经重置的额度判为过期；它就是快照缓存的准入条件——某个窗口在取数后已经重置时，60 秒缓存不再被直接复用，而是重新采集（`remainingPercent` 因没有任何调用方已移除）。
 - 输入异常（没有 `windows`、`usedPercent` 不是数字、日期是 `NaN`、传入的是字符串）一律退回到文档里写明的兜底值，不会把 `NaN` 漏进延迟。
 - 不新增权限或域名：这套策略只做算术。设置界面里也不新增输入项，只有上面那个开关。
+
+### 修复
+
+- 缺失的重置时间不再被发布成「立即重置」：相对秒数（`reset_in_seconds` / `resets_in_seconds` / `reset_after_seconds` 等）读不到时 `resetsAt` 是 `null`，不再取当前时间。此前卡片会显示 0 秒倒计时，并且该账号因为「重置时间已过去」永远不再被推荐。
+- 没有用量值的窗口不再被发布成「已用 0% / 剩余 100%」：`used_percent` 为 `null`、或只有 `used` 没有 `limit` 时该窗口不进入快照，账号按「没有可识别的额度窗口」提示；`null` 与空字符串也不会再被 `Number()` 变成 0。
+- 时长未知时 `windowMinutes` 是 `null`，不再是 `0`。
+- 自定义来源的 `usedField` / `minutesField` / `resetField` / `usedCountField` / `limitField` 现在和 `path`、`remainingField` 一样支持点号路径（如 `quota.used_percent`）；此前这种写法会静默丢掉整个窗口。
+- 映射窗口的 `key` 是「路径 + 该路径下的序号 + 结构化身份（每个选择器的角色与字段、`remainingScale`、`period`）」，在更靠前的 spec 里增删窗口不再重命名后面所有窗口，去重也只对真正相同的窗口生效。
+- 同一字段被两个角色映射时不再塌成一个窗口：`usedField: "pct"` 与 `remainingField: "pct", remainingScale: 100` 此前共用一个 key，去重会丢掉其中一个，面板于是把 20% 的剩余显示成 80%。
+- 重置时间的单位只看字段路径的**最后一段**：`quota_seconds.reset_at` 是绝对时间戳（此前被父级名字里的 `seconds` 误判为相对时长，重置时间被发布到几十年后），`quota.reset_in_seconds` 仍按相对秒数处理。
+- 目标域名不在 `manifest.json` 的 `net.domains` 白名单内时，错误会明确指出是白名单问题（`DOMAIN_NOT_ALLOWED` 并给出域名），不再笼统报成网络故障。
+- 手动窗口的 `period` 除 `session` / `day` / `week` / `month` / `credit` / `other` 外，还接受 `weekly` / `monthly`（以及 `7d`、`30d` 等）作为别名，不再落到 `other`；`manifest.json` 里的说明同步更正。
+- `usedPercent` 与 `remainingPercent` 先四舍五入再取补数，两者之和不会超过 100%（此前 `0.05` 会变成 `0.1 + 100`）。
+- 服务商提前吊销的令牌（尚未到期但接口返回 401/403）不再让每次轮询都重发同一个死令牌：插件账号会强制刷新一次并重试一次；若刷新本身返回 `AUTH_EXPIRED`，该账号停止重试，直到下次登录。此前 `credential()` 的强制刷新分支永远不会被调用。
+- OAuth 令牌端点与额度请求共用同一套冷却账本与 `Retry-After`：此前 429 会以 0 ms 间隔重复请求、`retry-after: 120` 被完全忽略且不落盘。账本只保存请求摘要，不保存令牌。
+- 2xx 但响应体不是预期 JSON（例如边缘节点返回的 HTML 页面）现在是 `INVALID_RESPONSE` 错误，不再被当成「该账号未返回任何额度窗口」的正常账号；OpenRouter 也不会再为这种响应断言「该密钥没有设置额度上限」。
+- 白名单不再靠错误文本猜测：请求 host 与 `manifest.net.domains` 比对，已声明域名上的 `ENOTFOUND` / `EACCES` 等只能解释为网络故障，不会再被误报成 manifest 白名单问题。
+- 只配置了 `remainingField` 的映射不再被同一对象里偶然出现的 `used_percent` 顶掉（Antigravity 同时返回两者时，10% 剩余此前会显示成 20% 已用）。
+- 重置时间：全数字字符串按 epoch 解析（`"1893456000"` 此前被 `Date.parse` 丢掉，倒计时消失）；解析结果早于一天前则丢弃，`{reset_at: 600}` 不再是 1970-01-01。
+- `num()` 只接受数字与数字字符串：`[]`、`true` 与对象不再被转换成 0/1；超过 1 MiB 的响应体在解析前拒绝（`RESPONSE_TOO_LARGE`），令牌端点同样如此。
+- 冷却账本每个快照只同步读取一次，而不是每个请求读一次。
+- Windows 上 `mode: 0600` 不生效：`safetyNotes` 与 `lib/auth-store.js` 的注释明确说明密钥与密文同目录、Windows 不强制该权限且未使用 DPAPI/safeStorage。
 
 ### 说明
 

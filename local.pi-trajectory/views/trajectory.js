@@ -101,6 +101,11 @@ function tn(key, n, vars) {
         groups: [],
         expandedGroup: null,
         selectedRecordId: null,
+        // The selected record's body, fetched on demand from `traj.record`: the
+        // list rows only ever carry a summary.
+        recordDetail: null,
+        detailFor: null,
+        detailError: null,
         renderedRange: [-1, -1],
         notes: [],
         status: null,
@@ -240,7 +245,7 @@ function tn(key, n, vars) {
           ...list.map((note) => {
             if (typeof note === "string") return node("div", { class: "note", text: note });
             const params = { ...(note.params ?? {}) };
-            for (const key of ["max", "kept", "turns", "n"]) {
+            for (const key of ["max", "maxPages", "maxMessages", "kept", "turns", "n"]) {
               if (typeof params[key] === "number") params[key] = fmtNumber(params[key]);
             }
             return node("div", { class: "note", text: t("note." + note.code, params) });
@@ -275,6 +280,11 @@ function tn(key, n, vars) {
       }
 
       // ------------------------------------------------------------- snapshot
+      // Every projection carries a sequence number. Two can be in flight when
+      // the user switches quickly (or a refresh overtakes an open), and the
+      // answers may arrive in either order: only the newest one may paint.
+      let projectionSeq = 0;
+
       async function openSession(sessionId, options) {
         const quiet = options?.quiet === true;
         // Early-return only for an explicit user re-open. A refresh (quiet) must
@@ -284,6 +294,9 @@ function tn(key, n, vars) {
         if (switching) {
           state.activeSessionId = sessionId;
           state.selectedRecordId = null;
+          state.recordDetail = null;
+          state.detailFor = null;
+          state.detailError = null;
           state.filter = "";
           state.page = 0;
           state.expandedGroup = null;
@@ -300,14 +313,19 @@ function tn(key, n, vars) {
           el("notes").replaceChildren();
           renderInspector();
         }
+        const seq = (projectionSeq += 1);
         try {
           const snapshot = await invoke("traj.snapshot", { sessionId });
+          // A stale answer must not repaint the panel: a newer projection (or
+          // another session) already owns the screen.
+          if (seq !== projectionSeq || state.activeSessionId !== sessionId) return;
           state.snapshot = snapshot;
           state.stamp = snapshot.stamp ?? null;
           applySnapshotMeta(snapshot);
           renderIdentity();
           recompute();
         } catch (error) {
+          if (seq !== projectionSeq || state.activeSessionId !== sessionId) return;
           if (quiet) return;
           state.snapshot = null;
           setStatus("status.projectFailed", { message: String(error?.message ?? error) }, "empty status-error");
@@ -335,6 +353,27 @@ function tn(key, n, vars) {
       const IDLE_AFTER_INPUT_MS = 1500;
       let pollTimer = null;
       let lastInteractionAt = 0;
+
+      // Refresh triggers are coalesced: a turn that settles after a burst of
+      // tool calls broadcasts several `session:turnEnded` events, and one
+      // projection per event re-sent the whole ledger each time.
+      const REFRESH_DEBOUNCE_MS = 120;
+      let refreshTimer = null;
+      let refreshTarget = null;
+
+      /** Queue one re-projection for the session this view is showing. */
+      function scheduleRefresh(sessionId) {
+        if (typeof sessionId !== "string" || sessionId === "") return;
+        refreshTarget = sessionId;
+        if (refreshTimer !== null) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          const target = refreshTarget;
+          refreshTarget = null;
+          if (target === null || target !== state.activeSessionId) return;
+          void openSession(target, { quiet: true });
+        }, REFRESH_DEBOUNCE_MS);
+      }
 
       function noteInteraction() {
         lastInteractionAt = Date.now();
@@ -647,7 +686,12 @@ function tn(key, n, vars) {
             node("span", { class: "lane-label", text: lane.label }),
             track,
           ]);
-          const blocks = state.filtered.filter(lane.match).map((record) => {
+          // A record without a usable timestamp cannot be placed on the axis:
+          // keep it in the ledger, leave it off the timeline instead of drawing
+          // it at NaN%.
+          const blocks = state.filtered
+            .filter((record) => lane.match(record) && Number.isFinite(record.timestamp) && record.timestamp > 0)
+            .map((record) => {
             const offset = ((record.timestamp - start) / span) * 100;
             const block = node("button", {
               type: "button",
@@ -747,8 +791,35 @@ function tn(key, n, vars) {
       rowsHost.addEventListener("scroll", () => renderRows(false));
 
       // ----------------------------------------------------------- inspector
+      // `traj.record` is the only channel that carries a body: the list rows are
+      // summaries, so selecting a record fetches its full, capped text.
+      let detailSeq = 0;
+
+      async function loadRecordDetail(sessionId, recordId) {
+        const seq = (detailSeq += 1);
+        try {
+          const detail = await invoke("traj.record", { sessionId, recordId });
+          // A late answer for a record that is no longer selected must not
+          // repaint the inspector.
+          if (seq !== detailSeq) return;
+          if (state.selectedRecordId !== recordId || state.activeSessionId !== sessionId) return;
+          state.recordDetail = detail ?? null;
+          state.detailError = null;
+          renderInspector();
+        } catch (error) {
+          if (seq !== detailSeq) return;
+          if (state.selectedRecordId !== recordId) return;
+          state.recordDetail = null;
+          state.detailError = String(error?.message ?? error);
+          renderInspector();
+        }
+      }
+
       function selectRecord(recordId, scrollIntoView) {
         state.selectedRecordId = recordId;
+        state.recordDetail = null;
+        state.detailFor = recordId;
+        state.detailError = null;
         if (scrollIntoView) {
           const index = state.filtered.findIndex((record) => record.recordId === recordId);
           if (index >= 0) {
@@ -758,6 +829,8 @@ function tn(key, n, vars) {
         renderRows(true);
         renderTimeline();
         renderInspector();
+        const sessionId = state.activeSessionId;
+        if (sessionId !== null) void loadRecordDetail(sessionId, recordId);
       }
 
       function renderInspector() {
@@ -765,12 +838,15 @@ function tn(key, n, vars) {
         const record =
           snapshot === null
             ? undefined
-            : snapshot.records.find((candidate) => candidate.recordId === state.selectedRecordId);
+            : (snapshot.records ?? []).find((candidate) => candidate.recordId === state.selectedRecordId);
         if (record === undefined) {
           inspector.replaceChildren(node("div", { class: "empty", text: t("inspector.empty") }));
           return;
         }
-        const turn = snapshot.turns.find((candidate) => candidate.turnId === record.turnId);
+        // The row carries the metadata, `traj.record` carries the body: the
+        // snapshot never holds message text, thinking or tool args any more.
+        const detail = state.detailFor === record.recordId ? state.recordDetail : null;
+        const turn = (snapshot.turns ?? []).find((candidate) => candidate.turnId === record.turnId);
         const parts = [];
 
         parts.push(node("h2", { text: t("inspector.record") }));
@@ -783,38 +859,48 @@ function tn(key, n, vars) {
         ]);
         parts.push(kv);
 
-        if (record.tool !== undefined) {
+        if (record.tool !== undefined || (detail?.tool !== undefined && detail?.tool !== null)) {
+          const row = record.tool ?? {};
+          const body = detail?.tool ?? null;
           parts.push(node("h2", { text: t("inspector.toolCall") }));
           parts.push(node("dl", { class: "kv" }, [
-            node("dt", { text: t("field.name") }), node("dd", { text: record.tool.name ?? "—" }),
-            node("dt", { text: t("field.status") }), node("dd", { text: record.tool.status ?? "—" }),
-            node("dt", { text: t("field.duration") }), node("dd", { text: fmtDuration(record.tool.durationMs) }),
-            node("dt", { text: "callId" }), node("dd", { text: record.tool.callId ?? "—" }),
+            node("dt", { text: t("field.name") }), node("dd", { text: row.name ?? body?.name ?? "—" }),
+            node("dt", { text: t("field.status") }), node("dd", { text: row.status ?? body?.status ?? "—" }),
+            node("dt", { text: t("field.duration") }),
+            node("dd", { text: fmtDuration(row.durationMs ?? body?.durationMs) }),
+            node("dt", { text: "callId" }), node("dd", { text: row.callId ?? body?.callId ?? "—" }),
           ]));
-          if (record.tool.args !== null && record.tool.args !== undefined) {
-            parts.push(node("h2", { text: t("inspector.args") }), node("pre", { text: pretty(record.tool.args) }));
+          if (body !== null && body.args !== null && body.args !== undefined) {
+            parts.push(node("h2", { text: t("inspector.args") }), node("pre", { text: pretty(body.args) }));
+            if (body.argsTruncated === true) {
+              parts.push(node("div", { class: "note", text: t("inspector.contentTruncated") }));
+            }
           }
-          if (record.tool.result !== null && record.tool.result !== undefined) {
-            parts.push(node("h2", { text: t("inspector.result") }), node("pre", { text: pretty(record.tool.result) }));
+          if (body !== null && body.result !== null && body.result !== undefined) {
+            parts.push(node("h2", { text: t("inspector.result") }), node("pre", { text: pretty(body.result) }));
+            if (body.resultTruncated === true) {
+              parts.push(node("div", { class: "note", text: t("inspector.contentTruncated") }));
+            }
           }
         }
 
-        // Per-message facts come from the session JSONL, not the host API.
+        // Per-record facts ride on the list row: they come from the session log,
+        // not from the host message API.
         if (record.durationMs !== null || record.usage !== null) {
           parts.push(node("h2", { text: t("inspector.messageUsage") }));
-          const rows = [];
+          const facts = [];
           if (record.durationMs !== null) {
-            rows.push(node("dt", { text: t("field.response") }), node("dd", { text: fmtDuration(record.durationMs) }));
+            facts.push(node("dt", { text: t("field.response") }), node("dd", { text: fmtDuration(record.durationMs) }));
           }
           if (record.modelId) {
-            rows.push(
+            facts.push(
               node("dt", { text: t("field.model") }),
               node("dd", { text: record.providerId ? `${record.providerId}/${record.modelId}` : record.modelId }),
             );
           }
           if (record.usage !== null) {
             const u = record.usage;
-            rows.push(
+            facts.push(
               node("dt", { text: t("usage.input") }), node("dd", { text: t("unit.tok", { n: fmtNumber(u.input) }) }),
               node("dt", { text: t("usage.output") }), node("dd", { text: t("unit.tok", { n: fmtNumber(u.output) }) }),
               node("dt", { text: t("usage.cacheRead") }), node("dd", { text: t("unit.tok", { n: fmtNumber(u.cacheRead) }) }),
@@ -822,23 +908,33 @@ function tn(key, n, vars) {
               node("dt", { text: t("usage.reasoning") }), node("dd", { text: t("unit.tok", { n: fmtNumber(u.reasoning) }) }),
             );
           }
-          parts.push(node("dl", { class: "kv" }, rows));
+          parts.push(node("dl", { class: "kv" }, facts));
         }
 
-        if (typeof record.thinking === "string" && record.thinking !== "") {
-          parts.push(node("h2", { text: t("inspector.thinking") }), node("pre", { text: record.thinking }));
+        if (typeof detail?.thinking === "string" && detail.thinking !== "") {
+          parts.push(node("h2", { text: t("inspector.thinking") }), node("pre", { text: detail.thinking }));
+          if (detail.thinkingTruncated === true) {
+            parts.push(node("div", { class: "note", text: t("inspector.contentTruncated") }));
+          }
         }
-        if (record.error !== null && record.error !== undefined) {
-          parts.push(node("h2", { text: t("inspector.error") }), node("pre", { text: pretty(record.error) }));
+        if (detail !== null && detail.error !== null && detail.error !== undefined) {
+          parts.push(node("h2", { text: t("inspector.error") }), node("pre", { text: pretty(detail.error) }));
         }
 
         parts.push(node("h2", { text: t("inspector.content") }));
-        parts.push(node("pre", { text: record.content === "" ? t("inspector.emptyContent") : record.content }));
-        if (record.contentTruncated) {
+        if (detail === null) {
+          // Nothing to show yet: the row only ever carried a summary, so the
+          // body is still on its way from `traj.record`.
           parts.push(node("div", {
-            class: "note",
-            text: t("inspector.contentTruncated"),
+            class: state.detailError === null ? "empty" : "note",
+            text: state.detailError === null ? t("inspector.loading") : state.detailError,
           }));
+        } else {
+          const body = typeof detail.content === "string" ? detail.content : "";
+          parts.push(node("pre", { text: body === "" ? t("inspector.emptyContent") : body }));
+          if (detail.contentTruncated === true) {
+            parts.push(node("div", { class: "note", text: t("inspector.contentTruncated") }));
+          }
         }
 
         parts.push(node("h2", { text: t("inspector.turnUsage") }));
@@ -856,13 +952,19 @@ function tn(key, n, vars) {
               ]),
         );
 
-        // Prompt anatomy: the system prompt in force for this record, plus each
-        // named section. Only available when the session JSONL was readable.
+        // Prompt anatomy: the snapshot carries the metadata (which snapshot, how
+        // long, when), `traj.record` carries the body and its sections.
         const prompts = Array.isArray(snapshot.prompts) ? snapshot.prompts : [];
         if (prompts.length > 0) {
-          let active = undefined;
+          let active;
           for (const prompt of prompts) {
-            if (prompt.timestamp <= record.timestamp) active = prompt;
+            if (
+              Number.isFinite(record.timestamp) &&
+              Number.isFinite(prompt.timestamp) &&
+              prompt.timestamp <= record.timestamp
+            ) {
+              active = prompt;
+            }
           }
           if (active === undefined) active = prompts[0];
           parts.push(node("h2", { text: t("inspector.prompt") }));
@@ -874,16 +976,22 @@ function tn(key, n, vars) {
             node("dt", { text: t("field.time") }),
             node("dd", { text: fmtDateTime(active.timestamp) }),
           ]));
-          if (Array.isArray(active.sections) && active.sections.length > 0) {
-            for (const section of active.sections) {
-              const details = node("details", {}, [
-                node("summary", { text: t("inspector.section", { label: section.label, n: fmtNumber(section.length) }) }),
-                node("pre", { text: section.content }),
-              ]);
-              parts.push(details);
+          const prompt = detail?.prompt ?? null;
+          if (prompt !== null) {
+            const sections = Array.isArray(prompt.sections) ? prompt.sections : [];
+            if (sections.length > 0) {
+              for (const section of sections) {
+                parts.push(node("details", {}, [
+                  node("summary", { text: t("inspector.section", { label: section.label, n: fmtNumber(section.length) }) }),
+                  node("pre", { text: section.content }),
+                ]));
+              }
+            } else if (typeof prompt.prompt === "string" && prompt.prompt !== "") {
+              parts.push(node("pre", { text: prompt.prompt }));
             }
-          } else {
-            parts.push(node("pre", { text: active.prompt }));
+            if (prompt.truncated === true) {
+              parts.push(node("div", { class: "note", text: t("inspector.contentTruncated") }));
+            }
           }
         }
 
@@ -891,6 +999,9 @@ function tn(key, n, vars) {
       }
 
       function pretty(value) {
+        // A capped field arrives as the JSON *text* it was cut from, so a string
+        // is already displayable and must not be quoted a second time.
+        if (typeof value === "string") return value;
         try {
           return JSON.stringify(value, null, 2);
         } catch {
@@ -992,11 +1103,13 @@ function tn(key, n, vars) {
       });
 
       // Primary refresh signal: one turn settled, so the ledger has new rows.
+      // Triggers are coalesced: a turn that settles after a burst of tool calls
+      // used to fire one projection per event.
       bridge?.on?.("session:turnEnded", (payload) => {
         const sessionId = state.activeSessionId;
         if (sessionId === null) return;
         if (typeof payload?.sessionId === "string" && payload.sessionId !== sessionId) return;
-        void openSession(sessionId, { quiet: true });
+        scheduleRefresh(sessionId);
       });
 
       // A model switch changes every following record's model, so re-project.
@@ -1004,7 +1117,7 @@ function tn(key, n, vars) {
         const sessionId = state.activeSessionId;
         if (sessionId === null) return;
         if (typeof payload?.sessionId === "string" && payload.sessionId !== sessionId) return;
-        void openSession(sessionId, { quiet: true });
+        scheduleRefresh(sessionId);
       });
 
       startPolling();

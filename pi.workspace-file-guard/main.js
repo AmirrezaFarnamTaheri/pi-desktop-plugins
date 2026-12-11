@@ -20,6 +20,7 @@ const {
 
 const TOOLS = ["project_root", "check_path", "temp_env", "tmp_layout", "assess_command",
 ];
+const SHELLS = ["powershell", "cmd", "bash", "json"];
 
 async function workspacePath() {
   try {
@@ -54,7 +55,10 @@ async function toolProjectRoot(args) {
 }
 
 async function toolCheckPath(args) {
-  const target = String(args?.path || "").trim();
+  // A number or an object would be coerced into a plausible-looking filename and
+  // classified as if the caller had meant it. Reject the shape instead.
+  if (typeof args?.path !== "string") return { ok: false, error: "path must be a string" };
+  const target = args.path.trim();
   if (!target) return { ok: false, error: "path is required" };
   const resolved = await resolveRoot(args?.root);
   if (!resolved.ok) return resolved;
@@ -79,9 +83,12 @@ async function toolTempEnv(args) {
   const projectRoot = resolved.projectRoot;
   const scratch = scratchRoot();
   const mapping = envAssignments({ projectRoot, scratch });
-  const shell = ["powershell", "cmd", "bash", "json"].includes(args?.shell)
-    ? args.shell
-    : defaultShell();
+  // An unknown dialect used to fall back to the platform default, which hides a
+  // caller bug behind output that looks plausible. Say so instead.
+  if (args?.shell != null && !SHELLS.includes(args.shell)) {
+    return { ok: false, error: `shell must be one of ${SHELLS.join(", ")}` };
+  }
+  const shell = SHELLS.includes(args?.shell) ? args.shell : defaultShell();
   return toolOk({
     projectRoot,
     scratch,
@@ -118,20 +125,41 @@ const permissionPolicy = require("./lib/permission-policy.cjs");
  * so a long line cannot make the answer grow without limit.
  */
 async function toolAssessCommand(args) {
-  const command = args && typeof args.command === "string" ? args.command : "";
+  // A number or an array would be coerced into "" or "rm,-rf,/", classified as if
+  // the caller had meant it, and answered "empty command line" — so a destructive
+  // command submitted as an array was never denied. Reject the shape instead.
+  if (typeof args?.command !== "string") return { ok: false, error: "command must be a string" };
+  const command = args.command;
   const result = commandGuard.assess(command);
-  let policy;
+  let settings = null;
   try {
-    const settings = await pi.plugin.getSettings();
-    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+    settings = await pi.plugin.getSettings();
   } catch {
     // No settings surface: still explain the decision, in the default mode.
-    policy = permissionPolicy.decide(command);
+    settings = null;
+  }
+  let policy;
+  try {
+    policy = permissionPolicy.decide(command, { mode: settings && settings.commandPolicy });
+  } catch (error) {
+    // An unknown commandPolicy is an explicit error, not a silent fall-through to
+    // observe: a typo in the settings must not disable the only blocking tier.
+    return { ok: false, error: `unknown commandPolicy: ${error.message}` };
+  }
+  // The classifier alone would label `cat C:/Users/x/.ssh/id_rsa` "allow", because
+  // `cat` is a supported read-only form. The policy knows the path argument is a
+  // credential store, so the reported decision is the stricter of the two and the
+  // credential reason is surfaced with it — whichever stage produced the stricter
+  // verdict, the store is named in the reasons.
+  const decision = permissionPolicy.worstDecision(result.decision, policy.decision);
+  const reasons = [...result.reasons];
+  if (policy.credential && /credential store/.test(policy.reason) && !reasons.includes(policy.reason)) {
+    reasons.push(policy.reason);
   }
   return {
     ok: true,
-    decision: result.decision,
-    reasons: result.reasons,
+    decision,
+    reasons,
     leaves: result.leaves,
     policy: { mode: policy.mode, block: policy.block, reason: policy.reason },
     trace: policy.trace,
@@ -179,7 +207,7 @@ async function onLoad() {
           explicit: {
             type: "boolean",
             description:
-              "Set true only when this turn's user message named this absolute destination. The tool cannot verify that; Desktop/Downloads/temp stay forbidden anyway.",
+              "Set true only when this turn's user message named this absolute destination. The tool cannot verify that; Desktop/Downloads/temp stay forbidden anyway, and a credential store (.ssh, .aws, .gnupg, secrets, …) can never be lifted by it.",
           },
         },
         required: ["path"],
@@ -234,7 +262,7 @@ async function onLoad() {
     await pi.agent.registerTool({
       name: "assess_command",
       description:
-        "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a destructive option was found. Output redirection asks (unless a denied leaf already makes the line deny). Subshell syntax $( ) is not decomposed and asks. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
+        "Advisory: classify a shell command line before running it. Splits unquoted &&, ||, ; and | into leaves and returns allow/ask/deny with a reason per leaf. deny means an interpreter, a remote fetch, a deletion or a destructive option was found. Output redirection asks (unless a denied leaf already makes the line deny). Subshell syntax $( ) is not decomposed and asks. A read of a credential store (~/.ssh, ~/.aws, secrets, .env, *.pem) is never allow: it is at least ask, with the store named in the reason, in every mode. This plugin cannot intercept tool calls, so the answer is advice, not enforcement.",
       risk: "low",
       schema: {
         type: "object",

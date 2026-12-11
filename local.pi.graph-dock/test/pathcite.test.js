@@ -69,7 +69,7 @@ test("a backticked path becomes a citation edge, not an import", () => {
     assert.equal(graph.citations.edges, 1);
     assert.deepEqual(graph.unsupportedLanguages, [], "markdown is handled, not unsupported");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -101,7 +101,7 @@ test("a two-segment suffix resolves, a bare ambiguous filename is refused", () =
     assert.equal(one.edges[0].to, "src/net/retry.rs");
     assert.equal(one.edges[0].resolution, "name");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -134,7 +134,7 @@ test("`:12-18` and `#L30-L33` suffixes are stripped from the path and reported",
     assert.equal(scan.references[0].line, 12);
     assert.equal(scan.references[0].endLine, 18);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -150,7 +150,7 @@ test("a reference that names no file is counted, never dropped in silence", () =
     assert.ok(graph.citations.references >= 2);
     assert.equal(graph.citations.resolved, 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -191,7 +191,7 @@ test("a reference inside a fenced code block is weaker than the same one in pros
     assert.equal(pathcite.confidenceFor(0.4), "INFERRED");
     assert.equal(pathcite.confidenceFor(0.3), "AMBIGUOUS");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -209,7 +209,88 @@ test("markdown links resolve relative paths and ignore external ones", () => {
     assert.equal(edges[0].strength, 0.7);
     assert.equal(edges[0].confidence, "INFERRED", "one rung under a backticked path");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("an angle-bracket link destination resolves like a plain one and is counted", () => {
+  // CommonMark allows `[t](<path>)`. The brackets are syntax: leaving them on the
+  // target put the path at offset 1, the `index === 0` guard rejected it, and the
+  // reference was lost without even being counted — the one thing this scanner
+  // promises never to do.
+  const line = "See [the app](<../ts/app.ts>), [gone](<../ts/missing.ts>) and [plain](../ts/app.ts).";
+  const root = fixture({ "docs/GUIDE.md": line + "\n", "ts/app.ts": "export const x = 1;\n" });
+  try {
+    const graph = buildGraph(root);
+    const edges = citationEdges(graph, "docs/GUIDE.md");
+    assert.equal(edges.length, 1, "the bracketed destination reached the same file as the plain one");
+    assert.equal(edges[0].to, "ts/app.ts");
+    assert.equal(edges[0].via, "link");
+    assert.equal(graph.citations.angleBracketed, 2, "both bracketed destinations are counted");
+    assert.equal(graph.citations.references, 3, "two resolved forms plus the one that names nothing");
+    assert.equal(graph.citations.link, 3);
+    assert.equal(graph.citations.unresolved, 1, "a bracketed path that names no file is counted, not dropped");
+
+    const scan = pathcite.citations(line, { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "ts/app.ts"]) });
+    assert.equal(scan.counters.angleBracketed, 2);
+    assert.equal(scan.references[0].path, "ts/app.ts", "the brackets are not part of the path");
+    assert.equal(scan.references[0].offset, 15, "the offset names where the path starts, past the stripped `<`");
+    assert.equal(line.slice(scan.references[0].offset).startsWith("../ts/app.ts"), true);
+
+    // A destination that is not wrapped is untouched, so the count means stripped pairs.
+    const plain = pathcite.citations("[a](../ts/app.ts)", { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "ts/app.ts"]) });
+    assert.equal(plain.counters.angleBracketed, 0);
+    assert.equal(plain.edges.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("a destination that is not one path does not resolve to its prefix", () => {
+  // `[t](<src/a.ts+backup.ts>)` names two files in one destination. Stripping
+  // the brackets made the *prefix* resolvable, so the scan cited `src/a.ts` —
+  // a real file — and dropped `+backup.ts` without a word. A link destination is
+  // one path or nothing: the whole thing is resolved, and the reference is
+  // counted when it names no file.
+  const line = "See [t](<src/a.ts+backup.ts>), [p](src/a.ts+backup.ts) and [ok](<src/a.ts#L12>).";
+  const root = fixture({ "docs/GUIDE.md": line + "\n", "src/a.ts": "export const a = 1;\n" });
+  try {
+    const graph = buildGraph(root);
+    const edges = citationEdges(graph, "docs/GUIDE.md");
+    assert.deepEqual(edges.map((edge) => edge.to), ["src/a.ts"], "only the destination that is one path resolves");
+    assert.equal(edges[0].line, 12, "a `#L12` suffix still names a line in the same file");
+    assert.equal(graph.citations.unresolved, 2, "both unsupported destinations are counted, not dropped");
+
+    // The prefix is in the index either way; the reference must not become an
+    // edge to it.
+    const scan = pathcite.citations("[t](<src/a.ts+backup.ts>)", {
+      from: "docs/GUIDE.md",
+      index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts"]),
+    });
+    assert.equal(scan.references.length, 1, "the destination is reported rather than dropped");
+    assert.equal(scan.references[0].path, "src/a.ts+backup.ts", "the whole destination is the path");
+    assert.equal(scan.references[0].status, "miss");
+    assert.equal(scan.counters.unresolved, 1);
+    assert.equal(scan.edges.length, 0, "no edge is invented from the prefix");
+
+    // Resolving the whole destination is not the same as rejecting every
+    // destination that carries a `+`: one that really is a file still resolves.
+    const whole = pathcite.citations("[t](<src/a.ts+backup.ts>)", {
+      from: "docs/GUIDE.md",
+      index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts", "src/a.ts+backup.ts"]),
+    });
+    assert.equal(whole.edges.length, 1);
+    assert.equal(whole.edges[0].to, "src/a.ts+backup.ts");
+
+    // The supported suffixes keep working, bracketed and plain.
+    for (const form of ["[t](src/a.ts#L12)", "[t](<src/a.ts#L12>)", "[t](src/a.ts:12)", "[t](<src/a.ts:12-14>)"]) {
+      const one = pathcite.citations(form, { from: "docs/GUIDE.md", index: pathcite.indexOf(["docs/GUIDE.md", "src/a.ts"]) });
+      assert.equal(one.edges.length, 1, `${form} resolves`);
+      assert.equal(one.edges[0].to, "src/a.ts");
+      assert.equal(one.counters.unresolved, 0, `${form} is not counted unresolved`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -246,7 +327,7 @@ test("documentation edges stay out of cycles, godNodes, communities, levels and 
     assert.deepEqual(report.dependencies, []);
     assert.deepEqual(impact.impactOf(graph, "README.md").dependencies, [], "a doc has no code dependencies");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -272,7 +353,7 @@ test("a document that names nothing is a node with no edges, and the payload cou
     assert.equal(data.citations.edges, 0);
     assert.deepEqual(data.analysis.documentation, { docs: 1, edges: 0, unresolved: 0, ambiguous: 0 });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -287,7 +368,7 @@ test("a document citing itself produces no edge and is counted", () => {
     assert.ok(graph.citations.selfCitations >= 1, "and it is reported");
     assert.equal(citationEdges(graph, "README.md").length, 1, "the other README still resolves");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -331,6 +412,6 @@ test("hostile markdown does not throw", () => {
     assert.equal(pathcite.resolve(pathcite.indexOf([]), "src/a.ts").status, "miss");
     assert.equal(pathcite.resolve(pathcite.indexOf([]), "a.ts").status, "noise");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

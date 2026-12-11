@@ -27,14 +27,29 @@ function weightOf(edge) {
   return EDGE_WEIGHT[edge && edge.confidence] || 0.25;
 }
 
-/** Nodes whose id or basename matches a query token. */
+/**
+ * The tokens of a node's identity. `foldText` alone matched query tokens as
+ * substrings, so `art` seeded `cart.js` and `start.js` and the ranking then
+ * drifted to whatever merely contained the letters. The tokeniser is the same
+ * one the query went through, so a hit is a whole word (or a CJK bigram), never
+ * a fragment of one.
+ */
+function nodeTokens(node) {
+  const id = typeof node?.id === "string" ? node.id : "";
+  const name = typeof node?.name === "string" ? node.name : "";
+  return new Set(tokenize(`${id} ${name}`, { minLength: MIN_TOKEN, stopwords: false }));
+}
+
+/** Nodes whose id or basename contains a query token as a whole word. */
 function seedNodes(graph, tokens) {
   const seeds = [];
+  const wanted = new Set(tokens);
   for (const node of graph.nodes || []) {
-    const haystack = foldText(`${node.id} ${node.name || ""}`);
-    const hits = tokens.filter((token) => haystack.includes(token));
-    if (hits.length === 0) continue;
-    seeds.push({ id: node.id, score: hits.length });
+    const haystack = nodeTokens(node);
+    let hits = 0;
+    for (const token of wanted) if (haystack.has(token)) hits += 1;
+    if (hits === 0) continue;
+    seeds.push({ id: node.id, score: hits });
   }
   seeds.sort((a, b) => (b.score - a.score) || (a.id < b.id ? -1 : 1));
   return seeds;
@@ -110,21 +125,63 @@ function walk(ranked, adjacency, limit) {
 }
 
 /**
+ * Why this answer may be incomplete, named rather than implied.
+ *
+ * The old flag read `graph.analysisMode !== "exact"`, and `analysisMode` is the
+ * hardcoded string `"bounded-static-heuristic"` on every graph, so `partial` was
+ * `true` for a complete scan of a clean tree — a warning that carried no
+ * information. The reasons come from the scan's own `partialReasons`, and an
+ * unscanned graph is graded by what it actually lost.
+ */
+function partialReasonsOf(graph) {
+  if (!graph) return ["no-graph"];
+  const reasons = [];
+  if (graph.truncated === true) reasons.push("truncated");
+  const scan = Array.isArray(graph.partialReasons) ? graph.partialReasons : null;
+  if (scan) {
+    for (const entry of scan) {
+      const reason = entry && typeof entry === "object" ? entry.reason : entry;
+      if (typeof reason === "string" && reason) reasons.push(reason);
+    }
+  } else if (graph.partial === true) {
+    reasons.push("partial-scan");
+  }
+  return reasons;
+}
+
+/**
  * One call: tokens → seeds → votes → ranked nodes and the strongest chain.
- * `partial` mirrors the graph's own honesty flag: a capped scan cannot promise
- * the best answer, only the best answer inside what it read.
+ * `partial` is `partialReasons.length > 0`: a capped scan cannot promise the best
+ * answer, only the best answer inside what it read.
  */
 function recall(graph, query, options) {
   const opts = options && typeof options === "object" ? options : {};
   const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0 ? Math.floor(Number(opts.limit)) : 10;
   const tokens = tokensOf(query);
   if (tokens.length === 0) {
-    return { query: String(query || ""), tokens, seeds: [], scores: [], path: [], partial: true };
+    return {
+      query: String(query || ""),
+      tokens,
+      seeds: [],
+      scores: [],
+      path: [],
+      partial: true,
+      partialReasons: ["no-tokens"],
+    };
   }
 
   const seeds = seedNodes(graph, tokens).slice(0, opts.maxSeeds || 8);
+  const partialReasons = partialReasonsOf(graph);
   if (seeds.length === 0) {
-    return { query: String(query || ""), tokens, seeds: [], scores: [], path: [], partial: true };
+    return {
+      query: String(query || ""),
+      tokens,
+      seeds: [],
+      scores: [],
+      path: [],
+      partial: true,
+      partialReasons: ["no-seeds", ...partialReasons],
+    };
   }
 
   const { ranked, adjacency } = vote(graph, seeds);
@@ -134,8 +191,9 @@ function recall(graph, query, options) {
     seeds: seeds.map((seed) => seed.id),
     scores: ranked.slice(0, limit),
     path: walk(ranked, adjacency, MAX_PATH),
-    partial: Boolean(graph && (graph.truncated || graph.analysisMode !== "exact")),
+    partial: partialReasons.length > 0,
+    partialReasons,
   };
 }
 
-module.exports = { EDGE_WEIGHT, tokensOf, seedNodes, vote, walk, recall };
+module.exports = { tokensOf, walk, vote, recall };

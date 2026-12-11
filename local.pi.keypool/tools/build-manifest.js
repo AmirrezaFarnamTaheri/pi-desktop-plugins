@@ -17,7 +17,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const sync = require("../lib/sync");
 const presets = require("../lib/presets");
-
+// The same durable writer every pool file uses: a manifest that is half written
+// when the process dies is a plugin that no longer loads.
+const durable = require("../lib/durable-file.cjs");
 const VERSION = "0.3.6";
 
 /**
@@ -31,7 +33,7 @@ const AGENT_TOOLS = [
   {
     name: "keypool_status",
     description:
-      "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; never returns key material.",
+      "Report the state of the configured API key pools: how many keys each provider holds, which are ready, benched or disabled, whether PI-Desktop holds a credential for the pool (connected), the remaining rate-limit budget the last probe saw, and when the next key recovers. Pass providerId to report one pool only. Read-only; each key appears as a short sha256 digest, so no prefix, suffix or length of any key is ever returned.",
     risk: "low",
     schema: {
       type: "object",
@@ -44,7 +46,7 @@ const AGENT_TOOLS = [
   {
     name: "keypool_manage",
     description:
-      "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy. Adding or revealing a key is deliberately impossible from a tool.",
+      "Change key pool state: enable or disable a key, clear a key's cooldown, or switch a provider's rotation strategy (round_robin, least_recently_used, least_used, weighted). Adding or revealing a key is deliberately not possible from a tool — the user enters keys in the Key Pool panel.",
     risk: "medium",
     schema: {
       type: "object",
@@ -75,7 +77,6 @@ function buildManifest(providers) {
     schemaVersion: 1,
     id: "local.pi.keypool",
     name: "Key Pool",
-    version: VERSION,
     version: VERSION,
     changelog: CHANGELOG,
     author: "local",
@@ -127,7 +128,11 @@ function buildManifest(providers) {
       "net.fetch",
       "net.anyHost",
     ],
-    net: { domains: [], anyHost: true },
+    // The hosts the catalogue actually names. `anyHost` stays true — a provider the
+    // operator adds in Settings after this manifest was written must still work —
+    // but an empty `domains` next to it declared nothing at all, so nothing about
+    // this plugin's outbound traffic was auditable from the manifest.
+    net: { domains: sync.providerDomains(providers), anyHost: true },
     engines: { piDesktop: ">=0.20.1" },
     activationEvents: ["onStartup", "onCommand:keypool.open"],
   };
@@ -176,7 +181,11 @@ function writeManifestIfChanged(pluginDir, providers) {
   const sameVersion = readManifestVersion(pluginDir) === VERSION;
   if (current && sameVersion && sameProviders(current, next)) return { changed: false, providers: next };
   const manifest = buildManifest(next);
-  fs.writeFileSync(path.join(pluginDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  // Atomic, like every other file this plugin writes. The manifest is published
+  // from a panel poll and from a five-second timer in each window, so a plain
+  // `writeFileSync` could be interrupted by a crash or read half-written by the
+  // host's file watcher — and a plugin whose manifest does not parse does not load.
+  durable.atomicWrite(path.join(pluginDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
   return { changed: true, providers: next };
 }
 
@@ -191,19 +200,17 @@ module.exports = {
 // CLI: node tools/build-manifest.js [pluginDir]
 if (require.main === module) {
   const pluginDir = process.argv[2] || path.join(__dirname, "..");
-  const run = async () => {
-    const dbPath = path.join(require("node:os").homedir(), ".pi-desktop", "pi.sqlite");
-    const { rows, error } = sync.readAppProviders(dbPath);
-    if (error) console.log("provider sync skipped:", error);
-    const entries = rows.map(sync.entryFromRow).filter(Boolean);
-    presets.setSynced(entries);
-    const result = writeManifestIfChanged(pluginDir);
+  try {
+    // Built from `lib/catalogue.json` alone. It used to open the developer's own
+    // ~/.pi-desktop/pi.sqlite and merge whatever providers happened to be
+    // configured on that machine into the shipped manifest, so a released plugin
+    // could declare an endpoint that only existed on the author's laptop.
+    const result = writeManifestIfChanged(pluginDir, presets.manifestProviders());
     console.log(
-      `catalogue: ${presets.PRESETS.length} providers (${entries.length} synced), manifest ${result.changed ? "rewritten" : "unchanged"}`,
+      `catalogue: ${presets.PRESETS.length} providers, manifest ${result.changed ? "rewritten" : "unchanged"}`,
     );
-  };
-  run().catch((error) => {
+  } catch (error) {
     console.error(error);
     process.exitCode = 1;
-  });
+  }
 }

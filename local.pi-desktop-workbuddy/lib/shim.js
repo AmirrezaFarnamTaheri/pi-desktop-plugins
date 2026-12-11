@@ -17,14 +17,26 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var shim_exports = {};
 __export(shim_exports, {
-  createWorkBuddyShim: () => createWorkBuddyShim
+  createWorkBuddyShim: () => createWorkBuddyShim,
+  ensureHostToken: () => ensureHostToken
 });
 module.exports = __toCommonJS(shim_exports);
 var import_node_crypto = require("node:crypto");
+var import_node_fs = require("node:fs");
 var import_node_http = require("node:http");
+var import_node_path = require("node:path");
 var import_node_stream = require("node:stream");
 var import_upstream = require("./upstream");
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024;
+/**
+ * How much of the token file one read takes.
+ *
+ * The credential is 32 random bytes as hex (64 characters) plus a trailing
+ * newline, so anything beyond this is not a token. A bounded read means a
+ * replaced file (a huge or wrong file) cannot make one request expensive, and
+ * reading on every request is affordable enough that no cache can go stale.
+ */
+const HOST_TOKEN_BYTES = 256;
 const LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]"]);
 const KIND_STATUS = {
   hard_credit: 402,
@@ -69,6 +81,34 @@ function writeJson(res, status, body) {
 function writeOpenAIError(res, status, kind, message) {
   writeJson(res, status, { error: { message, type: kind, code: kind } });
 }
+function writeUnauthorized(res) {
+  res.writeHead(401, { "Content-Length": "0" });
+  res.end();
+}
+/**
+ * 413 for a request body over `REQUEST_BODY_LIMIT`.
+ *
+ * The status is 413, not the 500 the generic catch used to produce: "your body
+ * is too large" is something the caller can act on, and it must not leak the
+ * internal error text. `Connection: close` lets the remaining upload be
+ * discarded without tearing the socket down before the answer arrives.
+ */
+function writeTooLarge(res) {
+  const payload = JSON.stringify({
+    error: {
+      message: `request body must not exceed ${REQUEST_BODY_LIMIT} bytes`,
+      type: "payload_too_large",
+      code: "payload_too_large"
+    }
+  });
+  res.writeHead(413, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(payload),
+    Connection: "close"
+  });
+  res.end(payload);
+}
+
 function isContextTooLong(body) {
   if (body.includes("context_length_exceeded")) return true;
   if (body.includes("input length too long")) return true;
@@ -76,41 +116,161 @@ function isContextTooLong(body) {
   if (/exceeds?\s+(the\s+)?(model\s+)?context\s+(window|limit)/iu.test(body)) return true;
   return false;
 }
+/**
+ * Buffer one request body, refusing anything over `REQUEST_BODY_LIMIT`.
+ *
+ * The connection is not torn down here: an oversized body is the caller's
+ * business (it answers 413), and destroying the socket first means the answer
+ * never arrives. The request is paused instead, so no more of an oversized body
+ * is read while the 413 is written.
+ */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
     req.on("data", (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > REQUEST_BODY_LIMIT) {
-        reject(new Error("request body too large"));
-        req.destroy();
+        const error = new Error("request body too large");
+        error.code = "ERR_BODY_TOO_LARGE";
+        fail(error);
+        req.pause();
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", fail);
   });
 }
+/**
+ * Read one chat body, answering 413 itself when the body is over the cap.
+ *
+ * The declared `Content-Length` is checked before a single byte is read, so an
+ * oversized upload is refused immediately instead of being buffered up to the
+ * limit first. Resolves `undefined` when the 413 was already sent.
+ */
+async function readChatBody(req, res) {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > REQUEST_BODY_LIMIT) {
+    writeTooLarge(res);
+    return void 0;
+  }
+  try {
+    return (await readBody(req)).toString("utf8");
+  } catch (error) {
+    if (error.code !== "ERR_BODY_TOO_LARGE") throw error;
+    writeTooLarge(res);
+    return void 0;
+  }
+}
+/**
+ * Read the token file, bounded to `HOST_TOKEN_BYTES`, and trim it.
+ *
+ * Returns '' for a missing, empty, unreadable or non-file path. That is the
+ * fail-closed answer: no value means `secretMatches` refuses everything.
+ */
+function readHostTokenFile(file) {
+  if (file === "") return "";
+  let fd;
+  try {
+    fd = (0, import_node_fs.openSync)(file, "r");
+    const buffer = Buffer.alloc(HOST_TOKEN_BYTES);
+    const read = (0, import_node_fs.readSync)(fd, buffer, 0, HOST_TOKEN_BYTES, 0);
+    return buffer.toString("utf8", 0, read).trim();
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        (0, import_node_fs.closeSync)(fd);
+      } catch {
+      }
+    }
+  }
+}
+/**
+ * Read the persistent host token, minting one ONLY when the file is absent.
+ *
+ * Called on EVERY authenticated request, not once per process: reading it at
+ * construction time meant a file that was empty, whitespace-only or
+ * half-written at that moment bricked the whole run (the shim cached "", which
+ * `secretMatches` refuses forever, while the panel re-read the file and
+ * reported the opposite). Reading per request also makes a rotation - and a
+ * file that only finished being written after the process started - take effect
+ * on the next request instead of the next run.
+ *
+ * An existing file whose content trims to '' is NOT re-minted here: rewriting it
+ * would silently replace a credential the operator may have blanked on purpose,
+ * and the value minted could never be the one the host already holds - so every
+ * request would still be refused, only now behind a file that looks healthy.
+ * This stays fail-closed instead; `hostTokenInfo` in main.js reports the file as
+ * unusable with the action that fixes it (delete it, then turn the plugin off
+ * and on: the next load mints a fresh one).
+ *
+ * Creation uses `wx`, so two processes racing at load converge on whichever file
+ * won - the loser reads and uses the winner's value rather than overwriting it.
+ * Any failure returns '' (no persistent token), which refuses callers.
+ */
+function ensureHostToken(file) {
+  if (file === void 0 || file === "") return "";
+  try {
+    (0, import_node_fs.mkdirSync)((0, import_node_path.dirname)(file), { recursive: true });
+    const existing = readHostTokenFile(file);
+    if (existing !== "") return existing;
+    // Present but unusable (empty, whitespace-only, a partial write, a
+    // directory, or unreadable): report it, never repair it behind the
+    // operator's back.
+    if ((0, import_node_fs.existsSync)(file)) return "";
+    const minted = (0, import_node_crypto.randomBytes)(32).toString("hex");
+    if (minted === "") return "";
+    try {
+      (0, import_node_fs.writeFileSync)(file, minted, { mode: 384, flag: "wx" });
+      return minted;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      return readHostTokenFile(file);
+    }
+  } catch {
+    return "";
+  }
+}
+
 function createWorkBuddyShim(options) {
   const { pool, client, catalog } = options;
   const region = options.region;
   const logger = options.logger;
   const maxAttempts = options.maxAttempts ?? 8;
-  const SHARED_SECRET = (0, import_node_crypto.randomBytes)(32).toString("base64url");
+  // There is exactly ONE accepted credential, and it is the token file. A
+  // per-run secret used to be accepted too, but nothing could ever present it
+  // (the host is told its key before this process exists), so it was removed -
+  // and with no usable file, nothing authenticates at all.
+  const currentHostToken = () => ensureHostToken(options.tokenPath);
+  function secretMatches(presented, expected) {
+    if (expected === "") return false;
+    const wanted = Buffer.from(expected);
+    if (presented.length !== wanted.length) return false;
+    return (0, import_node_crypto.timingSafeEqual)(presented, wanted);
+  }
   function bearerOk(req) {
     const header = req.headers.authorization;
-    if (typeof header !== "string") return true;
-    const trimmed = header.trim();
-    const match = /^Bearer\s+(.+)$/i.exec(trimmed);
+    if (typeof header !== "string") return false;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
     if (match === null) return false;
-    const value = match[1];
-    if (value === "pi-desktop-no-auth") return true;
-    const a = Buffer.from(value);
-    const b = Buffer.from(SHARED_SECRET);
-    if (a.length === b.length && (0, import_node_crypto.timingSafeEqual)(a, b)) return true;
-    return true;
+    const expected = currentHostToken();
+    if (expected === "") return false;
+    return secretMatches(Buffer.from(match[1]), expected);
   }
   const server = (0, import_node_http.createServer)((req, res) => {
     void handle(req, res);
@@ -141,13 +301,13 @@ function createWorkBuddyShim(options) {
         writeOpenAIError(res, 403, "origin_not_allowed", "Origin must be a loopback origin");
         return;
       }
-      if (!bearerOk(req)) {
-        writeOpenAIError(res, 401, "unauthorized", "missing or invalid Authorization bearer");
-        return;
-      }
       const url = req.url ?? "/";
       if (req.method === "GET" && (url === "/healthz" || url === "/healthz/")) {
-        writeJson(res, 200, { ok: true, pool: pool.status() });
+        writeJson(res, 200, { ok: true });
+        return;
+      }
+      if (!bearerOk(req)) {
+        writeUnauthorized(res);
         return;
       }
       if (req.method === "GET" && (url === "/v1/models" || url === "/v1/models/")) {
@@ -179,7 +339,8 @@ function createWorkBuddyShim(options) {
       writeOpenAIError(res, 415, "unsupported_media_type", "Content-Type must be application/json");
       return;
     }
-    const raw = (await readBody(req)).toString("utf8");
+    const raw = await readChatBody(req, res);
+    if (raw === void 0) return;
     const prepared = client.prepareChatBody(raw);
     const controller = new AbortController();
     req.on("close", () => controller.abort());
@@ -275,7 +436,8 @@ function createWorkBuddyShim(options) {
     ready,
     baseUrl,
     port,
-    token: () => SHARED_SECRET,
+    hostToken: () => currentHostToken(),
+    tokenPath: () => options.tokenPath ?? "",
     close: () => new Promise((resolve, reject) => {
       server.close(() => resolve());
       server.closeAllConnections();
@@ -285,5 +447,6 @@ function createWorkBuddyShim(options) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  createWorkBuddyShim
+  createWorkBuddyShim,
+  ensureHostToken
 });

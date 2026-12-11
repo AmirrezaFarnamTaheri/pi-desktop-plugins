@@ -50,6 +50,8 @@ const STRINGS = {
     peakDay: "Peak day",
     inRange: (days) => `last ${days} days`,
     allTime: "all history",
+    since: (date) => `since ${date}`,
+    partial: "partial history",
     noPeak: "—",
     /* heatmap */
     activity: "Activity",
@@ -82,13 +84,13 @@ const STRINGS = {
     trendTableCaption: "Daily token totals by model",
     /* sessions */
     topSessions: "Top sessions",
-    sessionsNote: "all history · 8-char id, full title never leaves this device",
+    sessionsNote: (coverage) => `${coverage} · 8-char id, full title never leaves this device`,
     sessionTurns: (count) => `${count} ${count === 1 ? "turn" : "turns"}`,
     lastActive: (label) => `active ${label}`,
     noTitle: "Untitled session",
     /* diagnostics + provenance */
-    diagnostics: (read, write, reasoning) =>
-      `Diagnostics, not in the totals: cache read ${read} · cache write ${write} · reasoning ${reasoning} (all history)`,
+    diagnostics: (read, write, reasoning, coverage) =>
+      `Diagnostics, not in the totals: cache read ${read} · cache write ${write} · reasoning ${reasoning} (${coverage})`,
     provenance: (turns, windows, time) =>
       `From PI-Desktop's official usage interface (pi.usage.listTurns): ${turns} turns across ${windows} windows · counts only, no message content · updated ${time}`,
     disclaimer: "This board aggregates PI-Desktop's native usage through the formal contract only. It never reads message text, keeps at most an 8-character session id prefix, and every number stays on this device.",
@@ -96,6 +98,8 @@ const STRINGS = {
     scanning: (windows, turns) => `Walking usage history… ${windows} window${windows === 1 ? "" : "s"}, ${turns} turns so far`,
     scanFailed: (message) => `Last walk failed: ${message}`,
     scanUnsupported: "This PI-Desktop build does not expose pi.usage.listTurns yet.",
+    scanTruncated: (message) => `Partial board — ${message}`,
+    droppedTurns: (count) => `${count} ${count === 1 ? "turn" : "turns"} without a usable timestamp left out`,
     loadingTitle: "Reading your native usage",
     loadingBody: "The plugin is walking your PI-Desktop usage history through the official interface.",
     emptyTitle: "Nothing counted yet",
@@ -130,6 +134,8 @@ const STRINGS = {
     peakDay: "峰值日",
     inRange: (days) => `最近 ${days} 天`,
     allTime: "全部历史",
+    since: (date) => `自 ${date}`,
+    partial: "部分历史",
     noPeak: "—",
     activity: "活跃度",
     activityNote: "最近 365 天 · Token > 0 即记为活跃",
@@ -158,18 +164,20 @@ const STRINGS = {
     trendAria: (days, total, peak, date) => `最近 ${days} 天每日 Token 趋势：累计 ${total} tokens，峰值 ${peak}（${date}）。`,
     trendTableCaption: "按模型统计的每日 Token 总计",
     topSessions: "高频会话",
-    sessionsNote: "全部历史 · 仅保留 8 位会话 ID，完整标题不会离开本机",
+    sessionsNote: (coverage) => `${coverage} · 仅保留 8 位会话 ID，完整标题不会离开本机`,
     sessionTurns: (count) => `${count} 轮`,
     lastActive: (label) => `活跃于 ${label}`,
     noTitle: "未命名会话",
-    diagnostics: (read, write, reasoning) =>
-      `诊断明细（不计入主统计）：缓存读取 ${read} · 缓存写入 ${write} · 推理 ${reasoning}（全部历史）`,
+    diagnostics: (read, write, reasoning, coverage) =>
+      `诊断明细（不计入主统计）：缓存读取 ${read} · 缓存写入 ${write} · 推理 ${reasoning}（${coverage}）`,
     provenance: (turns, windows, time) =>
       `来自 PI-Desktop 官方用量接口 (pi.usage.listTurns)：跨 ${windows} 个窗口共 ${turns} 轮 · 仅统计数量，不含消息正文 · 更新于 ${time}`,
     disclaimer: "本看板仅通过正式合约聚合 PI-Desktop 原生用量，从不读取消息正文，最多保留 8 位会话 ID 前缀，所有数据均保留在本地。",
     scanning: (windows, turns) => `正在扫描用量历史… 已扫描 ${windows} 个窗口，共 ${turns} 轮`,
     scanFailed: (message) => `上次扫描失败：${message}`,
     scanUnsupported: "当前 PI-Desktop 版本尚未暴露 pi.usage.listTurns 接口。",
+    scanTruncated: (message) => `部分看板 —— ${message}`,
+    droppedTurns: (count) => `${count} 轮缺少可用时间戳，已排除`,
     loadingTitle: "正在读取原生用量",
     loadingBody: "插件正在通过官方接口读取 PI-Desktop 用量历史。",
     emptyTitle: "暂无用量统计",
@@ -195,8 +203,11 @@ const state = {
   range: 30,
   status: "loading",
   lastCubeAt: 0,
+  /** Revision of the published cube the panel already holds. */
+  revision: null,
+  /** Which channel this panel talks to; see the data section below. */
+  channel: "stamp",
   pollTimer: null,
-
 };
 
 function defaultPrefs() {
@@ -383,6 +394,18 @@ function computeRangeView() {
   return { sinceDay, untilDay, daily, dailyByModel, totalTokens, turnCount, peak, models };
 }
 
+/**
+ * "all history" is only true when the walk really reached the end of the
+ * history. A window- or page-capped walk states where its coverage starts
+ * instead, so a partial board never claims more than it has.
+ */
+function coverageLabel() {
+  const scan = (state.cube && state.cube.scan) || {};
+  if (scan.complete !== false) return state.t.allTime;
+  if (!scan.coverageFrom) return state.t.partial;
+  return state.t.since(formatDay(scan.coverageFrom, { year: "numeric", month: "short", day: "numeric" }));
+}
+
 /* ------------------------------------------------------------------- render */
 
 function setStatusKind() {
@@ -488,7 +511,7 @@ function renderCards(view) {
 
   el("cardSessions").textContent = grouped(cube.cards.sessionCount);
   el("cardSessions").title = grouped(cube.cards.sessionCount);
-  el("cardSessionsNote").textContent = t.allTime;
+  el("cardSessionsNote").textContent = coverageLabel();
 
   if (view.peak.date) {
     el("cardPeak").textContent = compact(view.peak.tokens);
@@ -889,7 +912,7 @@ function renderSessions() {
   const host = el("sessionList");
   clear(host);
   const rows = state.cube.topSessions || [];
-  el("sessionsNote").textContent = t.sessionsNote;
+  el("sessionsNote").textContent = t.sessionsNote(coverageLabel());
   if (!rows.length) {
     host.appendChild(make("div", "empty-row", t.emptyTitle));
     return;
@@ -926,38 +949,60 @@ function renderSessions() {
 function renderDiag() {
   const t = state.t;
   const diag = state.cube.diagnostics || {};
-  el("diagLine").textContent = t.diagnostics(
+  const dropped = Number(state.cube.depth?.droppedTurns || 0);
+  const line = t.diagnostics(
     compact(diag.cacheReadTokens || 0),
     compact(diag.cacheWriteTokens || 0),
     compact(diag.reasoningTokens || 0),
+    coverageLabel(),
   );
+  el("diagLine").textContent = dropped > 0 ? `${line} · ${t.droppedTurns(dropped)}` : line;
 }
 
 function renderStatus() {
   const t = state.t;
   const line = el("statusLine");
   const scan = state.scanState;
-  if (!scan) {
+  // The cube carries its own account of the walk, and the two do not always
+  // arrive together: a "ready" scan state without the truncation flags, or a
+  // host that only published the cube, must never hide a partial board behind
+  // a plain ready line. Whichever side knows about the bound is believed.
+  const cubeScan = (state.cube && state.cube.scan) || null;
+  let truncation = null;
+  if (scan && (scan.truncated || scan.complete === false)) {
+    truncation = scan.message || (cubeScan && cubeScan.truncation) || t.partial;
+  } else if (cubeScan && (cubeScan.truncated || cubeScan.complete === false)) {
+    truncation = cubeScan.truncation || t.partial;
+  }
+  if (!scan && !truncation) {
     line.hidden = true;
     line.textContent = "";
     return;
   }
-  if (scan.status === "scanning") {
+  if (scan && scan.status === "scanning") {
     line.hidden = false;
     line.className = "statusline is-busy";
     line.textContent = t.scanning(Number(scan.windowsWalked || 0), Number(scan.turnsFound || 0));
     return;
   }
-  if (scan.status === "failed") {
+  if (scan && scan.status === "failed") {
     line.hidden = false;
     line.className = "statusline is-error";
     line.textContent = t.scanFailed(scan.message || "—");
     return;
   }
-  if (scan.status === "unsupported") {
+  if (scan && scan.status === "unsupported") {
     line.hidden = false;
     line.className = "statusline is-error";
     line.textContent = t.scanUnsupported;
+    return;
+  }
+  if (truncation) {
+    // A bounded walk is not a failure, but the user has to know the board is
+    // partial and why it is.
+    line.hidden = false;
+    line.className = "statusline is-warn";
+    line.textContent = t.scanTruncated(truncation);
     return;
   }
   line.hidden = true;
@@ -975,11 +1020,15 @@ function renderProvenance() {
     return;
   }
   const scan = cube.scan || {};
-  el("provenanceLine").textContent = t.provenance(
-    grouped(scan.turnsScanned ?? cube.cards.turnCount),
-    grouped(scan.windowsWalked ?? 1),
-    formatTime(cube.generatedAt),
-  );
+  // A partial walk says where its coverage starts instead of implying that
+  // everything the host ever recorded is on screen.
+  const coverage = scan.complete === false ? ` · ${coverageLabel()}` : "";
+  el("provenanceLine").textContent =
+    t.provenance(
+      grouped(scan.turnsScanned ?? cube.cards.turnCount),
+      grouped(scan.windowsWalked ?? 1),
+      formatTime(cube.generatedAt),
+    ) + coverage;
   el("disclaimerLine").textContent = t.disclaimer;
 }
 
@@ -1002,13 +1051,80 @@ function render() {
   renderDiag();
   renderProvenance();
 }
-
 /* -------------------------------------------------------------------- data */
 
-async function poll(force) {
-  let settings;
+/**
+ * Panel channels. `usage.stamp` is the plugin's own channel: a few hundred
+ * bytes of revision + scan state, which is what a 1.5 s poll can afford. The
+ * cube is fetched through `usage.cube` only when that revision moved, and
+ * `plugin.getSettings` — the whole settings blob, cube included — is the
+ * fallback for a host that does not route plugin channels at all.
+ */
+const STAMP_CHANNEL = "usage.stamp";
+const CUBE_CHANNEL = "usage.cube";
+const LEGACY_CHANNEL = "plugin.getSettings";
+
+/** Read the revision stamp; never carries the cube unless the host is legacy. */
+async function readStamp() {
+  if (state.channel === "stamp") {
+    try {
+      const res = await bridge.invoke(STAMP_CHANNEL);
+      if (res && res.ok !== false && "revision" in res) {
+        return { revision: res.revision ?? null, scanState: res.scanState || null, cube: undefined };
+      }
+      // The host answered, but not with a stamp: fall back for good.
+      state.channel = "settings";
+    } catch {
+      state.channel = "settings";
+    }
+  }
+  const settings = await bridge.invoke(LEGACY_CHANNEL);
+  const stamp = settings?.cubeStamp && typeof settings.cubeStamp === "object" ? settings.cubeStamp : null;
+  return {
+    // An older publication has no stamp; its generatedAt is the next best
+    // fingerprint, and it is still a value the panel can compare.
+    revision: stamp ? stamp.revision ?? null : settings?.usageCube?.generatedAt ?? null,
+    scanState: settings?.scanState || null,
+    cube: settings?.usageCube,
+  };
+}
+
+/** The cube on its own: only asked for when the revision moved. */
+async function readCube() {
+  if (state.channel !== "stamp") return undefined;
   try {
-    settings = await bridge.invoke("plugin.getSettings");
+    const res = await bridge.invoke(CUBE_CHANNEL);
+    if (res && res.ok !== false) return res.cube ?? null;
+    return null;
+  } catch {
+    state.channel = "settings";
+    return undefined;
+  }
+}
+
+/** Track the scan state; true when it actually changed. */
+function applyScanState(scan) {
+  const next = scan || null;
+  if (JSON.stringify(next) === JSON.stringify(state.scanState)) return false;
+  state.scanState = next;
+  return true;
+}
+
+/**
+ * Repaint after a poll. A scan-state change touches one line of the page, so
+ * it must not rebuild the ~2 900 chart nodes; only a new cube (or an explicit
+ * refresh) does a full render.
+ */
+function renderAfterPoll(scanChanged) {
+  if (!scanChanged) return;
+  renderStatus();
+  renderState(setStatusKind());
+}
+
+async function poll(force) {
+  let stamp;
+  try {
+    stamp = await readStamp();
   } catch {
     state.status = "error";
     render();
@@ -1016,29 +1132,39 @@ async function poll(force) {
   }
   state.status = "ok";
 
-  // Only repaint when something actually changed: the charts are hundreds of
-  // SVG nodes, so re-rendering on an unchanged settings read would churn the
-  // DOM fifteen hundred times a minute for no visible reason.
-  let dirty = Boolean(force);
+  const scanChanged = applyScanState(stamp.scanState);
 
-  const scan = settings?.scanState || null;
-  if (JSON.stringify(scan) !== JSON.stringify(state.scanState)) {
-    state.scanState = scan;
-    dirty = true;
+  if (stamp.revision !== state.revision) {
+    let cube = stamp.cube;
+    if (cube === undefined) {
+      try {
+        cube = await readCube();
+      } catch {
+        state.status = "error";
+        render();
+        return;
+      }
+    }
+    if (cube === undefined) return renderAfterPoll(scanChanged);
+
+    state.revision = stamp.revision;
+    if (A.isCube(cube)) {
+      state.cube = cube;
+      state.lastCubeAt = cube.generatedAt || 0;
+    } else {
+      // The publication went away (or is unreadable): back to the state box.
+      state.cube = null;
+      state.lastCubeAt = 0;
+    }
+    render();
+    return;
   }
 
-  const cube = settings?.usageCube;
-  if (A.isCube(cube) && cube.generatedAt !== state.lastCubeAt) {
-    state.lastCubeAt = cube.generatedAt;
-    state.cube = cube;
-    dirty = true;
-  } else if (!A.isCube(cube) && state.cube) {
-    state.cube = null;
-    state.lastCubeAt = 0;
-    dirty = true;
+  if (Boolean(force) && !scanChanged) {
+    render();
+    return;
   }
-
-  if (dirty) render();
+  renderAfterPoll(scanChanged);
 }
 
 function startPolling() {

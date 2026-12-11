@@ -75,7 +75,7 @@ async function settle(root) {
   await plugin.onUnload();
   delete globalThis.pi;
   tools.clear();
-  if (root) fs.rmSync(root, { recursive: true, force: true });
+  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 
 function chunkCountOfFile(root, relative) {
@@ -386,7 +386,7 @@ test("refuses a workspace symlink or junction to an external directory", async (
     assert.equal(result.text, undefined);
   } finally {
     await settle(root);
-    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

@@ -19,6 +19,7 @@ process.env.PI_KEYPOOL_DISABLE_SYNC = "1";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -83,19 +84,20 @@ test("a 429 without a credit word stays a short rate-limit bench", () => {
 
 /* -------------------------------------------------------------------- masking */
 
-test("a short key is masked completely instead of exposing most of itself", () => {
-  // 9 characters: a 3-character prefix and a 4-character suffix would overlap and
-  // leave 7 of the 9 characters on screen.
+test("a status row carries a digest of the key, never a slice of it", () => {
+  // The shipped mask kept three leading and four trailing characters, so every
+  // `keypool_status` row and every panel payload disclosed seven characters of
+  // every key (`KPL********0001`) while the tool description promised otherwise.
   const masked = pool.maskSecret("abcdefghi");
-  assert.equal(masked, "*".repeat(15));
+  assert.match(masked, /^sha256:[0-9a-f]{6}$/);
   assert.ok(!masked.includes("abc"));
   assert.ok(!masked.includes("ghi"));
 
-  // An 8-character key (the minimum accepted) reveals nothing either.
-  assert.equal(pool.maskSecret("abcdefgh"), "*".repeat(15));
-
-  // A long key still shows its ends, which is what makes a row recognisable.
-  assert.equal(pool.maskSecret("sk-live-abcdefghijklmnop"), `sk-${"*".repeat(8)}mnop`);
+  // A long key is treated exactly like a short one: no prefix, no suffix, and the
+  // length is not derivable from the mask either.
+  const long = pool.maskSecret("sk-live-abcdefghijklmnop");
+  assert.match(long, /^sha256:[0-9a-f]{6}$/);
+  assert.equal(long.length, masked.length, "the mask has one fixed width");
   assert.equal(pool.maskSecret(""), "");
 });
 
@@ -301,4 +303,44 @@ test("partial migration drains transferred keys and never replays their stale re
     remaining = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
     assert.deepEqual(remaining.keys.map(k => k.secret), ["fixture-migrate-second"]);
   } finally { presets.setSynced([]); }
+});
+
+test("no part of a key appears in a status row, a tool result or an overview payload", async () => {
+  // A random tail, so a long run of one of these characters appearing anywhere in
+  // the serialized output cannot be a coincidence of formatting. (A short window
+  // would be: the payload is full of hex from the digests themselves.)
+  const sentinels = [
+    `kpSENTINEL${crypto.randomBytes(12).toString("hex")}`,
+    `kpSECOND${crypto.randomBytes(12).toString("hex")}`,
+  ];
+  for (const secret of sentinels) {
+    const result = await plugin.onPanelInvoke("keypool.addKey", { providerId: "deepseek", secret });
+    assert.equal(result.ok, true, "the sentinel key was stored");
+  }
+
+  const status = await tools.get("keypool_status").execute({ providerId: "deepseek" });
+  const overview = await plugin.onPanelInvoke("keypool.overview", {});
+  const serialized = JSON.stringify(status) + JSON.stringify(overview);
+
+  for (const secret of sentinels) {
+    assert.ok(!serialized.includes(secret), "the whole key never appears");
+    for (let index = 0; index + 10 <= secret.length; index += 1) {
+      const run = secret.slice(index, index + 10);
+      assert.ok(!serialized.includes(run), `a tool or panel payload disclosed ${run} of a key`);
+    }
+    // The exact shape the old mask produced — three leading and four trailing
+    // characters around a star run. Eight stars occur nowhere else, so this is the
+    // precise signature of a key disclosed by the mask itself.
+    assert.ok(!serialized.includes(`${secret.slice(0, 3)}${"*".repeat(8)}`), "no prefix around a star run");
+    assert.ok(!serialized.includes(`${"*".repeat(8)}${secret.slice(-4)}`), "no suffix after a star run");
+  }
+
+  // What a row does carry: a fixed-width digest, and the key's own id and label.
+  const rows = status.providers[0].rows;
+  assert.equal(rows.length, sentinels.length);
+  for (const row of rows) {
+    assert.match(row.masked, /^sha256:[0-9a-f]{6}$/);
+    assert.match(row.id, /^k\d+$/);
+    assert.ok(!row.masked.includes("*"), "a digest is not a star run of a known width");
+  }
 });

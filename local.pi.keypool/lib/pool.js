@@ -5,7 +5,8 @@
  *
  * Everything in this file is a pure function over a plain JSON object: no
  * clock, no network, no filesystem. `now` is always injected so the rules can
- * be tested against fixed timestamps instead of the wall clock.
+ * be tested against fixed timestamps instead of the wall clock. The one import
+ * is `node:crypto`, used to hash a secret into its display identity.
  *
  * A pool holds the keys for one upstream provider and the bookkeeping needed to
  * pick the next one:
@@ -23,6 +24,7 @@
  *   }
  */
 
+const crypto = require("node:crypto");
 const STRATEGIES = ["round_robin", "least_recently_used", "least_used", "weighted"];
 
 const MAX_KEYS_PER_PROVIDER = 50;
@@ -46,6 +48,22 @@ const BASE_COOLDOWN_MS = {
 };
 
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
+
+/**
+ * The longest cooldown a *server-supplied* window may impose.
+ *
+ * `MAX_COOLDOWN_MS` is this plugin's own guess about how long a failure should bench a
+ * key, and a provider that answers "retry in ten hours" knows better than the guess
+ * does: truncating the header at six hours handed the same throttled key back to the
+ * host long before the provider would serve it. The header is therefore honoured as
+ * given up to this safety ceiling. Beyond a week it is not a window an operator can
+ * plan around — a year, or a millisecond timestamp that overflowed into a huge number
+ * — so the documented six-hour maximum applies instead of an unusable value.
+ */
+const MAX_ADVERTISED_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
+
+/** The largest timestamp an ECMAScript `Date` can represent (ECMA-262 20.4.1.1). */
+const MAX_DATE_MS = 8.64e15;
 
 /**
  * How often a key that has never been probed, or whose probe is older than
@@ -80,18 +98,25 @@ function emptyPool(providerId) {
 }
 
 /**
- * Redact a secret for display. Never returns the raw value, and the star run is
- * a fixed width so the mask cannot be used to narrow a guess either.
+ * The display identity of one secret. Not one character of the secret appears in
+ * the result.
+ *
+ * This used to keep three leading and four trailing characters (`sk-********mnop`),
+ * which meant every status row, every panel payload and every agent tool result
+ * carried seven characters of every key — and a mask that still discloses is not a
+ * mask. A digest is the only form that is both useful and non-disclosing: it is
+ * stable (a row keeps its identity across polls, and two keys of a pool never look
+ * alike) and it cannot be reversed, because sha256 is preimage-resistant and the
+ * first six hex characters — 24 bits — are all that ever leaves this function.
+ *
+ * The prefix says what the value is, so a row reading `sha256:1a2b3c` is not
+ * mistaken for a key or for a star run of a known width.
  */
 function maskSecret(secret) {
-  const value = String(secret || "");
+  const value = String(secret ?? "");
   if (!value) return "";
-  // A prefix and a suffix only make sense when a middle is left to hide. Under 16
-  // characters the two slices overlap, so a 9-character key would show 7 of its 9
-  // characters under a mask that claims to hide the middle. Short keys are masked
-  // whole, at the same fixed width.
-  if (value.length < 16) return "*".repeat(15);
-  return `${value.slice(0, 3)}${"*".repeat(8)}${value.slice(-4)}`;
+  const digest = crypto.createHash("sha256").update(value, "utf8").digest("hex");
+  return `sha256:${digest.slice(0, 6)}`;
 }
 
 function emptyQuota() {
@@ -397,6 +422,22 @@ function isCoolingDown(key, now) {
 function isEligible(key, now) {
   return key.enabled && !isCoolingDown(key, now) && !quotaExhausted(key, now);
 }
+/**
+ * When a benched key can serve again, as one timestamp.
+ *
+ * A key is benched while *either* gate holds — a cooldown, or a quota reset in the
+ * future — so it recovers when the later of the two has passed. The degraded pick
+ * in `selectKey` and the "next recovery" in `recoveryOutlook` both need this, and
+ * they used to disagree: the pick sorted on `cooldownUntil` alone, so a key cooling
+ * for a minute while out of budget until tomorrow was presented as the soonest to
+ * recover, and the refusal that quoted the outlook named a different deadline than
+ * the key on the card.
+ */
+function recoveryDeadline(key, now) {
+  const cooling = isCoolingDown(key, now) ? Number(key.cooldownUntil) || 0 : 0;
+  const overBudget = quotaExhausted(key, now) ? Number(key.quota.resetAt) || 0 : 0;
+  return Math.max(cooling, overBudget);
+}
 
 /* ---------------------------------------------------------------- selection */
 
@@ -408,14 +449,49 @@ function scoreLeastUsed(key) {
   return key.assignedCount;
 }
 
+/**
+ * Key ids are `<prefix><number>`, so they must compare as numbers.
+ *
+ * A plain string compare put `k1, k10, k11, …` in front of `k2`, which made a
+ * 50-key pool look like it was cycling in scrambled order even though every key
+ * still got its turn. Same-numbered ids from different prefixes keep a stable
+ * string order, and an id without a numeric suffix still compares as text.
+ */
+function compareKeyIds(left, right) {
+  const a = /^([a-zA-Z]*)(\d+)$/.exec(String(left ?? ""));
+  const b = /^([a-zA-Z]*)(\d+)$/.exec(String(right ?? ""));
+  if (a && b) {
+    if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+    const leftNumber = Number(a[2]);
+    const rightNumber = Number(b[2]);
+    if (leftNumber !== rightNumber) return leftNumber < rightNumber ? -1 : 1;
+    return 0;
+  }
+  const leftText = String(left ?? "");
+  const rightText = String(right ?? "");
+  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
+}
+
 function pickRoundRobin(pool, candidates) {
   const ordered = [...candidates].sort(
-    (left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id),
+    (left, right) => left.createdAt - right.createdAt || compareKeyIds(left.id, right.id),
   );
   if (!pool.cursor) return ordered[0];
   const index = ordered.findIndex((key) => key.id === pool.cursor);
-  if (index === -1) return ordered[0];
-  return ordered[(index + 1) % ordered.length];
+  if (index !== -1) return ordered[(index + 1) % ordered.length];
+  // The cursor exists but is not eligible (benched, out of budget, disabled or
+  // removed). Resuming at `ordered[0]` restarted the rotation from the top every
+  // time a key in the middle was benched, so the first keys were served again and
+  // again while the later ones waited. Resume after the cursor's place in the full
+  // rotation instead, and wrap only when nothing sorts after it.
+  const rotation = [...pool.keys].sort(
+    (left, right) => left.createdAt - right.createdAt || compareKeyIds(left.id, right.id),
+  );
+  const cursorIndex = rotation.findIndex((key) => key.id === pool.cursor);
+  if (cursorIndex === -1) return ordered[0];
+  const eligibleIds = new Set(ordered.map((key) => key.id));
+  const next = rotation.slice(cursorIndex + 1).find((key) => eligibleIds.has(key.id));
+  return next || ordered[0];
 }
 
 function pickLowestScore(candidates, score) {
@@ -466,8 +542,11 @@ function selectKey(pool, now, options) {
 
   const eligible = enabled.filter((key) => isEligible(key, at));
   if (eligible.length === 0) {
+    // Same deadline as `recoveryOutlook`: when every gate counts, a key that is
+    // merely cooling is not "the soonest to recover" while another is out of
+    // budget until tomorrow.
     const soonest = [...enabled].sort(
-      (left, right) => left.cooldownUntil - right.cooldownUntil || left.id.localeCompare(right.id),
+      (left, right) => recoveryDeadline(left, at) - recoveryDeadline(right, at) || left.id.localeCompare(right.id),
     )[0];
     return { key: soonest, degraded: true, reason: "all_benched" };
   }
@@ -532,7 +611,6 @@ function noteResult(pool, keyId, result, now) {
   const status = Number(source.status);
   const ok = source.ok === true;
 
-  key.lastUsedAt = key.lastUsedAt || null;
   key.lastOutcome = {
     at,
     ok,
@@ -555,11 +633,19 @@ function noteResult(pool, keyId, result, now) {
   const base = BASE_COOLDOWN_MS[kind] || BASE_COOLDOWN_MS.unknown;
   const hinted = Number(source.retryAfterMs);
   key.backoffLevel = Math.min(8, key.backoffLevel + 1);
-  // The advertised retry window wins over the local guess, but the exponential
-  // floor still applies so a server that keeps saying "retry in 1s" cannot
-  // pin the pool into a hot retry loop.
+  // The advertised retry window wins over the local guess — including when it is
+  // longer than the six-hour backoff ceiling, which is this plugin's guess and not
+  // the provider's — but the floor still applies, so a server that keeps saying
+  // "retry in 1s" cannot pin the pool into a hot retry loop. Only a header beyond
+  // the safety ceiling (see `MAX_ADVERTISED_COOLDOWN_MS`) is treated as unusable
+  // input and falls back to the documented maximum.
   const backoff = base * 2 ** (key.backoffLevel - 1);
-  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), Number.isFinite(hinted) && hinted > 0 ? hinted : 0);
+  const advertised = !Number.isFinite(hinted) || hinted <= 0
+    ? 0
+    : hinted > MAX_ADVERTISED_COOLDOWN_MS
+      ? MAX_COOLDOWN_MS
+      : Math.max(hinted, 1_000);
+  const penalty = Math.max(clamp(backoff, 1_000, MAX_COOLDOWN_MS), advertised);
   key.cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, at + penalty);
   if (kind === "auth") {
     // An auth failure will not heal by waiting a few seconds: hold it until an
@@ -592,8 +678,9 @@ function keyHealth(key, state, now) {
 }
 
 /**
- * The read model for the panel and the agent tool. Secrets are always masked;
- * nothing here can leak a raw key.
+ * The read model for the panel and the agent tool. `masked` is a digest of the
+ * secret (see `maskSecret`), never a slice of it, so nothing here can leak key
+ * material — not even a prefix or a suffix.
  */
 function poolView(pool, now) {
   const at = nowOr(now);
@@ -654,6 +741,60 @@ function poolView(pool, now) {
   };
 }
 
+/**
+ * A timestamp an operator can act on, or null when the header was not a time.
+ *
+ * A provider reset header is not trusted input. `1e20` is finite and positive, so
+ * `normalizeQuota` keeps it, and `new Date(1e20).toISOString()` throws a RangeError —
+ * which turned a quota refusal into a crash inside the credential hook. A value
+ * outside the range a `Date` can represent is a header this plugin cannot use, so it
+ * is reported as unusable instead of formatted.
+ */
+function formatTimestamp(value) {
+  const stamp = Number(value);
+  if (!Number.isFinite(stamp) || stamp <= 0 || stamp > MAX_DATE_MS) return null;
+  return new Date(stamp).toISOString();
+}
+
+/**
+ * What the pool can promise about recovery, across every enabled key.
+ *
+ * `selectKey` hands back one degraded key — for a pool whose keys are all benched
+ * that is the key with the shortest distance to its own deadline, which says nothing
+ * about the rest. A refusal that quoted only that key claimed "every enabled key is
+ * out of request budget" while another key still had budget and recovered within
+ * minutes. So the counts and the deadline are computed over the whole enabled set: a
+ * key is benched while either gate holds, and it only becomes usable when both have
+ * cleared, which makes its recovery the later of the two.
+ *
+ * @returns {{enabled: number, exhausted: number, cooling: number, allExhausted: boolean, nextAt: number|null}}
+ */
+function recoveryOutlook(pool, now) {
+  const at = nowOr(now);
+  const enabled = pool.keys.filter((key) => key.enabled);
+  let exhausted = 0;
+  let cooling = 0;
+  let nextAt = null;
+  for (const key of enabled) {
+    const overBudget = quotaExhausted(key, at);
+    const benched = isCoolingDown(key, at);
+    if (!overBudget && !benched) continue;
+    if (overBudget) exhausted += 1;
+    if (benched) cooling += 1;
+    // The same function the degraded pick sorts on, so the deadline the refusal
+    // quotes is the deadline that key was chosen by.
+    const candidate = recoveryDeadline(key, at);
+    if (candidate > at) nextAt = nextAt === null ? candidate : Math.min(nextAt, candidate);
+  }
+  return {
+    enabled: enabled.length,
+    exhausted,
+    cooling,
+    allExhausted: enabled.length > 0 && exhausted === enabled.length,
+    nextAt,
+  };
+}
+
 function isStrategy(value) {
   return STRATEGIES.includes(value);
 }
@@ -675,6 +816,7 @@ module.exports = {
   normalizePool,
   normalizeKey,
   normalizeQuota,
+  recoveryDeadline,
   addKey,
   adoptKey,
   parseKeyBatch,
@@ -683,6 +825,7 @@ module.exports = {
   removeKey,
   findKey,
   maskSecret,
+  compareKeyIds,
   isEligible,
   isCoolingDown,
   quotaExhausted,
@@ -692,6 +835,9 @@ module.exports = {
   classifyStatus,
   keyHealth,
   poolView,
+  recoveryOutlook,
+  formatTimestamp,
+  MAX_DATE_MS,
   isStrategy,
   clamp,
 };

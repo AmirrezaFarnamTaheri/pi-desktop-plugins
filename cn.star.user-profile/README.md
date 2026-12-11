@@ -62,9 +62,9 @@ score = salience · exp(−λ · ageDays)
 
 **没有任何东西会自动被删除。** 这两个函数只回答「谁该先走」，删不删、合并成什么，由调用方决定。
 
-`admission.evaluate` 只在「超预算」这一种结果上附加 `candidates`（最多 5 条，各带 `id`、`score`、一句 `reason`）和 `suggestion`（点名第一条）；没有可淘汰的条目时直接说没有，不编造候选。其它判定（太短、`NO_INGEST`、重复、近似重复、通过）一字未变；`evaluate` 一共只多了下面那一节讲的「并入近似重复簇」。
+`admission.evictionAdvice` 回答「先撤哪条」：最多 5 条候选（各带 `id`、`score`、一句 `reason`）加一句 `suggestion`（点名第一条）；没有可淘汰的条目时直说没有，不编造候选。它是**唯一**的容量口径——上限由 store 自己对序列化后的文本计算，`applyAction` 的超限拒绝调用它；`admission.evaluate` 只判内容（太短、`NO_INGEST`、重复、近似重复、通过），那套按字符估算的第二份预算分支已删除。`evaluate` 在这些判定之外只多了下面那一节讲的「并入近似重复簇」。
 
-注意：`USER.md` / `MEMORY.md` 目前不存**每条**的时间戳，所以插件自己的写入路径传的仍是纯字符串——此时诚实的答案是「暂时没有可淘汰的」。保留元数据的调用方（条目传 `{ id, text, createdAt, accessCount, … }`，或把 `options.now` 固定成某个时间）才能拿到有意义的顺序。
+注意：`USER.md` / `MEMORY.md` 本身只有文本，但插件自己的写入路径会把每条记录的 `id`、`createdAt`、`updatedAt`、`supersedes` 写进同目录的 `USER.md.meta.json` / `MEMORY.md.meta.json`（见下面「Governed memory」一节），所以超限拒绝拿到的候选是真的带时间戳的记录，不是猜的。手改 markdown 之后元数据失效（`metadataStatus: "stale"`），此时按「暂时没有可淘汰的」回答，而不是编一个顺序。
 
 ## 近似重复聚类（adaptive eps）
 

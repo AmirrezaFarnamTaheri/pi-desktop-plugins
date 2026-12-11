@@ -62,7 +62,9 @@ The graph no longer holds imports only. A markdown file is a node with `docs: tr
 
 A reference resolves only against files the graph already holds: an exact project-relative path, a two-segment tail (`net/retry.rs` → `src/net/retry.rs`), or a bare filename that exactly one file bears. A bare filename two files share is refused rather than guessed. A `:12`, `:12-18`, `#L12` or `#L12-L18` suffix is stripped before resolution and recorded as the edge's `line`/`endLine`.
 
-Nothing is dropped in silence: `counters` carries `references`, `resolved`, `unresolved`, `ambiguous`, `selfCitations`, `fenced`, `longLines` (a line over 8 KiB is generated, not prose) and the per-kind counts. `main.js` aggregates them onto `graph.citations` and the panel payload.
+A link destination is one path, not somewhere to look for one: only nothing, a `:12`/`#L12` span, a `#heading` fragment or a `?query` may follow it. `[t](<src/a.ts+backup.ts>)` names two files in one destination, so the whole destination is resolved — and counted unresolved — instead of citing the `src/a.ts` that happens to exist while `+backup.ts` disappears without a word.
+
+Nothing is dropped in silence: `counters` carries `references`, `resolved`, `unresolved`, `ambiguous`, `selfCitations`, `fenced`, `longLines` (a line over 8 KiB is generated, not prose), the per-kind counts, and `angleBracketed` (link destinations written as `[t](<../a.ts>)`, whose one wrapping `<`/`>` pair is stripped before resolution and counted as stripped). `main.js` aggregates them onto `graph.citations` and the panel payload.
 
 Those documentation edges are deliberately **excluded** from `cycles`, `godNodes`, `communities`, `levels`, `impact` and `confidenceSummary` (see the note in `shared/analysis.cjs`): a README that cites twenty files is not an architectural hub, two documents citing each other are not a cycle, and "what breaks if I change this" is an import question. The evidence still rides on the graph for a caller that asks about documentation explicitly.
 
@@ -74,3 +76,11 @@ entry, file and input-byte limits, strict UTF-8 checks and protected-source
 exclusions. The partial flag and scanDiagnostics report omissions. Static graph
 and symbol extraction remains heuristic; these checks are not a filesystem
 sandbox or an atomic snapshot against concurrent workspace changes.
+
+The `context_pack` reader opens with `O_NOFOLLOW`, as the scanner does, so a
+symlink swapped in after the canonical-path check is refused rather than
+followed. A `budgetChars` below 1 is refused instead of silently becoming the
+default, and `graph.impact` reports the depth/node caps it actually applied
+(`caps`, where `null` means unlimited). The panel's working-tree read runs on
+the async Git transport, overlapping the scan instead of blocking behind two
+`execFileSync` spawns, and is reused for 1.5 s between polls.

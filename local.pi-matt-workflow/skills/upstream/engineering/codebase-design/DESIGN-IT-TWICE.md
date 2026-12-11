@@ -1,3 +1,8 @@
+---
+name: design-it-twice
+description: Use when the user wants alternative interfaces for a chosen deepening candidate, produced by parallel design sub-agents and then compared.
+---
+
 # Design It Twice
 
 When the user wants to explore alternative interfaces for a chosen deepening candidate, use this parallel sub-agent pattern. Based on "Design It Twice" (Ousterhout): your first idea is unlikely to be the best.

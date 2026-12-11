@@ -18,7 +18,7 @@ const MAIN = path.join(ROOT, "main.js");
 const INTERNALS = ["GATEWAY", "OPS",
   "parseCatalog", "inferProfile", "profileOf", "familyOf", "routeTask", "normalizeRequirements", "routingContext",
   "parseReport", "wordCount", "slug", "gate", "revalidate", "policyEffects", "policyVersion", "ticketStage", "waitsForPerson",
-  "installPersonas", "removePersonas", "TOOLS", "TASK_TYPES", "AGENTS", "MARKER", "STATE_FILE", "DEFAULT_RULES",
+  "installPersonas", "removePersonas", "withState", "TOOLS", "TASK_TYPES", "AGENTS", "MARKER", "STATE_FILE", "DEFAULT_RULES",
 ];
 
 /** Compile a fresh copy of main.js bound to `pi`. Returns `{ ...exports, __t }`. */
@@ -53,13 +53,33 @@ function sandbox() {
 }
 
 /**
- * A fake `pi`: pi.fs over `dirs.workspace` (paths are root-relative and may not escape it),
- * settings in memory, getDataPath → `dirs.data`, and spies on registered tools.
+ * The segments the real host refuses in every fs path: credentials and repository internals are never
+ * readable by a plugin, whatever the workspace holds.
+ */
+const DENIED_SEGMENTS = [".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+
+/** A refusal that carries a `code`, like the host's, so callers that branch on `code` are exercised too. */
+function hostError(code, message) {
+  return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+
+/**
+ * A fake `pi`: pi.fs over `dirs.workspace` (paths are root-relative, may not escape it, and reach no
+ * denied segment), settings in memory, getDataPath → `dirs.data`, and spies on registered tools.
+ * `pi.denied` lists every refused path, so a test can prove the plugin never even asks for one.
  */
 function fakePi(dirs, { settings = {}, models = [] } = {}) {
+  const denied = [];
   const abs = (p) => {
     const full = path.resolve(dirs.workspace, p);
-    if (path.relative(dirs.workspace, full).startsWith("..")) throw new Error(`outside the workspace: ${p}`);
+    const rel = path.relative(dirs.workspace, full);
+    if (!rel) return full;
+    if (rel.startsWith("..") || path.isAbsolute(rel)) throw hostError("PERMISSION_DENIED", `outside the workspace: ${p}`);
+    const segment = rel.split(/[\\/]+/).find((s) => DENIED_SEGMENTS.includes(s));
+    if (segment) {
+      denied.push({ path: p, segment });
+      throw hostError("PERMISSION_DENIED", `${p} reaches ${segment}; credentials and repository internals are never readable by plugins`);
+    }
     return full;
   };
   const writes = [];
@@ -69,24 +89,35 @@ function fakePi(dirs, { settings = {}, models = [] } = {}) {
   // checks (acceptance tests and proofs) are off unless a test turns them on: most tests are about other things
   const store = { proofRounds: 0, ...settings };
   const pi = {
-    writes, removes, tools, unregistered, store, modelList: models,
+    writes, removes, denied, tools, unregistered, store, modelList: models,
     fs: {
-      readText: async (p) => fs.readFileSync(abs(p), "utf8"),
-      writeText: async (p, content) => {
-        writes.push(p);
-        fs.mkdirSync(path.dirname(abs(p)), { recursive: true });
-        fs.writeFileSync(abs(p), content);
+      readText: async (p) => {
+        const full = abs(p);
+        try { return fs.readFileSync(full, "utf8"); }
+        catch (e) { throw e.code === "ENOENT" ? hostError("NOT_FOUND", `path not found: ${p}`) : e; }
       },
-      list: async (p) => fs.readdirSync(abs(p), { withFileTypes: true }).map((e) => ({
-        name: e.name,
-        path: path.posix.join(p, e.name),
-        isDirectory: e.isDirectory(),
-      })),
+      writeText: async (p, content) => {
+        const full = abs(p);
+        writes.push(p);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      },
+      list: async (p) => {
+        const full = abs(p);
+        let entries;
+        try { entries = fs.readdirSync(full, { withFileTypes: true }); }
+        catch (e) { throw e.code === "ENOENT" ? hostError("NOT_FOUND", `path not found: ${p}`) : e; }
+        return entries.map((e) => ({
+          name: e.name,
+          path: path.posix.join(p, e.name),
+          isDirectory: e.isDirectory(),
+        }));
+      },
       // the host trashes one path at a time and refuses a non-empty directory
       remove: async (p) => {
         const full = abs(p);
-        if (!fs.existsSync(full)) throw new Error(`NOT_FOUND: path not found: ${p}`);
-        if (fs.statSync(full).isDirectory() && fs.readdirSync(full).length) throw new Error("refusing to remove a non-empty directory");
+        if (!fs.existsSync(full)) throw hostError("NOT_FOUND", `path not found: ${p}`);
+        if (fs.statSync(full).isDirectory() && fs.readdirSync(full).length) throw hostError("NOT_EMPTY", `refusing to remove a non-empty directory: ${p}`);
         removes.push(p);
         if (fs.statSync(full).isDirectory()) fs.rmdirSync(full);
         else fs.rmSync(full, { force: false });

@@ -9,7 +9,7 @@
 | | 上游（pi CLI 包） | 本插件（piplug） |
 | --- | --- | --- |
 | 服务端 | 独立 HTTP 服务，`127.0.0.1:8787`（Vite + API） | 无服务，投影在插件进程内完成 |
-| 数据来源 | 直接解析 `~/.pi/agent/sessions/*.jsonl` | 宿主会话 API + 会话 JSONL 双读 |
+| 数据来源 | 直接解析 `~/.pi/agent/sessions/*.jsonl` | 宿主会话 API + 会话日志（workbench 内存日志 / 原生 JSONL）双读 |
 | 打开方式 | `/trajectory` 斜杠命令开浏览器 | 右侧工作面板页签 / 侧边栏页签 / `trajectory.openView` 命令 |
 | UI | 浏览器全宽页面（React + Vite） | 同一份 HTML，停靠与侧边栏页签共用（原生 DOM，无构建步骤） |
 
@@ -18,9 +18,9 @@
 两条路并用，互相补足：
 
 1. **宿主 API**（`pi.session.list/get/listMessages`、`pi.usage.listTurns`）——权威的消息序列、归属关系与逐轮 token 计数。
-2. **会话 JSONL**（`lib/jsonl.js`，只读）——宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`。
+2. **会话日志**（宿主 API 不投影的字段：逐条消息的 `meta.usage`、`meta.responseDurationMs`、`meta.modelId/providerId`、工具块的 `durationMs`/`args`/`result`、`type: "compaction"` 压缩记录、`meta.modelSystem`（prompt 解剖，含 `sections` 分段）、`meta.error`、`meta.agentName`）。日志有两种形态，按运行时选：workbench 宿主把它放在内存里（`pi.session.getLog` / `.getLogStamp`），原生宿主只写 `<数据目录>/sessions/<会话 id>.jsonl`（`lib/jsonl.js`，数据目录来自 `pi.plugin.getDataPath()`，未应答时回落到 `~/.pi-desktop/sessions`；只读，增量读取）。
 
-任一侧缺失都能工作：JSONL 读不到时自动退回宿主 API，并在面板上说明。
+任一侧缺失都能工作：日志读不到时自动退回宿主 API，并在面板上说明。
 
 ## 功能
 
@@ -39,6 +39,7 @@
 1. **逐条耗时来自 JSONL**，不是宿主 API；JSONL 不可读时会退回逐轮统计。
 2. **没有分支树**：上游用 `buildContextEntries` 取活跃分支；宿主 API 返回扁平消息序列。
 3. **内容可能被截断**：宿主按 `contentLimit` 截断（上限 512 KiB），截断时检查器会注明。
+4. **时间戳不可解析时保留 `null`**，不再落到 epoch 0：这类记录排在账本末尾（时间线不画，因为无法定位），页脚才不会出现一条 1970 年的压缩记录。
 
 ## 刷新策略
 
@@ -49,13 +50,21 @@
 | `session:turnEnded` | 主信号。一轮结束立即重投影，`reason` 区分 completed/cancelled/error |
 | `session:modelChanged` | 模型切换会影响后续记录，重投影 |
 | `session:activated` | 切换会话时重投影 |
-| 可见性兜底 | 页签可见且空闲 ≥1.5s 时，每 **800ms** 用 `traj.stamp` 探一次 JSONL 的 size/mtime；真变了才重投影 |
+| 可见性兜底 | 页签可见且空闲 ≥1.5s 时，每 **800ms** 用 `traj.stamp` 探一次会话日志的 size/mtime（workbench 走 `getLogStamp`，原生走文件 `stat`）；真变了才重投影 |
 
-探测本身只做一次 `stat`；只有文件真的增长才重新投影，所以 800ms 的频率不会造成无谓重绘。页签不可见时完全暂停。
+探测本身不做解析：workbench 读一次内存里的修订号，原生只做一次 `stat`；只有日志真的增长才重新投影，所以 800ms 的频率不会造成无谓重绘。页签不可见时完全暂停。
+
+### 通道 / Channels
+
+| 通道（视图 → `onPanelInvoke`） | 载荷 | 返回 |
+| --- | --- | --- |
+| `traj.snapshot` | `{ sessionId }` | 投影：`header` / `records`（每行只带 `summary`，正文不随快照发送）/ `turns` / `totals` / `notes` / `stamp` / `truncated` / `pageSize`；未知或已删除的会话以 `NOT_FOUND` 拒绝 |
+| `traj.record` | `{ sessionId, recordId }` | 选中记录的完整文本：`content` / `thinking` / `tool.args` / `tool.result` / 生效的 `prompt`（含 `sections`）；每个字段硬上限 20 000 字符，超出以 `*Truncated` 标记 |
+| `traj.stamp` | `{ sessionId }` | `{ sessionId, stamp: { size, mtimeMs } \| null }`——视图读 `result.stamp`，不是 `result.size` |
 
 ### 分页
 
-一个页面只展示一页记录（默认 250 条）。**时间线只覆盖当前页的时间范围**，否则长会话里每个块都会小于 1 像素、无法点中。翻页不重新读取文件，数据一次读入内存。
+一个页面只展示一页记录（默认 250 条）。**时间线只覆盖当前页的时间范围**，否则长会话里每个块都会小于 1 像素、无法点中。翻页不重新读取文件；会话文件本身也只在**追加**时增量读取（`lib/jsonl.js` 按 `{size, mtimeMs}` 缓存字节偏移与已解析条目，文件没变时不重读、不重解析）。
 
 ## 已知限制：没有实时流
 
@@ -74,7 +83,7 @@ pi *只在*一条消息或一次工具调用**完成时**才向 JSONL 追加一�
 | `usage.read` | 逐轮 token 计数 |
 | `fs.read` | 声明读取会话 JSONL 的意图；实际读取走插件进程内的 Node `fs` |
 
-`fs.read` 会让 `PluginCheck` 报 "declared but never calls fs.readText"——这是准确的：宿主 `pi.fs.*` 只接受工作区相对路径，读不到应用数据目录下的会话文件，所以这里用原生 `fs`。路径限制由 `lib/jsonl.js` 自己实现：拒绝 `..` 与路径分隔符，解析后仍必须落在 `<用户目录>/.pi-desktop/sessions/` 内。
+`fs.read` 会让 `PluginCheck` 报 "declared but never calls fs.readText"——这是准确的：宿主 `pi.fs.*` 只接受工作区相对路径，读不到应用数据目录下的会话文件，所以这里用原生 `fs`。路径限制由 `lib/jsonl.js` 自己实现：拒绝 `..` 与路径分隔符，解析后仍必须落在 `<数据目录>/sessions/` 内（`pi.plugin.getDataPath()`，宿主未应答时回落到 `~/.pi-desktop/sessions`）。
 
 只读：不写入任何文件、不控制运行中的 agent、无网络访问。
 
@@ -100,6 +109,7 @@ pi *只在*一条消息或一次工具调用**完成时**才向 JSONL 追加一�
 | --- | --- | --- | --- |
 | `pageSize` | `每页记录数 / Page size` | 每页显示多少条记录（50–500）；分页后时间线只覆盖当前页的时间范围 | 250 |
 | `maxMessages` | `最多读取消息数 / Max messages` | 整个会话最多读取多少条消息（100–10000）；超出会截断并在顶部提示 | 5000 |
+| `autoReveal` | `Auto-open panel / 自动打开面板` | 切换到某个会话时是否自动在右栏打开轨迹面板；关闭后仍可用命令与页签入口 | 开 |
 
 ## 开发
 

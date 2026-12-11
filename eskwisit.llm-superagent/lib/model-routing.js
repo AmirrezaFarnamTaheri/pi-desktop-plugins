@@ -46,9 +46,10 @@ const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string"
 const clamp = (n) => Math.max(1, Math.min(5, n));
 const round = (n) => Math.round(n * 100) / 100;
 
-function fail(message) {
+/** A refused argument or a refused state change; `code` lets callers tell the two apart. */
+function fail(message, code = "INVALID_ARGUMENT") {
   const e = new Error(message);
-  e.code = "INVALID_ARGUMENT";
+  e.code = code;
   throw e;
 }
 

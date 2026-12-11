@@ -2,7 +2,7 @@
 //
 //
 
-const { isAbsolute, normalize, win32 } = require("node:path");
+const { isAbsolute, normalize, sep, win32 } = require("node:path");
 const { buildGraph } = require("./graph.js");
 const { FIELDS, isSpec, parseFile, scalar } = require("./parse.js");
 
@@ -50,6 +50,60 @@ function passesThroughIgnoredDir(rel) {
 function hostMessage(error) {
 	const message = error instanceof Error ? error.message : String(error);
 	return message.trim() === "" ? "the host gave no reason" : message;
+}
+
+/**
+ * A junction or symlink inside the project can point anywhere on the host, so a
+ * path that walks through one is not contained by its name.
+ */
+const LINK_ENTRY_FLAGS = ["isSymbolicLink", "isSymlink", "isLink", "isJunction"];
+
+function isLinkEntry(entry) {
+	if (!entry || typeof entry !== "object") return false;
+	if (LINK_ENTRY_FLAGS.some((flag) => entry[flag] === true)) return true;
+	return entry.type === "symlink" || entry.type === "junction";
+}
+
+/** Compare two host absolute paths the way this platform compares them. */
+function isInsideRoot(root, target) {
+	const fold = (path) => {
+		const normalized = String(path).replace(/[\\/]+/g, sep);
+		const trimmed = normalized.length > 1 ? normalized.replace(/[\\/]+$/, "") : normalized;
+		return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+	};
+	const base = fold(root);
+	const next = fold(target);
+	return next === base || next.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
+}
+
+/**
+ * Ask the host to resolve both sides when it can. `realpath` is optional: a host
+ * without it still gets the entry-flag check above.
+ */
+async function ensureInsideRoot(fio, rel) {
+	if (typeof fio.realpath !== "function") return { ok: true };
+	let rootAbs;
+	try {
+		rootAbs = await fio.realpath("");
+	} catch {
+		return { ok: true };
+	}
+	if (typeof rootAbs !== "string" || rootAbs === "") return { ok: true };
+	const slash = rel.lastIndexOf("/");
+	const candidates = slash === -1 ? [""] : [rel.slice(0, slash), rel];
+	for (const candidate of candidates) {
+		let target;
+		try {
+			target = await fio.realpath(candidate);
+		} catch {
+			continue; // not created yet: the parent check above is what matters
+		}
+		if (typeof target !== "string" || target === "") continue;
+		if (!isInsideRoot(rootAbs, target)) {
+			return { error: `Path resolves outside the project root through a link: ${rel}` };
+		}
+	}
+	return { ok: true };
 }
 
 /**
@@ -117,6 +171,9 @@ async function resolveSpecPath(fio, path) {
 		const match = entries.find((entry) => entry.name === segment) ??
 			entries.find((entry) => fold(entry.name) === fold(segment));
 		const exists = walkedExists && match !== undefined;
+		if (exists && isLinkEntry(match)) {
+			return { error: `Path component "${segment}" is a link and can point outside the project root: ${path}` };
+		}
 		const resolution = resolvePathSegment(
 			entries.map((entry) => entry.name),
 			segment,
@@ -131,6 +188,8 @@ async function resolveSpecPath(fio, path) {
 	if (!rel.endsWith(SPEC_FILE_EXTENSION)) {
 		return { error: `Spec files must end in ${SPEC_FILE_EXTENSION}: ${path}` };
 	}
+	const containment = await ensureInsideRoot(fio, rel);
+	if ("error" in containment) return { error: containment.error };
 	return { rel };
 }
 
@@ -165,6 +224,9 @@ class SpecIndex {
 		this.cache = new Map();
 		this.graphCache = null;
 		this.truncated = false;
+		// Spec-looking files whose frontmatter could not be read: they are named by
+		// spec_validate rather than dropped, because "invisible" is the defect.
+		this.unparseable = [];
 		this.lastSpecs = [];
 		this.lastScanAt = 0;
 	}
@@ -238,12 +300,12 @@ class SpecIndex {
 			for (const rel of rels) {
 				const hit = meta.get(rel);
 				if (hit) {
-					found.push({ rel, size: hit.size, mtimeMs: hit.mtimeMs });
+					found.push({ rel, size: hit.size, mtimeMs: hit.mtimeMs, ctimeMs: hit.ctimeMs });
 					continue;
 				}
 				try {
 					const stat = await this.fio.stat(rel);
-					found.push({ rel, size: stat.size, mtimeMs: stat.mtimeMs });
+					found.push({ rel, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs });
 				} catch {
 					this.truncated = true;
 				}
@@ -291,7 +353,7 @@ class SpecIndex {
 					}
 					if (!child.endsWith(SPEC_FILE_EXTENSION)) continue;
 					if (typeof entry.size !== "number" || typeof entry.mtimeMs !== "number") { this.truncated = true; continue; }
-					found.push({ rel: child, size: entry.size, mtimeMs: entry.mtimeMs });
+					found.push({ rel: child, size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs });
 				}
 			}
 		};
@@ -307,7 +369,10 @@ class SpecIndex {
 	 *
 	 */
 	async scan(options = {}) {
-		const maxAgeMs = Number(options.maxAgeMs) || 0;
+		// `fresh` re-stats the tree; `reread` also re-reads every file, which only
+		// spec_validate asks for, because "nothing is hidden" is its whole claim.
+		const reread = options.reread === true;
+		const maxAgeMs = options.fresh || reread ? 0 : Number(options.maxAgeMs) || 0;
 		if (
 			maxAgeMs > 0 &&
 			this.graphCache !== null &&
@@ -319,12 +384,22 @@ class SpecIndex {
 
 		const seen = new Set();
 		const specs = [];
+		const unparseable = [];
 		let changed = false;
 
-		for (const { rel, size, mtimeMs } of await this.walk()) {
+		for (const { rel, size, mtimeMs, ctimeMs } of await this.walk()) {
 			seen.add(rel);
 			let entry = this.cache.get(rel);
-			if (options.fresh || !entry || entry.mtimeMs !== mtimeMs || entry.size !== size) {
+			// A cache hit is only trusted when the host proved the file unchanged: the walk entry
+			// carries no ctime on the shape this host returns, and size+mtime alone cannot see a
+			// same-size edit whose mtime was restored (git checkout, touch -r, backup restore).
+			const unchanged =
+				entry !== undefined &&
+				entry.size === size &&
+				entry.mtimeMs === mtimeMs &&
+				typeof ctimeMs === "number" &&
+				entry.ctimeMs === ctimeMs;
+			if (reread || !unchanged) {
 				let content;
 				try {
 					content = await this.fio.readText(rel);
@@ -333,13 +408,17 @@ class SpecIndex {
 					if (this.cache.delete(rel)) changed = true;
 					continue;
 				}
-				const { frontmatter } = parseFile(content);
+				const { frontmatter, reason } = parseFile(content);
 				entry = {
 					rel,
 					mtimeMs,
 					size,
+					ctimeMs: ctimeMs ?? null,
 					content: isSpec(frontmatter) ? content : "",
 					frontmatter,
+					// Why this spec-looking file cannot be read as a spec: null when it is a
+					// spec, and also null when it is not spec-shaped at all (a plain note).
+					reason: isSpec(frontmatter) ? null : reason ?? null,
 				};
 				this.cache.set(rel, entry);
 				changed = true;
@@ -347,6 +426,8 @@ class SpecIndex {
 			const fm = entry.frontmatter;
 			if (isSpec(fm)) {
 				specs.push({ rel: entry.rel, content: entry.content, frontmatter: fm });
+			} else if (entry.reason) {
+				unparseable.push({ rel: entry.rel, reason: entry.reason });
 			}
 		}
 
@@ -358,6 +439,7 @@ class SpecIndex {
 		}
 
 		this.lastSpecs = specs;
+		this.unparseable = unparseable;
 		this.lastScanAt = Date.now();
 		if (changed || this.graphCache === null) {
 			this.graphCache = buildGraph(

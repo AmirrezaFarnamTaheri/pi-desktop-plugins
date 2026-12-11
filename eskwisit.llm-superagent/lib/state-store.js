@@ -15,7 +15,9 @@ function isMissingPath(error) {
 function createStateStore({ getPi, stateFile: STATE_FILE }) {
   const PREVIOUS_FILE = STATE_FILE + ".previous";
   const loaded = new WeakMap();
-
+  /** The serialized state as it was loaded: a read-only call on a fresh workspace writes nothing. */
+  const baseline = new WeakMap();
+  const serialize = (state) => JSON.stringify(state, null, 1);
   function emptyState() {
     return { schema: 1, seq: 0, triggers: {}, dispositions: {}, threads: {}, tickets: {}, decisions: [], outbox: [] };
   }
@@ -60,6 +62,7 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
     }
     const state = text === null ? emptyState() : parse(text);
     loaded.set(state, text);
+    baseline.set(state, serialize(state));
     return state;
   }
 
@@ -76,9 +79,9 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
     if (!loaded.has(state)) fail("Workflow state must be loaded before saving.");
     const expected = loaded.get(state);
     const current = await read(STATE_FILE);
-    if (current !== expected) fail("Workflow state changed since it was loaded; reload before saving.");
+    if (current !== expected) fail("Workflow state changed since it was loaded; reload before saving.", "STATE_CONFLICT");
     if (current === null && await read(PREVIOUS_FILE) !== null) fail("Workflow recovery copy appeared; inspect it before saving.");
-    const next = JSON.stringify(state, null, 1);
+    const next = serialize(state);
     if (Buffer.byteLength(next, "utf8") > MAX_STATE_BYTES) fail("Workflow state exceeds the size limit; preserve the current revision.");
     parse(next);
     if (next === current) return;
@@ -86,12 +89,21 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
       // The first commit preserves its intended content, subsequent commits
       // retain the last verified revision. Never automatically roll back work.
       await writeVerified(PREVIOUS_FILE, current ?? next);
-      if (await read(STATE_FILE) !== expected) fail("Workflow state changed during commit; reload before saving.");
+      if (await read(STATE_FILE) !== expected) fail("Workflow state changed during commit; reload before saving.", "STATE_CONFLICT");
       await writeVerified(STATE_FILE, next);
-    } catch {
+    } catch (e) {
+      if (e && e.code === "STATE_CONFLICT") throw e;
       fail("Workflow state commit failed; inspect the primary and .previous recovery copy before resuming.");
     }
     loaded.set(state, next);
+  }
+
+  /**
+   * A fresh workspace nothing has happened in yet: loading created the empty state and the caller has not
+   * touched it, so a read-only call has nothing to commit and must not create the state file or a recovery copy.
+   */
+  function isUncommitted(state) {
+    return loaded.has(state) && loaded.get(state) === null && baseline.get(state) === serialize(state);
   }
 
   const nextId = (state, prefix) => `${prefix}${++state.seq}`;
@@ -100,7 +112,7 @@ function createStateStore({ getPi, stateFile: STATE_FILE }) {
     catch { return null; }
   }
 
-  return { emptyState, loadState, saveState, nextId, readOrNull };
+  return { emptyState, loadState, saveState, isUncommitted, nextId, readOrNull };
 }
 
 module.exports = { createStateStore, isMissingPath };

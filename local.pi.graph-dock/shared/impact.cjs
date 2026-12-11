@@ -28,14 +28,34 @@
  *      node that is not already in the result.
  *
  * Defaults: both caps are unlimited, so a caller that passes no options keeps
- * the unbounded walk it had before.
+ * the unbounded walk it had before. A cap that is present but negative is
+ * clamped to 0 (seed only) and reported on `caps`, and a cap that is not a
+ * number at all is treated as absent — never as a request to walk everything.
+ * `caps` on the result always says what was applied, so `null` (unlimited) is
+ * the caller's own choice rather than the default it never saw.
  */
 
-/** A cap, or `Infinity` when absent/unusable. Zero is meaningful ("seed only"). */
+/**
+ * A cap, or `Infinity` when absent/unusable. Zero is meaningful ("seed only").
+ *
+ * A negative cap is not a request for "unlimited": it is a caller mistake, and
+ * granting the unbounded walk is the expensive way to honour it. Clamp it to 0
+ * and let `impactOf` echo the applied cap, so the caller sees the difference
+ * instead of silently getting the whole component back.
+ */
 function capOf(value) {
   const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return Infinity;
-  return Math.floor(n);
+  if (!Number.isFinite(n)) return Infinity;
+  return n < 0 ? 0 : Math.floor(n);
+}
+
+/** The caps as applied, in a form that survives the panel bridge (`null` = unlimited). */
+function capsOf(options) {
+  const bridgeable = (cap) => (Number.isFinite(cap) ? cap : null);
+  return {
+    maxDepth: bridgeable(capOf(options && options.maxDepth)),
+    maxNodes: bridgeable(capOf(options && options.maxNodes)),
+  };
 }
 
 function bucketPush(buckets, depth, id) {
@@ -214,6 +234,10 @@ function impactOf(graph, id, options) {
       dependencies: dependencies.maxNodesHit,
       dependents: dependents.maxNodesHit,
     },
+    // The caps actually applied, echoed rather than left for the caller to guess.
+    // `null` is "unlimited" (Infinity does not survive the bridge), and a negative
+    // request appears here as the 0 it was clamped to.
+    caps: capsOf(options),
     // Unchanged: whether the *scan* was partial, not whether this walk was cut.
     partial: Boolean(
       (graph && graph.analysisMode) === "bounded-static-heuristic"

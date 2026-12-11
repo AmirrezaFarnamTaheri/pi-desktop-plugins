@@ -117,7 +117,8 @@ globalThis.TrajectoryMessages = {  en: {
     "inspector.error": "Error",
     "inspector.content": "Content",
     "inspector.emptyContent": "(empty)",
-    "inspector.contentTruncated": "The host truncated this content at contentLimit.",
+    "inspector.loading": "Loading the full record…",
+    "inspector.contentTruncated": "Capped before it left the plugin; the full text stays in the session log.",
     "inspector.turnUsage": "Turn usage",
     "inspector.turnMissing": "No matching turn record (usage may not cover this time window).",
     "inspector.prompt": "Prompt anatomy",
@@ -127,11 +128,14 @@ globalThis.TrajectoryMessages = {  en: {
     "inspector.section": "{label} · {n} chars",
 
     // ----------------------------------------------------------------- notes
-    "note.usageTruncated": "usage covers only the newest {turns} turns; earlier turns have no per-turn counters.",
+    "note.usageTruncated": "usage covers only the {turns} turns read in {pages} page(s); the walk stopped at its page limit, so further turns were not requested.",
+    "note.usageStalled": "The host repeated the usage cursor after {pages} page(s); the {turns} turns read so far are shown.",
     "note.usageUnavailable": "usage unavailable: {message}",
     "note.fileUnreadable": "session file unreadable: {message}",
     "note.truncated": "The session exceeds the configured limit ({max}); only the oldest {kept} messages were projected.",
     "note.detailUnavailable": "The session file is unreadable: per-message timing and prompt anatomy are unavailable; only per-turn counters are shown.",
+    "note.pagingStalled": "The host stopped returning new messages (cursor {cursor} repeated after {pages} page(s)); only what was read is projected.",
+    "note.pageLimit": "Stopped after {pages} page(s) — the {maxPages}-page limit — without reaching the message limit ({maxMessages}); {kept} messages projected.",
   },
 };
 globalThis.TrajectoryMessages["zh-CN"] = globalThis.TrajectoryMessages.en;
