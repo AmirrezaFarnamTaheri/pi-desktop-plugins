@@ -484,9 +484,11 @@ test("health is green when working, orange when benched, red when rejected", () 
   assert.equal(pool.keyHealth({ enabled: true }, "cooldown", now), "cooldown");
   assert.equal(pool.keyHealth({ enabled: true }, "exhausted", now), "cooldown");
   assert.equal(pool.keyHealth({ enabled: false }, "disabled", now), "dead");
-  // Rejected credentials are dead: no amount of waiting brings them back.
+  // A refused credential is dead: no amount of waiting brings it back.
   assert.equal(pool.keyHealth({ enabled: true, lastOutcome: { status: 401 } }, "ready", now), "dead");
-  assert.equal(pool.keyHealth({ enabled: true, lastOutcome: { status: 403 } }, "ready", now), "dead");
+  // A 403 is not that: the key may not list models on this endpoint, while the
+  // host's own inference request is the one that decides whether it works.
+  assert.equal(pool.keyHealth({ enabled: true, lastOutcome: { status: 403 } }, "ready", now), "ok");
   // A 429 is a throttle, not a dead key.
   assert.equal(pool.keyHealth({ enabled: true, lastOutcome: { status: 429 } }, "cooldown", now), "cooldown");
 });

@@ -201,6 +201,101 @@ function notify(message, level) {
   }
 }
 
+/**
+ * An installed plugin version that does not implement a channel answers
+ * `unknown channel <name>`. That is a fact about the build, not something an
+ * operator can act on, so the panel answers with the route that does work.
+ */
+function explainFailure(cause, fallback) {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (fallback && /unknown channel/i.test(message)) return fallback;
+  return message;
+}
+
+const NO_ADD_PROVIDER =
+  "This build cannot create providers from the panel. Add the provider in Settings → AI providers, then press Sync here.";
+const NO_AUTH_START =
+  "This build cannot start a sign-in from the panel. Connect the provider in Settings → AI providers (Connect key pool), then press Refresh here.";
+
+/** The pool id is a file name and a host provider id, so it has one shape. */
+const PROVIDER_ID_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
+
+/* ------------------------------------------------------------ add provider */
+
+function showProviderError(message) {
+  const form = el("addProviderForm");
+  if (!form) return;
+  const error = form.querySelector(".provider-error");
+  error.hidden = !message;
+  error.textContent = message || "";
+}
+
+/** The one place that opens or closes the add-provider form. */
+function openProviderForm(open) {
+  const form = el("addProviderForm");
+  const button = el("addProviderBtn");
+  if (!form) return;
+  form.hidden = !open;
+  if (button) button.setAttribute("aria-expanded", String(open));
+  if (open) {
+    showProviderError("");
+    form.querySelector(".provider-id-input").focus();
+    return;
+  }
+  form.reset();
+  showProviderError("");
+}
+
+/** What the operator typed. `models` is a list of ids, never a sentence. */
+function readProviderForm() {
+  const form = el("addProviderForm");
+  return {
+    providerId: form.querySelector(".provider-id-input").value.trim().toLowerCase(),
+    name: form.querySelector(".provider-name-input").value.trim(),
+    baseUrl: form.querySelector(".provider-url-input").value.trim(),
+    apiStyle: form.querySelector(".provider-style-select").value,
+    models: form
+      .querySelector(".provider-models-input")
+      .value.split(/[\s,]+/)
+      .map((id) => id.trim())
+      .filter(Boolean),
+  };
+}
+
+/**
+ * The same checks the plugin makes, made here first: a round trip to be told the
+ * id has a space in it is a worse answer than the one under the field.
+ */
+function providerFormProblem(values) {
+  if (!PROVIDER_ID_PATTERN.test(values.providerId)) {
+    return "The provider id is lower-case letters, digits, dashes or underscores — e.g. my-gateway.";
+  }
+  if (!values.name) return "Give the provider a name: it is what the model picker shows.";
+  if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) return "The base URL must start with http:// or https://.";
+  return "";
+}
+
+async function addProvider() {
+  const values = readProviderForm();
+  const problem = providerFormProblem(values);
+  if (problem) {
+    showProviderError(problem);
+    return;
+  }
+  showProviderError("");
+  try {
+    await call("keypool.addProvider", values);
+    openProviderForm(false);
+    notify(`${values.name} added to the pool.`);
+    // Said after the refresh, because a refresh clears the status line: the
+    // reload notice is the whole reason the operator knows to restart.
+    await refresh(true);
+    setStatus("info", `${values.name} added. ${RELOAD_NOTICE}`);
+  } catch (cause) {
+    showProviderError(explainFailure(cause, NO_ADD_PROVIDER));
+  }
+}
+
 /* ------------------------------------------------------------------ render */
 
 /** Copy text with a fallback for a webview that refuses the async clipboard. */
@@ -236,7 +331,10 @@ function providerCard(provider) {
   card.querySelector(".provider-name").textContent = provider.name;
   card.querySelector(".provider-endpoint").textContent = `${provider.baseUrl} · ${provider.apiStyle}`;
 
-  const chip = make("span", "chip", provider.origin === "app" ? "from PI-Desktop" : "starter");
+  // The chip says where the provider came from. A pool the operator added in this
+  // panel is not part of the curated starter catalogue and must not be labelled so.
+  const originLabel = provider.origin === "app" ? "from PI-Desktop" : provider.origin === "custom" ? "added here" : "starter";
+  const chip = make("span", "chip", originLabel);
   if (provider.appHasKey) {
     chip.classList.add("is-app-key");
     chip.title = "PI-Desktop holds a key for this provider; the pool keeps its own.";
@@ -289,6 +387,40 @@ function providerCard(provider) {
       }
     });
   });
+
+  /**
+   * Signing in belongs to the host, not to this page: a plugin provider declared
+   * `authKind: "oauth"` is asked for its credential through PI-Desktop's own
+   * Connect flow, so the only thing the panel can do is ask the plugin to start
+   * that flow. Without this, a provider whose pool has keys could never be
+   * connected from here — the card only printed a tooltip pointing at Settings.
+   */
+  const authBtn = card.querySelector(".auth-start");
+  if (authBtn) {
+    authBtn.hidden = provider.connected !== false;
+    if (provider.connected === false) {
+      authBtn.addEventListener("click", () => {
+        authBtn.disabled = true;
+        void run(async () => {
+          try {
+            const result = await call("keypool.authStart", { providerId: provider.providerId });
+            const data = (result && result.data) || {};
+            const message =
+              typeof data.message === "string" && data.message
+                ? data.message
+                : `Signing in to ${provider.name}. Finish in the window PI-Desktop opened, then press Refresh.`;
+            // After the refresh: a poll clears the status line.
+            await refresh(true);
+            setStatus("info", message);
+          } catch (cause) {
+            setStatus("error", explainFailure(cause, NO_AUTH_START));
+          } finally {
+            authBtn.disabled = false;
+          }
+        });
+      });
+    }
+  }
 
   const rows = card.querySelector(".keys-body");
   const empty = card.querySelector(".empty");
@@ -430,34 +562,43 @@ function providerCard(provider) {
       return;
     }
     void run(async () => {
-      // One call for the whole paste: the plugin process owns the batch format
-      // (commas, semicolons or new lines) and the numbering of the labels, so the
-      // panel and the dock cannot drift apart on what a batch means.
-      const result = await call("keypool.addKeys", {
-        providerId: provider.providerId,
-        text: field.value,
-        label,
-        weight,
-      });
-      const data = result.data || {};
-      const added = (data.added || []).length;
-      const rejected = data.rejected || [];
-      const ignored = Number(data.duplicates) || 0;
-      // The secrets leave the DOM as soon as they are stored.
-      form.reset();
-      if (rejected.length > 0) {
+      try {
+        // One call for the whole paste: the plugin process owns the batch format
+        // (commas, semicolons or new lines) and the numbering of the labels, so the
+        // panel and the dock cannot drift apart on what a batch means.
+        const result = await call("keypool.addKeys", {
+          providerId: provider.providerId,
+          text: field.value,
+          label,
+          weight,
+        });
+        const data = result.data || {};
+        const added = (data.added || []).length;
+        const rejected = data.rejected || [];
+        const ignored = Number(data.duplicates) || 0;
+        // The secrets leave the DOM as soon as they are stored.
+        form.reset();
+        if (rejected.length > 0) {
+          error.hidden = false;
+          error.textContent = `${added} added, ${rejected.length} rejected — ${rejected
+            .map((entry) => `${entry.masked}: ${entry.error}`)
+            .join("; ")}`;
+        } else if (ignored > 0) {
+          error.hidden = false;
+          error.textContent = `${added} added, ${ignored} repeated in the paste and ignored.`;
+        } else {
+          showForm(false);
+        }
+        notify(added === 1 ? "1 key added." : `${added} keys added.`);
+        await refresh(true);
+      } catch (cause) {
+        // A refusal — a duplicate, a pool at its key limit, a key under eight
+        // characters — is thrown by the plugin with a message written for the
+        // person pasting. The page-wide status line lives above the cards, so a
+        // paste that was refused used to look like a paste that did nothing.
         error.hidden = false;
-        error.textContent = `${added} added, ${rejected.length} rejected — ${rejected
-          .map((entry) => `${entry.masked}: ${entry.error}`)
-          .join("; ")}`;
-      } else if (ignored > 0) {
-        error.hidden = false;
-        error.textContent = `${added} added, ${ignored} repeated in the paste and ignored.`;
-      } else {
-        showForm(false);
+        error.textContent = explainFailure(cause, "This build cannot add keys from the panel.");
       }
-      notify(added === 1 ? "1 key added." : `${added} keys added.`);
-      await refresh(true);
     });
   });
 
@@ -659,8 +800,16 @@ function render() {
   // Providers you configured in PI-Desktop come first, always expanded: those
   // are the pools worth watching. The starter catalogue collapses into one
   // details block so it cannot bury them.
-  const configured = overview.providers.filter((provider) => provider.origin === "app");
-  const starters = overview.providers.filter((provider) => provider.origin !== "app");
+  // Providers you configured in PI-Desktop, and the ones you added in this panel,
+  // come first and stay expanded: those are the pools worth watching. Only the
+  // curated starter catalogue collapses into one details block, so it cannot bury
+  // them.
+  const configured = overview.providers.filter(
+    (provider) => provider.origin === "app" || provider.origin === "custom",
+  );
+  const starters = overview.providers.filter(
+    (provider) => provider.origin !== "app" && provider.origin !== "custom",
+  );
   for (const provider of configured) host.appendChild(providerCard(provider));
   if (starters.length > 0) {
     const wrap = make("details", "starters");
@@ -867,6 +1016,20 @@ async function revealVisibleKeys() {
 
 function bindEvents() {
   el("refreshBtn").addEventListener("click", () => void refresh(true));
+
+  // Adding a provider: the form is the topbar button's other half, so the two
+  // are wired together here and nowhere else. Guarded, because a panel whose
+  // `index.html` is older than this script must still render the pools.
+  const addProviderForm = el("addProviderForm");
+  const addProviderBtn = el("addProviderBtn");
+  if (addProviderForm && addProviderBtn) {
+    addProviderBtn.addEventListener("click", () => openProviderForm(addProviderForm.hidden));
+    el("addProviderCancel").addEventListener("click", () => openProviderForm(false));
+    addProviderForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void run(addProvider);
+    });
+  }
 
   el("keysBtn").addEventListener("click", () => {
     state.prefs.revealKeys = !state.prefs.revealKeys;

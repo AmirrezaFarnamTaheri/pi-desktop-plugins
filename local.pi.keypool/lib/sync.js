@@ -258,6 +258,17 @@ function mergeCatalogue(curated, synced, options) {
     syncedByUrl.set(key, entry);
   }
 
+  // Providers the operator added from the Key Pool panel: a third input, because
+  // they exist in neither side of the app's table. Skipping them here is how a
+  // custom provider would vanish from the panel on the next 2 s poll.
+  const customByUrl = new Map();
+  for (const entry of Array.isArray(options && options.customs) ? options.customs : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (!key || customByUrl.has(key)) continue;
+    customByUrl.set(key, entry);
+  }
+
   for (const entry of syncedByUrl.values()) {
     const key = normalizeBaseUrl(entry.baseUrl);
     if (seen.has(key)) continue;
@@ -272,6 +283,23 @@ function mergeCatalogue(curated, synced, options) {
           }
         : entry,
     );
+  }
+
+  // The operator's own providers, after the app's rows and before the curated
+  // starters, so one card per endpoint again: an app row on that endpoint is the
+  // live truth and keeps its id, a curated entry gives way. A custom entry keeps
+  // the id the operator typed — keys, the host's provider row and the stored OAuth
+  // credential are all keyed by it, and it is the id a Settings connect later uses.
+  for (const entry of customByUrl.values()) {
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const curatedMatch = curatedByUrl.get(key);
+    merged.push({
+      ...entry,
+      origin: entry.origin || "custom",
+      models: curatedMatch ? mergeModels(entry.models, curatedMatch.models) : mergeModels(entry.models, []),
+    });
   }
 
   // Once the app has providers of its own, the pool mirrors the app instead of

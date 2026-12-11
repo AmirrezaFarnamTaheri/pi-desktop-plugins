@@ -764,6 +764,10 @@ function syncProviders(options = {}) {
       adopted: 0,
       skipped: [],
       error: "sync disabled",
+      // No rebuild happens in this mode, so nothing can be dropped: the catalogue
+      // keeps the custom providers it was last given.
+      customs: presets.customEntries().length,
+      customsDropped: [],
       fingerprint: lastSyncFingerprint,
       modelsMerged: 0,
       ...registrationCounters(),
@@ -804,7 +808,25 @@ function syncProviders(options = {}) {
   // not delete provider rows a plugin stops declaring, so trimming the manifest
   // would leave orphan "key pool" entries in Settings. The panel and dock show
   // your configured providers first and collapse the starters instead.
-  presets.setSynced(entries);
+  // The operator's own providers are the third input to the merge, read here on
+  // every rebuild — from the same place the app's rows come from. Anything not in
+  // this merge is gone again on the next poll, because `setSynced` replaces the
+  // whole list.
+  const customs = readCustomProviders();
+  presets.setSynced(entries, { customs: customs.entries });
+  // A custom provider whose endpoint PI-Desktop now configures itself gets no card
+  // of its own: the merge keeps one per endpoint and the app's row is the live
+  // truth. That is not silent — the pool under the custom id is unreachable while
+  // that row exists, and an operator who cannot see the card cannot guess why.
+  for (const custom of customs.entries) {
+    if (!presets.hasPreset(custom.id)) {
+      log(
+        "warn",
+        `${custom.id}: ${custom.baseUrl} is now configured in PI-Desktop, so this pool has no card of its own ` +
+          "while that provider exists; add the keys to that card",
+      );
+    }
+  }
   // A curated pool the app's own provider replaced is no longer served, so any keys
   // already under that id would be stranded. Rescue them before anything reads the
   // catalogue (the panel, the dock and the credential hook all come after this).
@@ -836,6 +858,10 @@ function syncProviders(options = {}) {
     // The running host cannot be handed a new list, so a change here is only
     // visible to its Settings list after a reload.
     needsReload: declarationText(declarations) !== hostDeclarations,
+    // Providers the operator added in the panel: how many are pooled, and which
+    // stored entries could not be used (reported, never thrown).
+    customs: customs.entries.length,
+    customsDropped: customs.dropped,
   };
   return lastSync;
 }
@@ -995,6 +1021,330 @@ function adoptReplacedPools() {
     }
   }
   return adopted;
+}
+
+/* -------------------------------------------------------- custom providers */
+
+/**
+ * Providers added from the Key Pool panel.
+ *
+ * `sync.js` can only see what the app's provider table holds. A provider that
+ * exists nowhere but here therefore has to be a third input to the catalogue
+ * merge: `overview()` re-syncs on every poll and `presets.setSynced` replaces the
+ * whole list, so anything that is not part of the merge is dropped again two
+ * seconds after the panel showed it — the card disappears, the keys under that id
+ * become unreachable, and nothing is declared to the host.
+ *
+ * `<dataDir>/providers.json` holds exactly what the form asked for:
+ *
+ *   [{ id, name, baseUrl, apiStyle, models: [modelId, ...] }]
+ *
+ * A record that cannot back a pool (unusable id, endpoint or style) is dropped on
+ * read and reported in `sync.customsDropped`; one hand-edited line must never
+ * throw out of a panel poll. The write goes through the plugin's own store, so it
+ * is atomic and serialised against a second panel window.
+ */
+const CUSTOM_PROVIDERS_FILE = "providers.json";
+/** The lock id: `<dir>/providers.json` is locked exactly like a pool file. */
+const CUSTOM_PROVIDERS_LOCK = "providers";
+/** The four styles the add-provider form offers, and the only ones accepted. */
+const CUSTOM_API_STYLES = ["chat_completions", "responses", "anthropic_messages", "google_generative_ai"];
+/**
+ * The host's provider id rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`), narrowed to
+ * lower case so two ids cannot differ by case alone.
+ */
+const CUSTOM_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$/;
+/** `MAX_PLUGIN_PROVIDER_MODELS` in the host's manifest validator. */
+const MAX_CUSTOM_MODELS = 64;
+/** The host's own limit for one model id. */
+const MAX_CUSTOM_MODEL_ID = 256;
+/** A name is shown in the host's model picker, so it is bounded like one. */
+const MAX_CUSTOM_NAME = 60;
+/** A ceiling on the file itself: it holds ids and endpoints, nothing else. */
+const MAX_CUSTOM_PROVIDERS = 64;
+
+/** Where the operator's own providers are stored. */
+function customProvidersFile() {
+  return path.join(pluginDataDir || fallbackDataDir(), CUSTOM_PROVIDERS_FILE);
+}
+
+/** Model ids as the host accepts them: strings, trimmed, deduped, bounded. */
+function customModelIds(values) {
+  const ids = [];
+  const seen = new Set();
+  let dropped = 0;
+  for (const value of Array.isArray(values) ? values : []) {
+    const id = (typeof value === "string" ? value : String((value && value.id) || "")).trim();
+    if (!id) continue;
+    if (id.length > MAX_CUSTOM_MODEL_ID || seen.has(id) || ids.length >= MAX_CUSTOM_MODELS) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return { ids, dropped };
+}
+
+/**
+ * One stored record → the catalogue entry and the record to write back, or the
+ * reason it cannot back a pool. The same function validates a request and a file
+ * that a person edited, so the rules cannot drift apart.
+ */
+function normalizeCustomProvider(source) {
+  const raw = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const id = String(raw.id ?? raw.providerId ?? "").trim();
+  if (!CUSTOM_PROVIDER_ID_PATTERN.test(id)) {
+    return {
+      id: describeId(id) || "(no id)",
+      problem:
+        "the id must be 2-64 lower-case letters, digits, dashes or underscores, and must start and end with a letter or a digit",
+    };
+  }
+
+  const baseUrl = String(raw.baseUrl ?? "").trim();
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    return { id, problem: `the base URL must start with http:// or https:// (got "${describeId(baseUrl)}")` };
+  }
+  // The endpoint is published in the manifest and shown on the card, so an URL
+  // carrying credentials is refused rather than written down.
+  const urlProblem = syncLib.baseUrlProblem(baseUrl);
+  if (urlProblem) return { id, problem: `${urlProblem}: the endpoint is published in the manifest` };
+
+  const apiStyle = String(raw.apiStyle ?? "").trim();
+  if (!CUSTOM_API_STYLES.includes(apiStyle)) {
+    return { id, problem: `the API style must be one of ${CUSTOM_API_STYLES.join(", ")}` };
+  }
+
+  const models = customModelIds(raw.models);
+  const name = String(raw.name ?? "").trim().slice(0, MAX_CUSTOM_NAME) || id;
+
+  return {
+    id,
+    problem: null,
+    modelsDropped: models.dropped,
+    record: { id, name, baseUrl, apiStyle, models: models.ids },
+    entry: {
+      id,
+      name,
+      vendorKey: "custom",
+      baseUrl,
+      apiStyle,
+      category: "Key Pool",
+      probePath: "/models",
+      models: models.ids.map((modelId) => ({ id: modelId })),
+      // Provenance: the panel and the sync report both say where this came from.
+      origin: "custom",
+    },
+  };
+}
+
+/**
+ * Read the stored list.
+ *
+ * Any failure ends in an empty list with a reason, never in a throw: `overview()`
+ * runs this on a poll, and a providers file a person edited must not take the
+ * panel down. Duplicates are dropped too — the merge keeps one card per endpoint.
+ */
+function readCustomProviders() {
+  const file = customProvidersFile();
+  let report;
+  try {
+    report = storage.readJsonReported(file);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    log("warn", `${CUSTOM_PROVIDERS_FILE} could not be read: ${reason}`);
+    return { entries: [], records: [], dropped: [{ id: CUSTOM_PROVIDERS_FILE, reason }] };
+  }
+  if (report.source === "backup" || report.source === "empty") {
+    log("warn", `${CUSTOM_PROVIDERS_FILE}: ${report.reason || report.source}; starting from an empty list`);
+  }
+
+  const parsed = report.value;
+  const dropped = [];
+  if (parsed !== null && parsed !== undefined && !Array.isArray(parsed)) {
+    dropped.push({ id: CUSTOM_PROVIDERS_FILE, reason: "the file does not hold a list of providers" });
+  }
+
+  const entries = [];
+  const records = [];
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  for (const item of Array.isArray(parsed) ? parsed : []) {
+    const normalized = normalizeCustomProvider(item);
+    if (normalized.problem) {
+      dropped.push({ id: normalized.id, reason: normalized.problem });
+      continue;
+    }
+    const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
+    if (seenIds.has(normalized.record.id) || seenUrls.has(endpoint)) {
+      dropped.push({
+        id: normalized.id,
+        reason: `a second entry for ${normalized.record.id}${seenUrls.has(endpoint) ? ` or ${endpoint}` : ""}`,
+      });
+      continue;
+    }
+    seenIds.add(normalized.record.id);
+    seenUrls.add(endpoint);
+    entries.push(normalized.entry);
+    records.push(normalized.record);
+  }
+
+  if (dropped.length > 0) {
+    log(
+      "warn",
+      `${CUSTOM_PROVIDERS_FILE}: dropped ${dropped.length} unusable entr${dropped.length === 1 ? "y" : "ies"} ` +
+        `(${dropped[0].id}: ${dropped[0].reason})`,
+    );
+  }
+  return { entries, records, dropped };
+}
+
+/** Save the list, atomically and under the same lock a pool file uses. */
+function writeCustomProviders(records) {
+  const valid = (value) =>
+    Array.isArray(value) &&
+    value.length <= MAX_CUSTOM_PROVIDERS &&
+    value.every(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        typeof item.id === "string" &&
+        typeof item.name === "string" &&
+        typeof item.baseUrl === "string" &&
+        typeof item.apiStyle === "string" &&
+        Array.isArray(item.models),
+    );
+  return requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () =>
+    storage.writeJsonAtomic(customProvidersFile(), records, { validate: valid }),
+  );
+}
+
+/**
+ * The `keypool.addProvider` channel.
+ *
+ * Persist first, then rebuild the catalogue and the manifest, so the reply is only
+ * `ok` when the provider really is pooled and really is declared. `needsReload` is
+ * always true: a packaged host drains its provider queue at startup, so nothing
+ * added mid-session can reach its Settings list until it reloads.
+ */
+function addCustomProvider(payload) {
+  const normalized = normalizeCustomProvider(payload);
+  if (normalized.problem) throw new Error(`That provider cannot be added: ${normalized.problem}.`);
+  const { entry, record } = normalized;
+
+  const existing = readCustomProviders();
+  if (existing.entries.some((candidate) => candidate.id === entry.id)) {
+    throw new Error(`The pool already has a provider with the id "${entry.id}". Pick another id.`);
+  }
+  const clash = presets.getPreset(entry.id);
+  if (clash) {
+    throw new Error(`The id "${entry.id}" already belongs to ${clash.name}. Pick another id.`);
+  }
+  const endpoint = syncLib.normalizeBaseUrl(entry.baseUrl);
+  const sameEndpoint = presets.PRESETS.find(
+    (candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint,
+  );
+  if (sameEndpoint) {
+    throw new Error(
+      `${sameEndpoint.name} already covers ${entry.baseUrl}, and two declarations on one endpoint show up as ` +
+        "two identical providers in Settings. Add the keys to that card instead.",
+    );
+  }
+
+  writeCustomProviders([...existing.records, record]);
+
+  // Rebuild now: the panel's next render and the manifest a restart reads must both
+  // have it. A forced pass, because neither input of the fingerprint moved.
+  try {
+    syncProviders({ force: true });
+  } catch (error) {
+    log("warn", `sync after adding ${entry.id} failed: ${error && error.message}`);
+  }
+  if (!presets.hasPreset(entry.id)) {
+    // Sync is switched off in this build, or the provider table could not be read:
+    // merge the stored list directly, so the card exists either way.
+    const stored = readCustomProviders();
+    presets.setSynced(presets.syncedEntries(), { customs: stored.entries });
+  }
+  const pooled = presets.getPreset(entry.id);
+  if (!pooled) {
+    throw new Error(`Added ${entry.id} to ${CUSTOM_PROVIDERS_FILE}, but this build's catalogue did not take it.`);
+  }
+
+  log("info", `added custom provider ${pooled.id} (${pooled.baseUrl}, ${pooled.apiStyle})`);
+  return {
+    providerId: pooled.id,
+    name: pooled.name,
+    baseUrl: pooled.baseUrl,
+    apiStyle: pooled.apiStyle,
+    models: pooled.models.map((model) => ({ id: model.id })),
+    needsReload: true,
+    modelsDropped: normalized.modelsDropped,
+  };
+}
+
+/** Enabled keys in one pool; 0 when the pool cannot be read. */
+function readyKeyCount(providerId) {
+  try {
+    return readPool(providerId).keys.filter((key) => key.enabled).length;
+  } catch (error) {
+    log("warn", `could not read the ${providerId} pool: ${error && error.message}`);
+    return 0;
+  }
+}
+
+/**
+ * The `keypool.authStart` channel.
+ *
+ * A plugin cannot start the host's sign-in: `onProviderOAuth({operation:"login"})`
+ * is invoked *by* the host when the operator connects the provider, and this
+ * manifest grants no `shell.openExternal` — so there is no flow to drive and no URL
+ * to hand back. It also matters that the step is real: the host offers a provider's
+ * models only once it holds a credential for it (`isChatProviderReady` needs
+ * `hasSecret`), and a pool declares `authKind: "oauth"`, so the one useful, truthful
+ * answer is which step is missing and exactly where it happens.
+ */
+function authStart(providerId) {
+  const id = validateProviderId(providerId);
+  const preset = presets.getPreset(id);
+  const label = preset.name;
+  const connections = connectionState();
+
+  if (connections && connections.has(id)) {
+    return {
+      state: "connected",
+      message: `PI-Desktop already holds a credential for ${label}: every request draws the next healthy key from the pool. Nothing left to sign in to.`,
+    };
+  }
+
+  const route = `Settings → AI providers and press “Connect key pool” on ${label}`;
+  if (connections === null) {
+    return {
+      state: "unsupported",
+      message:
+        `PI-Desktop's provider table could not be read, so whether it holds a credential for ${label} is unknown. ` +
+        `Open ${route} if the model picker does not offer this provider.`,
+    };
+  }
+
+  const ready = readyKeyCount(id);
+  if (ready === 0) {
+    return {
+      state: "unsupported",
+      message:
+        `${label} has no enabled key, so there is nothing to connect yet. Paste a key on this card, ` +
+        `then open ${route}.`,
+    };
+  }
+
+  return {
+    state: "unsupported",
+    message:
+      `This plugin cannot start the sign-in itself. Open ${route}: PI-Desktop asks the plugin for the credential, ` +
+      `stores it and only then offers this provider's models. ${ready} key${ready === 1 ? "" : "s"} ready in the pool.`,
+  };
 }
 
 function overview() {
@@ -1344,6 +1694,15 @@ async function onPanelInvoke(channel, payload = {}) {
           },
         };
       }
+
+      // The panel's two calls that used to have no backend: add a provider the app
+      // has never heard of, and ask to connect one. Both live above the agent tools
+      // section, next to the catalogue they change.
+      case "keypool.addProvider":
+        return { ok: true, data: addCustomProvider(payload || {}) };
+
+      case "keypool.authStart":
+        return { ok: true, data: authStart(payload && payload.providerId) };
 
       default:
         return { ok: false, error: `unknown channel ${channel}` };

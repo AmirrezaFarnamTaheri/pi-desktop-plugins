@@ -209,6 +209,11 @@ function clearAffinity(document, sessionId) {
 /**
  * Record an outcome: bench the account with backoff, or clear the penalty and
  * adopt whatever quota the provider advertised.
+ *
+ * As in `pool.noteResult`, a `forbidden` (403) answer is recorded and changes
+ * nothing else: the probe asks one endpoint for its model list, and a vendor may
+ * refuse that to a credential it serves inference for. Benching here would gate a
+ * working account on the strength of a model-list refusal.
  */
 function noteResult(document, accountId, result, now) {
   const account = document.accounts.find((entry) => entry.id === String(accountId));
@@ -234,6 +239,7 @@ function noteResult(document, accountId, result, now) {
     return account;
   }
   const kind = classifyStatus(status);
+  if (kind === "forbidden") return account;
   const base = BASE_COOLDOWN_MS[kind] || BASE_COOLDOWN_MS.unknown;
   const hinted = Number(source.retryAfterMs);
   account.backoffLevel = Math.min(8, account.backoffLevel + 1);

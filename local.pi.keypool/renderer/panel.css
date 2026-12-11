@@ -738,6 +738,16 @@ textarea.input {
   font-size: 12px;
 }
 
+/* The add-provider form sits under the top bar, outside any card. */
+.add-form.panel-form {
+  margin-top: 12px;
+  max-width: 900px;
+}
+
+.panel-form .add-row .field:first-child {
+  flex: 0 1 160px;
+}
+
 /* ------------------------------------------------------------------ footer */
 
 .footer {

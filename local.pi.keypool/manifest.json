@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "local.pi.keypool",
   "name": "Key Pool",
-  "version": "0.3.6",
-  "changelog": "0.3.6: The pool now follows the app's provider table while the plugin is running, not only at load. A provider configured in Settings after the plugin had started never reached the catalogue: its models were missing from the pool card for that endpoint and its own card never appeared, because `syncProviders` ran from `onLoad` alone and a packaged host re-reads a plugin manifest only on (re)load. A sync now compares a cheap fingerprint of the provider table (provider ids, `updated_at` and each row's model count, hashed) and returns the previous result with `changed: false` without touching any file when nothing moved. It runs from `onLoad`, from the panel's overview poll and from a timer (about 15 s while a panel is open, 60 s otherwise; the timer is cleared on unload). The merged catalogue is also declared to the running host through `pi.provider.register(name, declaration)` — positional, guarded with a `typeof` check on `pi.provider.register` and wrapped per call in try/catch — once per provider at load, where the host drains its pending declarations; the manifest write stays as the fallback and as what a restart reads. The sync result carries `fingerprint`, `modelsMerged`, `registered`, `registerErrors` and `needsReload`, and the panel adds one line, provider list updated — reload PI-Desktop to select the new models, only while the running host is still on the list it read at startup — which is every mid-session change, since a new list cannot be handed to a host already running.",
+  "version": "0.3.7",
+  "changelog": "0.3.7: A provider can now be added from the panel, and it survives the two-second overview re-sync that replaces the whole catalogue. It is stored in providers.json, merged as a third input after the app rows and before the curated fallback, and included in the rebuilt manifest, which is what a restart reads. The panel gained the controls it never had: an Add provider form and a per-card Sign in. A refused paste now reports on the form that produced it instead of at the top of the page. Sign in reports what it actually did: connected when the host already holds a credential, otherwise the route that does work (Settings, AI providers, Connect key pool), because the host starts that sign-in and not the plugin. Finally, a probe answering 403 is no longer a dead credential: only 401 means the key was refused. A key that can chat but may not list models stays in rotation, which is what the four NVIDIA keys were hitting when the panel labelled them Rejected.",
   "author": "local",
   "main": "main.js",
   "i18n": {
@@ -423,7 +423,17 @@
     "net.anyHost"
   ],
   "net": {
-    "domains": [],
+    "domains": [
+      "api.anthropic.com",
+      "api.deepseek.com",
+      "api.groq.com",
+      "api.mistral.ai",
+      "api.openai.com",
+      "api.x.ai",
+      "generativelanguage.googleapis.com",
+      "integrate.api.nvidia.com",
+      "openrouter.ai"
+    ],
     "anyHost": true
   },
   "engines": {

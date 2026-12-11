@@ -13,6 +13,7 @@
         <p id="subtitle" class="subtitle">Rotate several API keys behind one provider.</p>
       </div>
       <div class="topbar-actions">
+        <button id="addProviderBtn" class="btn btn-primary" type="button" aria-expanded="false" title="Pool a provider that is not in this list yet">＋ Add provider</button>
         <button id="probeAllBtn" class="btn" type="button">Probe all keys</button>
         <button id="syncBtn" class="btn" type="button" title="Re-read the providers configured in PI-Desktop">Sync</button>
         <button id="refreshBtn" class="btn btn-quiet" type="button" title="Refresh">Refresh</button>
@@ -22,6 +23,51 @@
     </header>
 
     <p id="statusLine" class="statusline" role="status" hidden></p>
+    <!--
+      Adding a provider has to be possible from here: a provider that is neither
+      in PI-Desktop's table nor in the curated catalogue otherwise has no card, and
+      a pool with no card is a pool nobody can put a key in.
+    -->
+    <form id="addProviderForm" class="add-form panel-form" hidden>
+      <div class="add-head">
+        <h3>Add a provider</h3>
+        <p>A provider this pool should rotate keys for. If PI-Desktop already knows the endpoint, press Sync instead — two entries for one endpoint are two pools.</p>
+      </div>
+      <div class="add-row">
+        <label class="field">
+          <span>Provider id</span>
+          <input class="input provider-id-input" type="text" maxlength="64" placeholder="my-gateway" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field field-wide">
+          <span>Name shown in the model picker</span>
+          <input class="input provider-name-input" type="text" maxlength="80" placeholder="My gateway" autocomplete="off" />
+        </label>
+      </div>
+      <div class="add-row">
+        <label class="field field-wide">
+          <span>Base URL</span>
+          <input class="input provider-url-input" type="url" placeholder="https://gateway.example/v1" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>API style</span>
+          <select class="input provider-style-select">
+            <option value="chat_completions">chat_completions</option>
+            <option value="responses">responses</option>
+            <option value="anthropic_messages">anthropic_messages</option>
+            <option value="google_generative_ai">google_generative_ai</option>
+          </select>
+        </label>
+      </div>
+      <div class="add-row">
+        <label class="field field-wide">
+          <span>Model ids (optional, comma separated)</span>
+          <input class="input provider-models-input" type="text" placeholder="model-a, model-b" autocomplete="off" spellcheck="false" />
+        </label>
+        <button class="btn btn-primary add-submit provider-submit" type="submit">Add provider</button>
+        <button id="addProviderCancel" class="btn btn-quiet provider-cancel" type="button">Cancel</button>
+      </div>
+      <p class="form-error provider-error" role="alert" hidden></p>
+    </form>
 
     <main id="providers" class="providers" aria-live="polite" aria-busy="false"></main>
 
@@ -59,6 +105,7 @@
             <button class="btn btn-small probe-provider" type="button" title="Probe every key in this pool">Probe</button>
             <button class="btn btn-small copy-all" type="button" title="Copy every enabled key: one per line, label then key">Copy all</button>
             <button class="btn btn-small btn-primary add-key-open" type="button" aria-expanded="false">Add keys</button>
+            <button class="btn btn-small btn-primary auth-start" type="button" hidden title="Start PI-Desktop's sign-in for this provider">Sign in</button>
             <span class="health-legend" hidden></span>
           </div>
 

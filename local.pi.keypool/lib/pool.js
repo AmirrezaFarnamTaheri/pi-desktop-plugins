@@ -585,6 +585,21 @@ function noteAssign(pool, keyId, now) {
 
 /* ------------------------------------------------------- outcome accounting */
 
+/**
+ * What a probe status says about the *key*.
+ *
+ * `auth` is the only class that accuses the credential, and only a 401 produces
+ * it: "the provider does not accept this key".
+ *
+ * `forbidden` (403) is a separate answer, and the distinction is the whole point.
+ * The probe is `GET {baseUrl}/models`, and a vendor that gates its model list —
+ * NVIDIA answers 403 there for keys that still serve inference — is answering
+ * about the endpoint, not about the credential. Filing 403 under `auth` benched
+ * working keys for fifteen minutes with exponential backoff and painted them dead,
+ * which the panel renders as "Rejected" (renderer/panel.js:492), so a pool of
+ * good NVIDIA keys emptied itself on its own probe. A forbidden answer is
+ * recorded and imposes no penalty: the host owns the real request.
+ */
 function classifyStatus(status) {
   const code = Number(status);
   if (!Number.isFinite(code) || code <= 0) return "network";
@@ -593,7 +608,8 @@ function classifyStatus(status) {
   // the quota class. Without this the remap fell into `unknown`, and an
   // out-of-credit key was benched for 30s instead of the documented hour.
   if (code === 402) return "quota";
-  if (code === 401 || code === 403) return "auth";
+  if (code === 401) return "auth";
+  if (code === 403) return "forbidden";
   if (code >= 500) return "server";
   return "unknown";
 }
@@ -602,6 +618,13 @@ function classifyStatus(status) {
  * Record the outcome of a probe (or an operator-reported failure) against a
  * key: extend its cooldown with exponential backoff, or clear the penalty on
  * success and adopt whatever quota the response advertised.
+ *
+ * One exception, and it is load-bearing: a `forbidden` answer (403) is recorded
+ * without imposing any penalty. The probe is a model-list request, and a vendor
+ * may refuse that to a credential it will happily serve inference for (NVIDIA
+ * does). Benching the key there takes a working key out of rotation, which is
+ * strictly worse than leaving the operator to see the host's own 403 in a real
+ * request. Any cooldown the key already carries stays exactly as it was.
  */
 function noteResult(pool, keyId, result, now) {
   const key = findKey(pool, keyId);
@@ -630,6 +653,11 @@ function noteResult(pool, keyId, result, now) {
   }
 
   const kind = classifyStatus(status);
+  if (kind === "forbidden") {
+    // Recorded above; no cooldown, no backoff, still in rotation.
+    if (source.disable === true) key.enabled = false;
+    return key;
+  }
   const base = BASE_COOLDOWN_MS[kind] || BASE_COOLDOWN_MS.unknown;
   const hinted = Number(source.retryAfterMs);
   key.backoffLevel = Math.min(8, key.backoffLevel + 1);
@@ -658,16 +686,23 @@ function noteResult(pool, keyId, result, now) {
 
 /* ---------------------------------------------------------------- reporting */
 
-/** Statuses that mean the credential itself was rejected, not merely throttled. */
-const DEAD_STATUSES = new Set([401, 403]);
+/**
+ * Statuses that mean the credential itself was refused, not merely throttled.
+ * A 403 is deliberately absent: it says the key may not use *this endpoint*, and
+ * the rest of the pool's traffic is the host's business.
+ */
+const DEAD_STATUSES = new Set([401]);
 
 /**
  * Traffic-light health for one key, which is what the panel and the dock paint.
  *
  *   ok       — the key can serve a request right now
  *   cooldown — temporarily benched (429 / quota / backoff); it recovers on its own
- *   dead     — the provider rejected the credential, or the operator turned it off;
- *              it will not recover without a new key or a manual re-enable
+ *   dead     — the provider refused the credential (401), or the operator turned it
+ *              off; it will not recover without a new key or a manual re-enable
+ *
+ * `dead` is what the panel renders as the red "Rejected" badge
+ * (renderer/panel.js:492), so only a refused credential may produce it.
  */
 function keyHealth(key, state, now) {
   if (!key || key.enabled === false) return "dead";
