@@ -23,6 +23,7 @@
  */
 
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 
 const pool = require("./lib/pool");
@@ -624,10 +625,32 @@ function connectionState() {
   return connectedPools;
 }
 
-/** Where the manifest lives: overridable so a test never writes the shipped file. */
+/**
+ * Where the manifest lives.
+ *
+ * `PI_KEYPOOL_MANIFEST_DIR` overrides it, and a test run gets a private copy: a suite
+ * that exercises the sync path must never rewrite the manifest this installation ships.
+ * It used to, and the consequence was a real one — "the committed manifest declares the
+ * curated catalogue only" passed in the repository and failed in an installed tree,
+ * because a sibling suite had regenerated the file from that machine's provider table
+ * before the assertion read it.
+ */
+let testManifestDir = null;
 function manifestDir() {
   const override = process.env.PI_KEYPOOL_MANIFEST_DIR;
-  return override && override.trim() ? override.trim() : __dirname;
+  if (override && override.trim()) return override.trim();
+  if (process.env.NODE_TEST_CONTEXT) {
+    if (!testManifestDir) {
+      testManifestDir = fs.mkdtempSync(path.join(os.tmpdir(), "keypool-manifest-"));
+      try {
+        fs.copyFileSync(path.join(__dirname, "manifest.json"), path.join(testManifestDir, "manifest.json"));
+      } catch {
+        /* a missing shipped manifest is written from scratch by the builder */
+      }
+    }
+    return testManifestDir;
+  }
+  return __dirname;
 }
 
 /** A declaration list as text, for "is this the list the host holds?" comparisons. */
