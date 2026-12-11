@@ -20,14 +20,14 @@ const presets = require("../lib/presets");
 // The same durable writer every pool file uses: a manifest that is half written
 // when the process dies is a plugin that no longer loads.
 const durable = require("../lib/durable-file.cjs");
-const VERSION = "0.3.7";
+const VERSION = "0.4.0";
 
 /**
  * One release note, kept next to the version so a regenerated manifest cannot
  * drop it. Plain text: the manifest is English-only, and this field is prose.
  */
 const CHANGELOG =
-  "0.3.7: A provider can now be added from the panel, and it survives the two-second overview re-sync that replaces the whole catalogue. It is stored in providers.json, merged as a third input after the app rows and before the curated fallback, and included in the rebuilt manifest, which is what a restart reads. The panel gained the controls it never had: an Add provider form and a per-card Sign in. A refused paste now reports on the form that produced it instead of at the top of the page. Sign in reports what it actually did: connected when the host already holds a credential, otherwise the route that does work (Settings, AI providers, Connect key pool), because the host starts that sign-in and not the plugin. Finally, a probe answering 403 is no longer a dead credential: only 401 means the key was refused. A key that can chat but may not list models stays in rotation, which is what the four NVIDIA keys were hitting when the panel labelled them Rejected.";
+  "0.4.0: Pools can be added from either surface, and a pool's provider can be configured here instead of nowhere. The dock gained the Add provider flow the panel already had, so a new pool no longer means a new key on an existing one. Every card in both surfaces gained Models..., which fetches the provider's own /models with a pooled key and lets the operator tick which ids to expose; the selection is stored in model-overrides.json, applied after the catalogue merge so the two-second poll cannot drop it, and published in the rebuilt manifest. A failed fetch does not lie: the dialog says the list could not be reloaded, gives the reason, and shows the declared models instead. A provider added here can also be edited (name, endpoint, api style) and removed, and removal refuses while the pool still holds keys rather than leaving keys behind under an id nothing declares. 0.3.7: A provider can now be added from the panel, and it survives the overview re-sync. A probe answering 403 is no longer a dead credential: only 401 means the key was refused, so a key that can chat but may not list models stays in rotation.";
 
 const AGENT_TOOLS = [
   {

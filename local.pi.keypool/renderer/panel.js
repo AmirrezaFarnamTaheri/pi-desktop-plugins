@@ -31,6 +31,9 @@ const state = {
   status: "loading",
   busy: false,
   prefs: { theme: "auto", revealKeys: false, collapsedPools: [] },
+  // The dialog on screen, if any. It lives on `document.body`, outside the list
+  // the two-second poll rebuilds, so a refresh cannot destroy it mid-edit.
+  dialog: null,
   // providerId → { keyId: secret } for the cards the operator chose to reveal.
   // Secrets live here and nowhere else in the page: never on a DOM node, so a
   // re-render cannot carry them along and nothing can read them back as data.
@@ -188,10 +191,26 @@ async function call(channel, payload) {
   }
   const result = await bridge.invoke(channel, payload || {});
   if (!result || typeof result !== "object") return result;
-  if (result.ok === false) throw new Error(result.error || "The plugin rejected the request.");
+  if (result.ok === false) throw new Error(refusalMessage(result.error));
   return result;
 }
 
+/**
+ * A channel's `error`, as a sentence.
+ *
+ * Two shapes arrive here. `keypool.deleteKeys` and friends reject with a plain
+ * string, but `keypool.listModels` rejects with `{ code, message }` — and the
+ * old `new Error(result.error)` printed that object as `[object Object]`, which
+ * told the operator nothing at all. The message is preferred; the code is only
+ * a last resort.
+ */
+function refusalMessage(error) {
+  if (error && typeof error === "object") {
+    const text = typeof error.message === "string" && error.message ? error.message : String(error.code || "");
+    return text || "The plugin rejected the request.";
+  }
+  return String(error || "The plugin rejected the request.");
+}
 function notify(message, level) {
   // Best effort: the host owns the toast UI, and a panel without it still works.
   try {
@@ -216,6 +235,14 @@ const NO_ADD_PROVIDER =
   "This build cannot create providers from the panel. Add the provider in Settings → AI providers, then press Sync here.";
 const NO_AUTH_START =
   "This build cannot start a sign-in from the panel. Connect the provider in Settings → AI providers (Connect key pool), then press Refresh here.";
+const NO_LIST_MODELS =
+  "This build cannot ask the provider for its models. Set the model ids for this provider in Settings → AI providers.";
+const NO_SET_MODELS =
+  "This build cannot save a model list from the panel. Set the models for this provider in Settings → AI providers.";
+const NO_UPDATE_PROVIDER =
+  "This build cannot change a provider from the panel. Edit this provider in Settings → AI providers, then press Sync here.";
+const NO_REMOVE_PROVIDER =
+  "This build cannot remove a provider from the panel. Remove it in Settings → AI providers, then press Sync here.";
 
 /** The pool id is a file name and a host provider id, so it has one shape. */
 const PROVIDER_ID_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
@@ -294,6 +321,390 @@ async function addProvider() {
   } catch (cause) {
     showProviderError(explainFailure(cause, NO_ADD_PROVIDER));
   }
+}
+
+/* ------------------------------------------------------ provider dialogs */
+
+/**
+ * The dialogs, all of them on `document.body` and none inside a card.
+ *
+ * `render()` rebuilds the whole provider list on every poll, so a form living
+ * inside a card would be destroyed under the operator's hands, mid-edit, with
+ * the model list half ticked. One dialog at a time, and it owns the keyboard
+ * while it is open.
+ */
+function closeDialog() {
+  const open = state.dialog;
+  state.dialog = null;
+  if (!open) return;
+  open.remove();
+  document.removeEventListener("keydown", onDialogKey);
+}
+
+function onDialogKey(event) {
+  if (event && event.key === "Escape") closeDialog();
+}
+
+/**
+ * Build the shell every dialog shares: a labelled modal card, a message line
+ * that holds either an explanation or a refusal, and the action row.
+ *
+ * The Escape listener is attached to the card as well as to the document: in a
+ * webview the key goes to the node that has focus, and a page-level listener
+ * alone would leave the dialog open whenever focus stayed on the button that
+ * opened it.
+ */
+function openDialog(options) {
+  closeDialog();
+  const backdrop = make("div", "dialog-backdrop");
+  const card = make("div", `dialog ${options.className || ""}`.trim());
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-modal", "true");
+  card.setAttribute("aria-label", options.label || options.title);
+  card.appendChild(make("h3", "dialog-title", options.title));
+  if (options.hint) card.appendChild(make("p", "dialog-help", options.hint));
+  if (options.body) card.appendChild(options.body);
+
+  const message = make("p", "dialog-message");
+  message.hidden = true;
+  message.setAttribute("role", "alert");
+  card.appendChild(message);
+
+  const actions = make("div", "dialog-actions");
+  card.appendChild(actions);
+
+  backdrop.appendChild(card);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeDialog();
+  });
+  card.addEventListener("keydown", onDialogKey);
+  document.addEventListener("keydown", onDialogKey);
+  document.body.appendChild(backdrop);
+  state.dialog = backdrop;
+
+  const showMessage = (kind, text) => {
+    message.hidden = !text;
+    message.className = kind === "error" ? "dialog-message is-error" : "dialog-message";
+    message.textContent = text || "";
+  };
+
+  return { backdrop, card, message, actions, showMessage };
+}
+
+/** `[{ id }]` or `["id"]` becomes `["id"]`: the panel never assumes which. */
+function modelIds(value) {
+  return (Array.isArray(value) ? value : [])
+    .map((entry) => (entry && typeof entry === "object" ? entry.id : entry))
+    .map((id) => (id === null || id === undefined ? "" : String(id).trim()))
+    .filter(Boolean);
+}
+
+/** The API styles a provider can speak; the same list main.js accepts. */
+const API_STYLES = ["chat_completions", "responses", "anthropic_messages", "google_generative_ai"];
+
+/**
+ * The model list of one provider.
+ *
+ * Two ways in, on purpose: the ids this pool already declares are on screen from
+ * the first frame, so one can be unticked without a round trip, and "Reload from
+ * provider" asks the endpoint what it actually offers. A reload that comes back
+ * `source: "declared"` carries the plugin's own sentence about why the fetch was
+ * not possible; it is printed verbatim, because "the list did not change" and
+ * "the endpoint refused me" look identical otherwise.
+ *
+ * Model ids are provider-supplied text: they reach the page as `textContent` and
+ * as a checkbox `value`, never as markup.
+ */
+function openModelsDialog(provider) {
+  const name = String(provider.name || provider.providerId);
+  const selected = new Set(modelIds(provider.models));
+
+  const body = make("div", "dialog-fields");
+  const reload = make("button", "btn btn-small models-reload", "Reload from provider");
+  reload.type = "button";
+  reload.title = "Ask this provider's endpoint which models it offers";
+  body.appendChild(reload);
+  const list = make("div", "models-list");
+  body.appendChild(list);
+
+  const dialog = openDialog({
+    className: "models-dialog",
+    label: `Models for ${name}`,
+    title: `Models: ${name}`,
+    hint: "Tick the model ids this pool should offer. Reloading asks the provider's own /models endpoint; if that cannot be read, the ids this pool already declares are shown instead.",
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet models-cancel", "Cancel");
+  cancel.type = "button";
+  const save = make("button", "btn btn-primary models-save", "Save");
+  save.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(save);
+
+  const paint = (ids) => {
+    clear(list);
+    for (const id of ids) {
+      const row = make("label", "models-row");
+      const box = make("input", "models-check");
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = selected.has(id);
+      box.dataset.modelId = id;
+      box.addEventListener("change", () => {
+        if (box.checked) selected.add(id);
+        else selected.delete(id);
+      });
+      row.appendChild(box);
+      row.appendChild(make("span", "models-id", id));
+      list.appendChild(row);
+    }
+    if (list.children.length === 0) {
+      list.appendChild(
+        make("p", "models-empty", "No model ids yet. Press Reload from provider, or set them in Settings → AI providers."),
+      );
+    }
+  };
+  paint([...selected]);
+
+  reload.addEventListener("click", () => {
+    reload.disabled = true;
+    reload.textContent = "Reloading…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        const result = await call("keypool.listModels", { providerId: provider.providerId });
+        const data = (result && result.data) || {};
+        const fetched = modelIds(data.models);
+        // A tick the fetch did not return is kept: an endpoint that answers with
+        // fewer ids than the pool already uses must not silently drop one.
+        paint([...fetched, ...[...selected].filter((id) => !fetched.includes(id))]);
+        // Two different answers, said differently. `upstream` means the endpoint
+        // listed its models; `declared` means the fetch failed and the list on
+        // screen is what the pool already had — with the plugin's own sentence
+        // about why, printed verbatim. Otherwise "nothing changed" and "the
+        // endpoint refused me" look identical.
+        if (data.source === "declared") {
+          dialog.showMessage(
+            "info",
+            typeof data.message === "string" && data.message
+              ? data.message
+              : "The provider did not answer for its model list; the ids this pool already declares are shown.",
+          );
+        } else {
+          dialog.showMessage(
+            "info",
+            `Reloaded from the provider: ${fetched.length} model id${fetched.length === 1 ? "" : "s"} offered.`,
+          );
+        }
+      } catch (cause) {
+        dialog.showMessage("error", explainFailure(cause, NO_LIST_MODELS));
+      } finally {
+        reload.disabled = false;
+        reload.textContent = "Reload from provider";
+      }
+    })();
+  });
+
+  save.addEventListener("click", () => {
+    const models = [...list.querySelectorAll(".models-check")]
+      .filter((box) => box.checked)
+      .map((box) => String(box.value));
+    save.disabled = true;
+    save.textContent = "Saving…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        await call("keypool.setModels", { providerId: provider.providerId, models });
+        closeDialog();
+        notify(`${name}: model list saved.`);
+        await refresh(true);
+        setStatus(
+          "info",
+          `${name}: ${models.length} model${models.length === 1 ? "" : "s"} declared. ${RELOAD_NOTICE}`,
+        );
+      } catch (cause) {
+        // The dialog stays open: the list, and what was wrong with it, is right
+        // here. A refusal printed above the cards is a refusal nobody reads.
+        save.disabled = false;
+        save.textContent = "Save";
+        dialog.showMessage("error", explainFailure(cause, NO_SET_MODELS));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog());
+  const firstBox = list.querySelector(".models-check");
+  (firstBox || reload).focus();
+  return dialog;
+}
+
+/**
+ * Name, endpoint and API style of a provider this plugin created.
+ *
+ * Saving asks first: the keys already in the pool are sent to whatever endpoint
+ * is set here, so a typo in the URL points a live pool at nothing.
+ */
+function openEditDialog(provider) {
+  const current = String(provider.name || provider.providerId);
+  const field = (labelText, control) => {
+    const wrap = make("label", "dialog-field");
+    wrap.appendChild(make("span", "dialog-label", labelText));
+    wrap.appendChild(control);
+    return wrap;
+  };
+
+  const nameInput = make("input", "input edit-name");
+  nameInput.type = "text";
+  nameInput.maxLength = 80;
+  nameInput.autocomplete = "off";
+  nameInput.value = provider.name || "";
+
+  const urlInput = make("input", "input edit-url");
+  urlInput.type = "url";
+  urlInput.autocomplete = "off";
+  urlInput.spellcheck = false;
+  urlInput.value = provider.baseUrl || "";
+
+  const styleSelect = make("select", "input edit-style");
+  for (const style of API_STYLES) {
+    const option = make("option", null, style);
+    option.value = style;
+    styleSelect.appendChild(option);
+  }
+  styleSelect.value = API_STYLES.includes(provider.apiStyle) ? provider.apiStyle : API_STYLES[0];
+
+  const body = make("div", "dialog-fields");
+  body.appendChild(field("Name shown in the model picker", nameInput));
+  body.appendChild(field("Base URL", urlInput));
+  body.appendChild(field("API style", styleSelect));
+
+  const dialog = openDialog({
+    className: "edit-dialog",
+    label: `Edit ${current}`,
+    title: `Edit: ${current}`,
+    hint: "A provider this pool created. Its id stays the same; the keys already in the pool are sent to the endpoint set here.",
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet edit-cancel", "Cancel");
+  cancel.type = "button";
+  const save = make("button", "btn btn-primary edit-save", "Save");
+  save.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(save);
+
+  save.addEventListener("click", () => {
+    const values = {
+      providerId: provider.providerId,
+      name: nameInput.value.trim(),
+      baseUrl: urlInput.value.trim(),
+      apiStyle: styleSelect.value,
+    };
+    if (!values.name) {
+      dialog.showMessage("error", "Give the provider a name: it is what the model picker shows.");
+      return;
+    }
+    if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) {
+      dialog.showMessage("error", "The base URL must start with http:// or https://.");
+      return;
+    }
+    const moved = values.baseUrl !== provider.baseUrl;
+    const question = moved
+      ? `Point ${current} at ${values.baseUrl}? Every key in this pool will be sent there from now on.`
+      : `Save the changes to ${current}?`;
+    if (!window.confirm(question)) return;
+
+    save.disabled = true;
+    save.textContent = "Saving…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        await call("keypool.updateProvider", values);
+        closeDialog();
+        notify(`${values.name} updated.`);
+        await refresh(true);
+        setStatus("info", `${values.name} updated. ${RELOAD_NOTICE}`);
+      } catch (cause) {
+        save.disabled = false;
+        save.textContent = "Save";
+        dialog.showMessage("error", explainFailure(cause, NO_UPDATE_PROVIDER));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog());
+  nameInput.focus();
+  return dialog;
+}
+
+/**
+ * Removing a provider takes its keys with it, so it asks in a dialog that says
+ * how many are about to go.
+ *
+ * A dialog, not `window.confirm`, because the plugin can refuse: it will not
+ * remove a pool that still holds keys, and it answers with a sentence saying how
+ * many are left. A confirm box closes before that answer arrives, so the refusal
+ * used to land nowhere. Here it is printed inside the dialog, the dialog stays
+ * open, and the card is untouched — a refused removal is not a removal.
+ *
+ * Only a provider this plugin created can be removed; the card for an app
+ * provider never shows the button.
+ */
+function openRemoveDialog(provider) {
+  const name = String(provider.name || provider.providerId);
+  const held = provider.pool && Number(provider.pool.total) ? Number(provider.pool.total) : 0;
+
+  const body = make("div", "dialog-fields");
+  body.appendChild(
+    make(
+      "p",
+      "dialog-help",
+      held
+        ? `${name} is removed from this plugin, and its pool file — ${held} key${held === 1 ? "" : "s"} — goes with it. This cannot be undone.`
+        : `${name} is removed from this plugin. Its pool file is empty, so no key is lost. This cannot be undone.`,
+    ),
+  );
+
+  const dialog = openDialog({
+    className: "remove-dialog",
+    label: `Remove ${name}`,
+    title: `Remove ${name}?`,
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet remove-cancel", "Keep it");
+  cancel.type = "button";
+  const confirmRemove = make("button", "btn btn-danger remove-confirm", "Remove provider");
+  confirmRemove.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(confirmRemove);
+
+  confirmRemove.addEventListener("click", () => {
+    confirmRemove.disabled = true;
+    confirmRemove.textContent = "Removing…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        await call("keypool.removeProvider", { providerId: provider.providerId });
+        closeDialog();
+        notify(`${name} removed from the pool.`);
+        await refresh(true);
+        setStatus("info", `${name} removed from the pool.`);
+      } catch (cause) {
+        // A pool that still holds keys is refused, with a sentence saying how
+        // many. It belongs here, next to the button that asked, not above the
+        // cards where the operator is not looking.
+        confirmRemove.disabled = false;
+        confirmRemove.textContent = "Remove provider";
+        dialog.showMessage("error", explainFailure(cause, NO_REMOVE_PROVIDER));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog());
+  cancel.focus();
+  return dialog;
 }
 
 /* ------------------------------------------------------------------ render */
@@ -420,6 +831,24 @@ function providerCard(provider) {
         });
       });
     }
+  }
+
+  // Configuring the provider itself. The model list is a property of every pool;
+  // the name, endpoint and existence of a provider belong to the pool only when
+  // the pool is what created it — a provider from PI-Desktop is configured in
+  // Settings, and `updateProvider` refuses it for the same reason.
+  const customProvider = provider.origin === "custom";
+  const modelsBtn = card.querySelector(".models-open");
+  if (modelsBtn) modelsBtn.addEventListener("click", () => openModelsDialog(provider));
+  const editBtn = card.querySelector(".provider-edit");
+  if (editBtn) {
+    editBtn.hidden = !customProvider;
+    if (customProvider) editBtn.addEventListener("click", () => openEditDialog(provider));
+  }
+  const removeBtn = card.querySelector(".provider-remove");
+  if (removeBtn) {
+    removeBtn.hidden = !customProvider;
+    if (customProvider) removeBtn.addEventListener("click", () => openRemoveDialog(provider));
   }
 
   const rows = card.querySelector(".keys-body");

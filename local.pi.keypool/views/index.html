@@ -15,6 +15,12 @@
     <header class="bar">
       <span class="bar-title">Key Pools</span>
       <span id="tally" class="tally" title="Keys ready / total">—</span>
+      <!--
+        Adding a pool, not just a key. A provider that is neither in PI-Desktop's
+        table nor in the starter catalogue has no row here otherwise, and "open
+        the full panel to add one" is not an answer from the surface that is open.
+      -->
+      <button id="addProviderBtn" class="bar-add" type="button" title="Pool a provider that is not in this list yet">＋ provider</button>
       <button id="refreshBtn" class="icon-btn" type="button" title="Refresh" aria-label="Refresh">↻</button>
       <button id="openPanelBtn" class="icon-btn" type="button" title="Open the full Key Pool panel" aria-label="Open panel">⤢</button>
     </header>

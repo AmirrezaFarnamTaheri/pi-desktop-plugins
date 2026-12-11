@@ -106,6 +106,15 @@
             <button class="btn btn-small copy-all" type="button" title="Copy every enabled key: one per line, label then key">Copy all</button>
             <button class="btn btn-small btn-primary add-key-open" type="button" aria-expanded="false">Add keys</button>
             <button class="btn btn-small btn-primary auth-start" type="button" hidden title="Start PI-Desktop's sign-in for this provider">Sign in</button>
+            <!--
+              Configuring the provider itself: the model list for every pool, and
+              for a provider that exists only because it was added here, its name,
+              endpoint and API style. Without these, a provider added from this
+              panel could not be edited anywhere.
+            -->
+            <button class="btn btn-small models-open" type="button" title="Choose which of this provider's models the pool offers">Models…</button>
+            <button class="btn btn-small provider-edit" type="button" hidden title="Change this provider's name, endpoint or API style">Edit</button>
+            <button class="btn btn-small btn-danger provider-remove" type="button" hidden title="Remove this provider, and every key in its pool, from this plugin">Remove</button>
             <span class="health-legend" hidden></span>
           </div>
 
