@@ -661,6 +661,7 @@ function loadPage(options) {
 
   const sandbox = {
     document,
+    URL,
     navigator: {
       clipboard: {
         async writeText(text) {

@@ -460,3 +460,23 @@ test("invalid persisted enabled fields cannot become eligible credentials", () =
     assert.deepEqual(store.read("openai"), legacy);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test("configuration JSON files cannot be opened or enumerated as provider pools", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    fs.writeFileSync(path.join(dir, "providers.json"), JSON.stringify([{ id: "fixture" }]), "utf8");
+    fs.writeFileSync(path.join(dir, "model-overrides.json"), JSON.stringify({ version: 1, providers: {} }), "utf8");
+    store.write("openai", { version: 1, providerId: "openai", keys: [] });
+
+    assert.throws(() => store.file("providers"), /Invalid pool provider id/);
+    assert.throws(() => store.read("model-overrides"), /Invalid pool provider id/);
+    assert.deepEqual(store.listFiles(), ["openai"]);
+    assert.equal(store.withLock("providers", () => "locked"), "locked", "configuration lock IDs remain usable");
+    assert.equal(fs.existsSync(path.join(dir, "providers.json")), true, "the provider catalogue was not quarantined");
+    assert.equal(fs.existsSync(path.join(dir, "model-overrides.json")), true, "the model selections were not quarantined");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -36,6 +36,9 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "keypool-channels-data-"))
 process.env.PI_KEYPOOL_MANIFEST_DIR = manifestDir;
 
 const syncLib = require("../lib/sync");
+const storage = require("../lib/storage");
+const presets = require("../lib/presets");
+const manifestBuilder = require("../tools/build-manifest");
 const realReadAppProviders = syncLib.readAppProviders;
 
 /** The app's provider table, as `sync.readAppProviders` reports it. */
@@ -202,6 +205,12 @@ test("an upstream body is normalised: data, models, names, bounds and order", ()
   assert.deepEqual(models.normalizeUpstreamModels(""), [], "an empty body lists nothing");
   assert.deepEqual(models.normalizeUpstreamModels("not json"), [], "and neither does a body that does not parse");
 
+  assert.deepEqual(
+    models.normalizeUpstreamModels({ data: ["x".repeat(257), "usable-model"] }),
+    ["usable-model"],
+    "upstream IDs that Save must reject are filtered before they reach the picker",
+  );
+
   const many = models.normalizeUpstreamModels({
     data: Array.from({ length: 500 }, (_, index) => `m${String(index).padStart(3, "0")}`),
   });
@@ -310,15 +319,15 @@ test("a selection applies to a provider the app declared, not only to a custom o
   const appProviderId = "p_settings1";
   assert.ok(card(appProviderId), "the app's provider has a pool card");
 
-  const reply = await plugin.onPanelInvoke("keypool.setModels", { providerId: appProviderId, models: ["settings-model"] });
+  const reply = await plugin.onPanelInvoke("keypool.setModels", { providerId: appProviderId, models: ["settings-override-model"] });
   assert.equal(reply.ok, true, reply.error);
-  assert.deepEqual(card(appProviderId).models, ["settings-model"]);
+  assert.deepEqual(card(appProviderId).models, ["settings-override-model"]);
 
   const declared = readManifest().contributes.providers.find((provider) => provider.id === appProviderId);
   assert.deepEqual(
     declared.models.map((model) => model.id),
-    ["settings-model"],
-    "the override reaches the declaration too",
+    ["settings-override-model"],
+    "the override replaces the Settings model list in the card and manifest",
   );
 });
 
@@ -436,6 +445,96 @@ test("updateProvider refuses an edit that would break the declaration", async ()
   assert.equal(storedProviders().find((entry) => entry.id === "gw").baseUrl, "https://gw2.example/v1");
 });
 
+test("combined provider and model edits roll back together when the override write fails", async () => {
+  const beforeProvider = storedProviders().find((entry) => entry.id === "gw");
+  const beforeOverrides = fs.readFileSync(OVERRIDES_FILE, "utf8");
+  const originalWrite = storage.writeJsonAtomic;
+  let failed = false;
+  storage.writeJsonAtomic = (file, value, options) => {
+    if (file === OVERRIDES_FILE && !failed) {
+      failed = true;
+      throw new Error("simulated model override disk failure");
+    }
+    return originalWrite(file, value, options);
+  };
+  let reply;
+  try {
+    reply = await plugin.onPanelInvoke("keypool.updateProvider", {
+      providerId: "gw",
+      name: "Gateway partial edit",
+      baseUrl: "https://gw-partial.example/v1",
+      apiStyle: "responses",
+      models: ["partial-model"],
+    });
+  } finally {
+    storage.writeJsonAtomic = originalWrite;
+  }
+
+  assert.equal(failed, true, "the second half of the combined edit failed");
+  assert.equal(reply.ok, false, "the caller receives the transaction failure");
+  assert.match(String(reply.error), /previous provider and model settings were restored/i);
+  assert.deepEqual(storedProviders().find((entry) => entry.id === "gw"), beforeProvider);
+  assert.equal(fs.readFileSync(OVERRIDES_FILE, "utf8"), beforeOverrides);
+  assert.equal(card("gw").baseUrl, beforeProvider.baseUrl);
+});
+
+test("manifest publication failures are reported and retried after permissions return", async () => {
+  const originalWrite = manifestBuilder.writeManifestIfChanged;
+  manifestBuilder.writeManifestIfChanged = () => {
+    throw new Error("simulated manifest permission failure");
+  };
+  let reply;
+  try {
+    reply = await plugin.onPanelInvoke("keypool.setModels", {
+      providerId: "gw",
+      models: ["publication-pending-model"],
+    });
+  } finally {
+    manifestBuilder.writeManifestIfChanged = originalWrite;
+  }
+
+  assert.equal(reply.ok, false, "a saved but unpublished edit is not reported as complete");
+  assert.match(String(reply.error), /configuration was saved, but manifest publication failed/i);
+  assert.equal(plugin.__internals.syncProviders().publicationPending, false, "the next unchanged-fingerprint sync retries publication");
+  const declared = readManifest().contributes.providers.find((provider) => provider.id === "gw");
+  assert.deepEqual(declared.models.map((model) => model.id), ["publication-pending-model"]);
+});
+
+test("add publishes the fallback catalogue and reports a saved-but-unpublished provider", async () => {
+  const id = "fallback-gw";
+  const originalRead = syncLib.readAppProviders;
+  const originalWrite = manifestBuilder.writeManifestIfChanged;
+  syncLib.readAppProviders = () => ({ rows: [], error: "simulated provider database unavailable" });
+  manifestBuilder.writeManifestIfChanged = () => {
+    throw new Error("simulated manifest permission failure");
+  };
+  let reply;
+  try {
+    reply = await plugin.onPanelInvoke("keypool.addProvider", {
+      providerId: id,
+      name: "Fallback gateway",
+      baseUrl: "https://fallback.example/v1",
+      apiStyle: "chat_completions",
+      models: ["fallback-model"],
+    });
+  } finally {
+    syncLib.readAppProviders = originalRead;
+    manifestBuilder.writeManifestIfChanged = originalWrite;
+  }
+
+  assert.equal(reply.ok, false, "the provider is not claimed to be published");
+  assert.match(String(reply.error), /configuration was saved, but manifest publication failed/i);
+  assert.ok(storedProviders().some((entry) => entry.id === id), "the durable provider record is retained");
+  assert.ok(presets.hasPreset(id), "the fallback catalogue includes the saved provider");
+
+  const retry = plugin.__internals.syncProviders();
+  assert.equal(retry.publicationPending, false, "the next sync retries publication even after the DB read failed");
+  assert.ok(
+    readManifest().contributes.providers.some((provider) => provider.id === id),
+    "the fallback declaration reaches the manifest after write access returns",
+  );
+});
+
 /* ---------------------------------------------------------- removeProvider */
 
 test("removeProvider refuses a curated provider, and refuses while keys remain", async () => {
@@ -490,4 +589,63 @@ test("removeProvider deletes the provider and its pool once the keys are gone", 
     false,
     "nor is its model selection kept",
   );
+});
+
+
+test("provider removal refuses unreadable pools and retains the provider until deletion succeeds", async () => {
+  const id = "protected-gw";
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: id,
+    name: "Protected gateway",
+    baseUrl: "https://protected.example/v1",
+    apiStyle: "chat_completions",
+    models: ["protected-model"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const addedKeys = await plugin.onPanelInvoke("keypool.addKeys", {
+    providerId: id,
+    text: "sk-fixture-protected-gateway-key",
+  });
+  assert.equal(addedKeys.ok, true, addedKeys.error);
+
+  const store = await plugin.__internals.initStore();
+  const file = store.file(id);
+  const original = fs.readFileSync(file);
+  fs.appendFileSync(file, " ".repeat(storage.MAX_FILE_BYTES + 1 - original.length));
+
+  const unreadable = await plugin.onPanelInvoke("keypool.removeProvider", { providerId: id });
+  assert.equal(unreadable.ok, false, "an oversized pool is unknown, not empty");
+  assert.match(String(unreadable.error), /could not be read/i);
+  assert.ok(storedProviders().some((entry) => entry.id === id), "the provider record is retained");
+  assert.equal(fs.readFileSync(file).subarray(0, original.length).equals(original), true, "the original pool bytes are untouched");
+
+  fs.truncateSync(file, original.length);
+  const keyId = addedKeys.data.added[0].id;
+  const removedKey = await plugin.onPanelInvoke("keypool.removeKey", { providerId: id, keyId });
+  assert.equal(removedKey.ok, true, removedKey.error);
+
+  const originalUnlink = fs.unlinkSync;
+  fs.unlinkSync = function (target, ...args) {
+    if (target === file) {
+      const error = new Error("simulated pool unlink failure");
+      error.code = "EACCES";
+      throw error;
+    }
+    return originalUnlink.call(this, target, ...args);
+  };
+  let deletionFailure;
+  try {
+    deletionFailure = await plugin.onPanelInvoke("keypool.removeProvider", { providerId: id });
+  } finally {
+    fs.unlinkSync = originalUnlink;
+  }
+  assert.equal(deletionFailure.ok, false, "a failed pool unlink is not reported as removal");
+  assert.match(String(deletionFailure.error), /EACCES|unlink|permission/i);
+  assert.ok(storedProviders().some((entry) => entry.id === id), "the provider remains available for retry");
+  assert.equal(fs.existsSync(file), true, "the undeleted primary pool file remains");
+
+  const retry = await plugin.onPanelInvoke("keypool.removeProvider", { providerId: id });
+  assert.equal(retry.ok, true, retry.error);
+  assert.equal(storedProviders().some((entry) => entry.id === id), false);
+  assert.equal(fs.existsSync(file), false);
 });

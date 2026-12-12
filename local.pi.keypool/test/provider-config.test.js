@@ -407,7 +407,8 @@ test("Remove asks in a dialog first, and cancelling removes nothing", async () =
 
   let dialog = nodes(page, ".remove-dialog")[0];
   assert.ok(dialog, "Remove must ask before it deletes a pool and its keys");
-  assert.match(dialog.textContent, /cannot be undone/i, "and say what it is about to lose");
+  assert.match(dialog.textContent, /remove every key from this pool first/i, "the operator is told to empty the pool before removing its provider");
+  assert.doesNotMatch(dialog.textContent, /keys? .*goes? with it/i, "the confirmation never implies keys will be deleted");
   assert.equal(page.callsTo("keypool.removeProvider").length, 0, "opening the question removes nothing");
 
   dialog.querySelector(".remove-cancel").click();
@@ -485,6 +486,7 @@ test("Edit sends keypool.updateProvider with the typed name, endpoint and style,
     name: "Gateway, renamed",
     baseUrl: "https://gateway2.example/v1",
     apiStyle: "chat_completions",
+    models: ["model-a"],
   });
   await settle(() => /reload/i.test(statusText(page)));
   assert.match(statusText(page), /reload/i, "the operator is told a reload is what shows the change");
@@ -652,4 +654,153 @@ test("the dock's Remove asks in a dialog first, and a refusal leaves the row alo
   assert.equal(dialog.querySelector(".dialog-message").textContent, refusal);
   assert.ok(nodes(page, ".remove-dialog")[0], "the dialog stays open with the reason in it");
   assert.ok(nodes(page, ".provider")[0], "the provider is still listed");
+});
+
+
+test("manual model IDs can be saved when provider discovery returns no models", async () => {
+  const { page } = await openPage(PANEL, {
+    overview: overviewFixture([customFixture({ models: [] })]),
+    answers: {
+      "keypool.setModels": () => ({ ok: true, data: { providerId: CUSTOM_ID, models: [], needsReload: true } }),
+    },
+  });
+  page.selectors(".card")[0].querySelector(".models-open").click();
+  await flush();
+  const dialog = modelsDialog(page);
+  assert.equal(checksOf(dialog).length, 0, "the endpoint did not supply selectable models");
+  dialog.querySelector(".models-manual").value = "manual-a, manual-b\nmanual-c";
+  dialog.querySelector(".models-save").click();
+  await settle(() => page.callsTo("keypool.setModels").length > 0);
+  assert.deepEqual(payloadOf(page.callsTo("keypool.setModels")[0]), {
+    providerId: CUSTOM_ID,
+    models: ["manual-a", "manual-b", "manual-c"],
+  });
+});
+
+test("the dock can manually enter model IDs when discovery has no result", async () => {
+  const { page } = await openPage(DOCK, {
+    overview: overviewFixture([customFixture({ models: [] })]),
+    answers: {
+      "keypool.setModels": () => ({ ok: true, data: { providerId: CUSTOM_ID, models: [], needsReload: true } }),
+    },
+  });
+  page.selectors(".provider")[0].querySelector(".models-open").click();
+  await flush();
+  const dialog = modelsDialog(page);
+  assert.equal(checksOf(dialog).length, 0);
+  dialog.querySelector(".models-manual").value = "manual-x\nmanual-y";
+  dialog.querySelector(".models-save").click();
+  await settle(() => page.callsTo("keypool.setModels").length > 0);
+  assert.deepEqual(payloadOf(page.callsTo("keypool.setModels")[0]), {
+    providerId: CUSTOM_ID,
+    models: ["manual-x", "manual-y"],
+  });
+});
+
+test("Tab and Shift+Tab stay inside the panel and dock configuration modals", async () => {
+  for (const config of [PANEL, DOCK]) {
+    const { page } = await openPage(config);
+    page.selectors(config === PANEL ? ".card" : ".provider")[0].querySelector(".models-open").click();
+    await flush();
+    const dialog = modelsDialog(page);
+    const first = dialog.querySelector(".models-reload");
+    const last = dialog.querySelector(".models-save");
+
+    first.focus();
+    page.document.dispatchEvent({ type: "keydown", key: "Tab", shiftKey: true, preventDefault() {} });
+    assert.equal(page.document.activeElement, last, "Shift+Tab from the first control wraps to the last");
+    last.focus();
+    page.document.dispatchEvent({ type: "keydown", key: "Tab", shiftKey: false, preventDefault() {} });
+    assert.equal(page.document.activeElement, first, "Tab from the last control wraps to the first");
+  }
+});
+
+test("provider configuration fingerprints include models and endpoint fields", async () => {
+  for (const config of [PANEL, DOCK]) {
+    const { api } = await openPage(config, { overview: overviewFixture([customFixture()]) });
+    const first = api.fingerprint(overviewFixture([customFixture({ models: ["model-a"] })]));
+    const changedModels = api.fingerprint(overviewFixture([customFixture({ models: ["model-b"] })]));
+    const changedEndpoint = api.fingerprint(overviewFixture([customFixture({ baseUrl: "https://new.example/v1" })]));
+    assert.notEqual(first, changedModels, "model changes invalidate the render fingerprint");
+    assert.notEqual(first, changedEndpoint, "endpoint changes invalidate the render fingerprint");
+  }
+});
+
+test("a completed edit closes only its own dialog, not a newer dialog", async () => {
+  let finish;
+  const { page } = await openPage(PANEL, {
+    overview: overviewFixture([customFixture()]),
+    answers: {
+      "keypool.updateProvider": () => new Promise((resolve) => { finish = resolve; }),
+    },
+  });
+  const card = page.selectors(".card")[0];
+  card.querySelector(".provider-edit").click();
+  await flush();
+  const edit = page.selectors(".edit-dialog")[0];
+  page.sandbox.confirm = () => true;
+  edit.querySelector(".edit-name").value = "Updated gateway";
+  edit.querySelector(".edit-save").click();
+  await settle(() => typeof finish === "function");
+
+  edit.querySelector(".edit-cancel").click();
+  card.querySelector(".models-open").click();
+  await flush();
+  const newer = modelsDialog(page);
+  newer.querySelector(".models-manual").value = "keep-this-input";
+
+  finish({ ok: true, data: { providerId: CUSTOM_ID, needsReload: true } });
+  await flush();
+  assert.equal(modelsDialog(page), newer, "the older completion cannot close the newer dialog");
+  assert.equal(newer.querySelector(".models-manual").value, "keep-this-input", "the newer unsaved input survives");
+});
+
+test("a completed dock add closes only the add dialog that submitted it", async () => {
+  let finish;
+  const { page } = await openPage(DOCK, {
+    overview: overviewFixture([providerFixture()]),
+    answers: {
+      "keypool.addProvider": () => new Promise((resolve) => { finish = resolve; }),
+    },
+  });
+  page.element("addProviderBtn").click();
+  await flush();
+  const add = page.selectors(".add-provider-dialog")[0];
+  add.querySelector(".provider-id-input").value = "later-gateway";
+  add.querySelector(".provider-name-input").value = "Later gateway";
+  add.querySelector(".provider-url-input").value = "https://later.example/v1";
+  add.querySelector(".provider-models-input").value = "later-model";
+  add.querySelector(".provider-submit").click();
+  await settle(() => typeof finish === "function");
+
+  add.querySelector(".provider-cancel").click();
+  page.selectors(".provider")[0].querySelector(".models-open").click();
+  await flush();
+  const newer = modelsDialog(page);
+  newer.querySelector(".models-manual").value = "keep-this-dock-input";
+
+  finish({ ok: true, data: { providerId: "later-gateway", needsReload: true, modelsDropped: 0 } });
+  await flush();
+  assert.equal(modelsDialog(page), newer, "the older add completion cannot close the newer dialog");
+  assert.equal(newer.querySelector(".models-manual").value, "keep-this-dock-input");
+});
+
+test("the dock reports model IDs dropped by the 64-model add limit", async () => {
+  const models = Array.from({ length: 65 }, (_, index) => `model-${index}`);
+  const { page } = await openPage(DOCK, {
+    answers: {
+      "keypool.addProvider": () => ({ ok: true, data: { providerId: "many-models", needsReload: true, modelsDropped: 1 } }),
+    },
+  });
+  page.element("addProviderBtn").click();
+  await flush();
+  const dialog = page.selectors(".add-provider-dialog")[0];
+  dialog.querySelector(".provider-id-input").value = "many-models";
+  dialog.querySelector(".provider-name-input").value = "Many models";
+  dialog.querySelector(".provider-url-input").value = "https://many.example/v1";
+  dialog.querySelector(".provider-models-input").value = models.join(", ");
+  dialog.querySelector(".provider-submit").click();
+  await settle(() => page.callsTo("keypool.addProvider").length > 0);
+  await settle(() => /1 model id\(s\) were not saved/.test(statusText(page)));
+  assert.match(statusText(page), /1 model id\(s\) were not saved/);
 });

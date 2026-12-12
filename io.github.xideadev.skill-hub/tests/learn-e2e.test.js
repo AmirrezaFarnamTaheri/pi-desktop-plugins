@@ -286,8 +286,9 @@ test('the palette /learn entry either forwards the prompt or tells the user how 
   globalThis.pi = forwarded.pi;
   try {
     await main.onLoad();
-    const cmd = forwarded.commands.get('learn');
-    assert.ok(cmd, 'the plugin process never registered the manifest `learn` command');
+    const cmd = forwarded.commands.get('skill-hub.learn');
+    assert.ok(cmd, 'the plugin process never registered the namespaced palette command');
+    assert.equal(forwarded.commands.has('learn'), false, 'the plugin palette must not shadow the agent /learn command');
     assert.equal(typeof cmd.run, 'function', 'the registered `learn` command has no run()');
     await cmd.run();
     assert.equal(forwarded.sent.length, 1, 'the palette entry never reached the model');
@@ -302,7 +303,7 @@ test('the palette /learn entry either forwards the prompt or tells the user how 
   globalThis.pi = plain.pi;
   try {
     await main.onLoad();
-    await plain.commands.get('learn').run();
+    await plain.commands.get('skill-hub.learn').run();
     assert.equal(plain.toasts.length, 1, 'the palette entry did nothing and said nothing');
     assert.match(plain.toasts[0], /\/learn|skill_manage/, plain.toasts[0]);
   } finally {

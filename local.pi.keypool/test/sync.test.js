@@ -499,3 +499,70 @@ test("syncing an unchanged provider table does no work at all", () => {
     presets.setSynced([]);
   }
 });
+
+test("custom and Settings provider IDs stay in separate namespaces", () => {
+  const custom = {
+    id: "p_settings1",
+    name: "Custom gateway",
+    baseUrl: "https://custom-settings.example/v1",
+    apiStyle: "chat_completions",
+    models: [{ id: "custom-model" }],
+    origin: "custom",
+  };
+  const app = sync.entryFromRow({
+    ...VERBOO,
+    id: "settings-1",
+    name: "Settings gateway",
+    base_url: "https://settings.example/v1",
+    config_json: JSON.stringify({ models: [{ id: "settings-model" }] }),
+  });
+
+  const merged = sync.mergeCatalogue([], [app], { customs: [custom] });
+  const customEntry = merged.find((entry) => entry.id === "p_settings1");
+  const settingsEntry = merged.find((entry) => entry.origin === "app");
+
+  assert.ok(customEntry, "the existing custom pool ID remains intact");
+  assert.ok(settingsEntry, "the Settings provider remains available");
+  assert.notEqual(settingsEntry.id, customEntry.id, "the providers never share a pool ID");
+  assert.match(settingsEntry.id, /^p_app_/, "a colliding Settings ID moves into its own namespace");
+  assert.equal(new Set(merged.map((entry) => entry.id)).size, merged.length);
+  const declarations = sync.providerDeclarations(merged);
+  assert.equal(new Set(declarations.map((entry) => entry.id)).size, declarations.length);
+});
+
+test("operator models are retained before curated supplements up to the add limit", () => {
+  const operatorModels = Array.from({ length: 25 }, (_, index) => ({ id: `operator-model-${index}` }));
+  const curated = [{
+    id: "curated",
+    baseUrl: "https://many-models.example/v1",
+    models: [{ id: "curated-supplement" }],
+  }];
+  const custom = {
+    id: "custom-many",
+    baseUrl: "https://many-models.example/v1",
+    models: operatorModels,
+    origin: "custom",
+  };
+
+  const [merged] = sync.mergeCatalogue(curated, [], { customs: [custom] });
+  assert.deepEqual(
+    merged.models.slice(0, operatorModels.length).map((model) => model.id),
+    operatorModels.map((model) => model.id),
+  );
+  assert.equal(merged.models.length, 26);
+  assert.equal(merged.models[25].id, "curated-supplement");
+});
+
+test("provider declarations refuse duplicate IDs rather than sharing a pool", () => {
+  const duplicate = [
+    { id: "same", baseUrl: "https://one.example/v1", name: "One" },
+    { id: "same", baseUrl: "https://two.example/v1", name: "Two" },
+  ];
+  assert.throws(() => sync.providerDeclarations(duplicate), /duplicate provider id/i);
+});
+
+test("base URLs reject query strings and fragments before path appending", () => {
+  assert.match(sync.baseUrlProblem("https://gateway.example/v1?region=us"), /query or fragment/i);
+  assert.match(sync.baseUrlProblem("https://gateway.example/v1#models"), /query or fragment/i);
+  assert.equal(sync.baseUrlProblem("https://gateway.example/v1"), null);
+});

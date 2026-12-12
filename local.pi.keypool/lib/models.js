@@ -42,7 +42,7 @@ function collectIds(list) {
   const seen = new Set();
   for (const item of Array.isArray(list) ? list : []) {
     const candidate = item && typeof item === "object" && !Array.isArray(item) ? asId(item.id) || asId(item.name) : asId(item);
-    if (!candidate || seen.has(candidate)) continue;
+    if (!candidate || candidate.length > MAX_MODEL_ID_LENGTH || seen.has(candidate)) continue;
     seen.add(candidate);
     ids.push(candidate);
   }

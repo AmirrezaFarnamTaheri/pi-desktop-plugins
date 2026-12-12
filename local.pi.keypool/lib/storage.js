@@ -103,9 +103,18 @@ function safeId(value) {
   return /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(raw) ? raw : null;
 }
 
+const CONFIG_FILE_IDS = new Set(["providers", "model-overrides"]);
+
 function poolFile(dir, providerId) {
   const id = safeId(providerId);
-  if (!id) throw new Error(`Invalid provider id: ${providerId}`);
+  if (!id || CONFIG_FILE_IDS.has(id)) throw new Error(`Invalid pool provider id: ${providerId}`);
+  return path.join(dir, `${id}.json`);
+}
+
+/** Lock IDs share the JSON filename namespace but may name configuration files. */
+function lockFile(dir, providerId) {
+  const id = safeId(providerId);
+  if (!id) throw new Error(`Invalid provider lock id: ${providerId}`);
   return path.join(dir, `${id}.json`);
 }
 
@@ -541,7 +550,7 @@ function createStore(dir, options) {
 
   const held = new Set();
   function withLock(providerId, fn) {
-    const file = poolFile(dir, providerId);
+    const file = lockFile(dir, providerId);
     if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
     // A lock left behind by a process that died inside the critical section used to
     // disable this provider for good: every later read and every credential request
@@ -566,7 +575,7 @@ function createStore(dir, options) {
     );
   }
   // Internal calls made by an existing synchronous transaction reuse its lock.
-  const access = (providerId, fn) => held.has(poolFile(dir, providerId)) ? fn() : withLock(providerId, fn);
+  const access = (providerId, fn) => held.has(lockFile(dir, providerId)) ? fn() : withLock(providerId, fn);
   function withLocks(providerIds, fn) {
     const ids = [...new Set(providerIds)].sort();
     const acquire = index => index === ids.length ? fn() : withLock(ids[index], () => acquire(index + 1));
@@ -598,6 +607,9 @@ function createStore(dir, options) {
           try { fs.unlinkSync(target); }
           catch (error) { if (!error || error.code !== "ENOENT") throw error; }
         }
+        if (fs.existsSync(file) || fs.existsSync(backupPathFor(file))) {
+          throw new Error(`Could not fully remove the ${providerId} pool files; the provider record must be retained for retry.`);
+        }
       });
     },
     listFiles() {
@@ -605,7 +617,7 @@ function createStore(dir, options) {
         return [...new Set(fs.readdirSync(dir)
           .filter(name => /\.json(?:\.bak)?$/.test(name))
           .map(name => name.replace(/\.json(?:\.bak)?$/, ""))
-          .filter(id => safeId(id)))].sort();
+          .filter(id => safeId(id) && !CONFIG_FILE_IDS.has(id)))].sort();
       } catch {
         return [];
       }

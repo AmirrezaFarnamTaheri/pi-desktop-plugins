@@ -553,13 +553,11 @@ async function onLoad(ctx) {
           }
         }
       });
-      // The manifest advertises `learn`, and a manifest command the plugin
-      // process never registers is a dead entry: the host refuses to run it
-      // ("Command learn is not registered or runnable"). Register the same id
-      // here so selecting it does something, and say where the working entry
-      // point is when this facade has no message channel to forward through.
+      // The palette entry is namespaced so it cannot shadow the agent's real
+      // `/learn` command. The manifest and this registration must use the same
+      // ID; the agent extension continues to own the bare slash command.
       await p.commands.register({
-        id: "learn",
+        id: "skill-hub.learn",
         title: "Skill Hub: Distill a learned skill (/learn)",
         keywords: ["skill", "learn", "distill"],
         run: async () => {
@@ -636,7 +634,7 @@ async function onUnload() {
     try {
       await p.commands.unregister("skill-hub.open");
       await p.commands.unregister("skill-hub.review-now");
-      await p.commands.unregister("learn");
+      await p.commands.unregister("skill-hub.learn");
     } catch {}
   }
 }

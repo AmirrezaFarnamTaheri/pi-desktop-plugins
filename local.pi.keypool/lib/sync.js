@@ -51,6 +51,7 @@ function baseUrlProblem(url) {
   }
   if (parsed.username || parsed.password) return "base URL contains credentials";
   if (!parsed.hostname) return "base URL has no host";
+  if (raw.includes("?") || raw.includes("#")) return "base URL cannot include a query or fragment";
   return null;
 }
 
@@ -89,7 +90,11 @@ function modelsForRow(row) {
   const out = [];
   const seen = new Set();
   for (const model of models) {
-    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+    const id = typeof model === "string"
+      ? model.trim()
+      : model && typeof model === "object" && !Array.isArray(model) && typeof model.id === "string"
+        ? model.id.trim()
+        : "";
     if (!id || id.length > 256 || seen.has(id)) continue;
     seen.add(id);
     const contextWindow = Number(model && model.contextWindow);
@@ -120,7 +125,7 @@ function entryFromRow(row) {
   const models = modelsForRow(row);
   if (models.length === 0) return null;
 
-  const label = String(row.name || "").trim() || id;
+  const label = (typeof row.name === "string" ? row.name.trim() : "") || id;
   const name = `${label.slice(0, MAX_NAME_LENGTH)} key pool`;
 
   return {
@@ -203,7 +208,7 @@ function readAppProviders(dbPath) {
 }
 
 /** How many models one provider declaration may carry after the merge. */
-const MAX_MERGED_MODELS = 24;
+const MAX_MERGED_MODELS = 64;
 
 /** Union of two model lists, `primary` first, ids deduplicated and bounded. */
 function mergeModels(primary, secondary) {
@@ -211,8 +216,12 @@ function mergeModels(primary, secondary) {
   const seen = new Set();
   const sources = [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])];
   for (const model of sources) {
-    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
-    if (!id || seen.has(id)) continue;
+    const id = typeof model === "string"
+      ? model.trim()
+      : model && typeof model === "object" && !Array.isArray(model) && typeof model.id === "string"
+        ? model.id.trim()
+        : "";
+    if (!id || id.length > 256 || seen.has(id)) continue;
     seen.add(id);
     out.push(typeof model === "string" ? { id } : { ...model });
     if (out.length >= MAX_MERGED_MODELS) break;
@@ -240,7 +249,7 @@ function mergeModels(primary, secondary) {
  */
 function mergeCatalogue(curated, synced, options) {
   const merged = [];
-  const seen = new Set();
+  const seenEndpoints = new Set();
 
   const curatedByUrl = new Map();
   for (const entry of Array.isArray(curated) ? curated : []) {
@@ -258,9 +267,8 @@ function mergeCatalogue(curated, synced, options) {
     syncedByUrl.set(key, entry);
   }
 
-  // Providers the operator added from the Key Pool panel: a third input, because
-  // they exist in neither side of the app's table. Skipping them here is how a
-  // custom provider would vanish from the panel on the next 2 s poll.
+  // Custom pool IDs own credential files. Reserve them before assigning any
+  // Settings IDs so an ID collision can never make two cards share credentials.
   const customByUrl = new Map();
   for (const entry of Array.isArray(options && options.customs) ? options.customs : []) {
     if (!entry || !entry.id) continue;
@@ -268,32 +276,44 @@ function mergeCatalogue(curated, synced, options) {
     if (!key || customByUrl.has(key)) continue;
     customByUrl.set(key, entry);
   }
+  const usedIds = new Set([...customByUrl.values()].map((entry) => String(entry.id)));
+
+  function uniqueAppId(entry, preferredId) {
+    const preferred = String(preferredId);
+    if (!usedIds.has(preferred)) {
+      usedIds.add(preferred);
+      return preferred;
+    }
+    const source = String(entry.appProviderId || entry.id);
+    const flat = source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40) || "provider";
+    const digest = crypto.createHash("sha256").update(source).digest("hex").slice(0, 10);
+    let candidate = `p_app_${flat}_${digest}`;
+    let suffix = 2;
+    while (usedIds.has(candidate)) candidate = `p_app_${flat.slice(0, 36)}_${digest}_${suffix++}`;
+    usedIds.add(candidate);
+    return candidate;
+  }
 
   for (const entry of syncedByUrl.values()) {
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seenEndpoints.has(key)) continue;
+    seenEndpoints.add(key);
     const curatedMatch = curatedByUrl.get(key);
+    const preferredId = curatedMatch ? curatedMatch.id : entry.id;
+    const id = uniqueAppId(entry, preferredId);
     merged.push(
       curatedMatch
-        ? {
-            ...entry,
-            id: curatedMatch.id,
-            models: mergeModels(curatedMatch.models, entry.models),
-          }
-        : entry,
+        ? { ...entry, id, models: mergeModels(curatedMatch.models, entry.models) }
+        : { ...entry, id },
     );
   }
 
-  // The operator's own providers, after the app's rows and before the curated
-  // starters, so one card per endpoint again: an app row on that endpoint is the
-  // live truth and keeps its id, a curated entry gives way. A custom entry keeps
-  // the id the operator typed — keys, the host's provider row and the stored OAuth
-  // credential are all keyed by it, and it is the id a Settings connect later uses.
+  // A custom provider keeps its own ID and its models stay ahead of curated
+  // supplements, so an operator's 25th model is not silently discarded.
   for (const entry of customByUrl.values()) {
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seenEndpoints.has(key)) continue;
+    seenEndpoints.add(key);
     const curatedMatch = curatedByUrl.get(key);
     merged.push({
       ...entry,
@@ -302,31 +322,30 @@ function mergeCatalogue(curated, synced, options) {
     });
   }
 
-  // Once the app has providers of its own, the pool mirrors the app instead of
-  // also offering the curated starter set: a pool for a provider you never
-  // configured cannot rotate anything, and shows up as an empty, broken card.
   if (options && options.configuredOnly && merged.length > 0) return merged;
 
   for (const entry of Array.isArray(curated) ? curated : []) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
+    if (key && seenEndpoints.has(key)) continue;
+    if (usedIds.has(String(entry.id))) continue;
+    if (key) seenEndpoints.add(key);
+    usedIds.add(String(entry.id));
     merged.push({ ...entry, origin: entry.origin || "catalogue" });
   }
   return merged;
 }
 
-/**
- * The provider block that goes into the manifest, from a merged catalogue.
- *
- * A declaration is published — the manifest ships with the plugin and is world
- * readable — so an endpoint that carries credentials stops the write instead of
- * travelling into it. Failing loudly is the point: a manifest with a silently
- * missing provider is a support ticket, a manifest with a key in it is an incident.
- */
 function providerDeclarations(entries) {
+  const seenIds = new Set();
   return (Array.isArray(entries) ? entries : []).map((preset) => {
+    if (typeof preset.id !== "string" || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(preset.id)) {
+      throw new Error(`Refusing to declare an invalid provider id: ${String(preset.id)}.`);
+    }
+    if (seenIds.has(preset.id)) {
+      throw new Error(`Refusing to declare duplicate provider id ${preset.id}; pool credentials must never be shared.`);
+    }
+    seenIds.add(preset.id);
     const problem = baseUrlProblem(preset.baseUrl);
     if (problem) {
       throw new Error(`Refusing to declare ${preset.id}: ${problem}. The manifest is published with the plugin.`);
@@ -346,14 +365,6 @@ function providerDeclarations(entries) {
   });
 }
 
-/**
- * The bare hostnames a provider list talks to, for `net.domains`.
- *
- * `net.domains` was empty while `net.anyHost` was true, so the manifest declared
- * nothing about the hosts this plugin reaches. Declaring the known endpoints does
- * not narrow anything on its own (`anyHost` stays, because a provider the operator
- * adds later must still work) — it makes the outbound set auditable.
- */
 function providerDomains(entries) {
   const hosts = new Set();
   for (const entry of Array.isArray(entries) ? entries : []) {

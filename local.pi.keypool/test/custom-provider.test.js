@@ -225,7 +225,7 @@ test("a duplicate or unusable id is refused, and nothing is written", async () =
   });
   assert.equal(curated.ok, false, "an id the preset catalogue already uses is refused");
 
-  for (const badId of ["My Gateway", "a", "-dash-", "UPPER", "with space", "x".repeat(65)]) {
+  for (const badId of ["My Gateway", "1gw", "-dash-", "UPPER", "with space", "providers", "model-overrides", "x".repeat(65)]) {
     const reply = await plugin.onPanelInvoke("keypool.addProvider", { ...ADD, providerId: badId });
     assert.equal(reply.ok, false, `"${badId}" must not become a provider id`);
   }
@@ -243,6 +243,15 @@ test("a duplicate or unusable id is refused, and nothing is written", async () =
     baseUrl: "https://user:token@gateway.example/v1",
   });
   assert.equal(withCredentials.ok, false, "an endpoint carrying credentials is refused, not published");
+
+  for (const [providerId, baseUrl] of [
+    ["query-url", "https://query.example/v1?region=us"],
+    ["fragment-url", "https://fragment.example/v1#models"],
+  ]) {
+    const reply = await plugin.onPanelInvoke("keypool.addProvider", { ...ADD, providerId, baseUrl });
+    assert.equal(reply.ok, false, "a URL the request builder cannot append /models to is refused");
+    assert.match(String(reply.error), /query or fragment/i);
+  }
 
   const badStyle = await plugin.onPanelInvoke("keypool.addProvider", { ...ADD, providerId: "bad-style", apiStyle: "telepathy" });
   assert.equal(badStyle.ok, false, "an unknown API style is refused");
@@ -273,6 +282,7 @@ test("an unusable stored entry is dropped and reported, not thrown", () => {
     { id: "no-url", name: "no url", baseUrl: "not a url", apiStyle: "responses", models: [] },
     { id: "no-style", name: "no style", baseUrl: "https://style.example/v1", apiStyle: "telepathy", models: [] },
     { id: "hand-made", name: "duplicate", baseUrl: "https://hand.example/v2", apiStyle: "responses", models: [] },
+    { id: "bad-name", name: { toString: null }, baseUrl: "https://bad-name.example/v1", apiStyle: "responses", models: [] },
     "not an object",
   ];
   fs.writeFileSync(PROVIDERS_FILE, `${JSON.stringify(records, null, 2)}\n`);
@@ -302,6 +312,11 @@ test("an unusable stored entry is dropped and reported, not thrown", () => {
     ),
     "nothing unusable is published in the manifest",
   );
+
+  // Later tests add providers through the public channel. Restore a clean file
+  // rather than relying on an add operation to overwrite a partially bad file.
+  fs.writeFileSync(PROVIDERS_FILE, JSON.stringify([]));
+  plugin.__internals.syncProviders({ force: true });
 });
 
 /* ------------------------------------------------------------- authStart */
@@ -397,4 +412,57 @@ test("customs are merged before the configuredOnly cut, and yield to an app row 
     1,
     "one endpoint still gets one card",
   );
+});
+
+
+test("all valid operator model IDs survive add and the catalogue merge", async () => {
+  fs.writeFileSync(PROVIDERS_FILE, JSON.stringify([]));
+  plugin.__internals.syncProviders({ force: true });
+  const models = Array.from({ length: 25 }, (_, index) => `operator-model-${index}`);
+  const reply = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: "many-models",
+    name: "Many models",
+    baseUrl: "https://many-models.example/v1",
+    apiStyle: "chat_completions",
+    models,
+  });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.data.modelsDropped, 0);
+  assert.deepEqual(reply.data.models.map((model) => model.id), models);
+  assert.deepEqual(card("many-models").models, models);
+  const declared = readManifest().contributes.providers.find((provider) => provider.id === "many-models");
+  assert.deepEqual(declared.models.map((model) => model.id), models);
+});
+
+test("an add that loses a race to a newly configured Settings endpoint rolls back its record", async () => {
+  const id = "late-endpoint";
+  const endpoint = "https://late-endpoint.example/v1";
+  appRows = [];
+  plugin.__internals.syncProviders({ force: true });
+  const originalRead = syncLib.readAppProviders;
+  let first = true;
+  syncLib.readAppProviders = () => {
+    if (first) {
+      first = false;
+      return { rows: [appRow("late-settings", endpoint, "2026-02-11 11:00:00")], error: null };
+    }
+    return { rows: [appRow("late-settings", endpoint, "2026-02-11 11:00:00")], error: null };
+  };
+  try {
+    const reply = await plugin.onPanelInvoke("keypool.addProvider", {
+      providerId: id,
+      name: "Late endpoint",
+      baseUrl: endpoint,
+      apiStyle: "chat_completions",
+      models: ["late-model"],
+    });
+    assert.equal(reply.ok, false, "the Settings provider wins the endpoint race");
+    assert.doesNotMatch(String(reply.error), /manifest publication/i);
+    assert.equal(stored().some((entry) => entry.id === id), false, "no hidden provider record remains");
+    assert.equal(presets.hasPreset(id), false, "the rejected provider is not in the live catalogue");
+  } finally {
+    syncLib.readAppProviders = originalRead;
+    appRows = [];
+    plugin.__internals.syncProviders({ force: true });
+  }
 });

@@ -53,6 +53,7 @@ const AUTO_PROBE_PER_TICK = 3;
 let store = null;
 let autoProbeTimer = null;
 let autoProbeRunning = false;
+let manifestPublicationPending = false;
 
 function hostPi() {
   if (typeof pi !== "undefined" && pi) return pi;
@@ -198,6 +199,7 @@ function writePool(providerPool) {
  */
 function mutatePool(providerId, mutator) {
   return requireStore().withLock(providerId, () => {
+    if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
     const providerPool = readPool(providerId);
     const result = mutator(providerPool);
     writePool(providerPool);
@@ -336,7 +338,7 @@ function secretFingerprint(secret) {
 }
 
 /** Probe results thrown away instead of landing on a key, counted by reason. */
-const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0 };
+const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0, provider_config_changed: 0 };
 
 /**
  * Probe one key, or every key of a provider.
@@ -391,6 +393,8 @@ async function probeOne(providerId, keyId) {
     const snapshot = {
       keyId: key.id,
       secretPrint: secretFingerprint(key.secret),
+      baseUrl: preset.baseUrl,
+      apiStyle: preset.apiStyle,
       cooldownUntil: key.cooldownUntil,
       backoffLevel: key.backoffLevel,
       outcome: JSON.stringify(key.lastOutcome ?? null),
@@ -411,6 +415,16 @@ async function probeOne(providerId, keyId) {
         // The credential this result describes is gone. Writing it here would
         // bench (or clear) a key the probe never touched.
         discarded = "secret_changed";
+        currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
+        return current;
+      }
+      const currentPreset = presets.getPreset(providerId);
+      if (
+        !currentPreset ||
+        currentPreset.baseUrl !== snapshot.baseUrl ||
+        currentPreset.apiStyle !== snapshot.apiStyle
+      ) {
+        discarded = "provider_config_changed";
         currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
         return current;
       }
@@ -459,7 +473,9 @@ async function probeOne(providerId, keyId) {
           ? "the key was removed while the probe was in flight"
           : discarded === "secret_changed"
             ? "its secret was replaced while the probe was in flight"
-            : "a newer outcome was recorded while the probe was in flight";
+            : discarded === "provider_config_changed"
+              ? "the provider endpoint or API style changed while the probe was in flight"
+              : "a newer outcome was recorded while the probe was in flight";
       const now = currentPenalty
         ? `cooldown ${currentPenalty.cooldownUntil}ms / backoff ${currentPenalty.backoffLevel}`
         : "key gone";
@@ -778,6 +794,26 @@ function declareAtLoad() {
  */
 function syncProviders(options = {}) {
   const force = Boolean(options && options.force);
+  if (manifestPublicationPending && !force) {
+    try {
+      const retried = manifestBuilder.writeManifestIfChanged(manifestDir());
+      manifestPublicationPending = false;
+      if (lastSync) {
+        lastSync = {
+          ...lastSync,
+          changed: Boolean(retried.changed || lastSync.changed),
+          needsReload: Boolean(retried.changed || lastSync.needsReload),
+          publicationPending: false,
+          publicationError: null,
+          at: Date.now(),
+        };
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+      log("warn", `manifest publication remains pending: ${message}`);
+    }
+  }
   // Tests and offline runs opt out: sync reads the real provider table.
   if (process.env.PI_KEYPOOL_DISABLE_SYNC === "1") {
     lastSync = {
@@ -813,9 +849,7 @@ function syncProviders(options = {}) {
     return lastSync;
   }
   if (!force && lastSync && fingerprint === lastSyncFingerprint) {
-    // The table has not moved since this catalogue was built from it. A previous
-    // read error ends here: the table is readable again and unchanged.
-    lastSync = { ...lastSync, changed: false, error: null, at: Date.now() };
+    lastSync = { ...lastSync, error: null, at: Date.now() };
     return lastSync;
   }
   // What the running host holds is the manifest it read *before* this sync, so
@@ -861,10 +895,14 @@ function syncProviders(options = {}) {
   // catalogue (the panel, the dock and the credential hook all come after this).
   const adopted = adoptReplacedPools();
   let written = { changed: false, providers: null };
+  let publicationError = null;
   try {
     written = manifestBuilder.writeManifestIfChanged(manifestDir());
+    manifestPublicationPending = false;
   } catch (cause) {
-    log("warn", `could not rewrite the manifest: ${cause && cause.message}`);
+    manifestPublicationPending = true;
+    publicationError = cause instanceof Error ? cause.message : String(cause);
+    log("warn", `could not rewrite the manifest: ${publicationError}`);
   }
   lastSyncFingerprint = fingerprint;
   const declarations = written.providers || presets.manifestProviders();
@@ -891,6 +929,8 @@ function syncProviders(options = {}) {
     // stored entries could not be used (reported, never thrown).
     customs: customs.entries.length,
     customsDropped: customs.dropped,
+    publicationPending: manifestPublicationPending,
+    publicationError,
   };
   return lastSync;
 }
@@ -1082,7 +1122,8 @@ const CUSTOM_API_STYLES = ["chat_completions", "responses", "anthropic_messages"
  * The host's provider id rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`), narrowed to
  * lower case so two ids cannot differ by case alone.
  */
-const CUSTOM_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$/;
+const CUSTOM_PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_PROVIDER_IDS = new Set(["providers", "model-overrides"]);
 /** `MAX_PLUGIN_PROVIDER_MODELS` in the host's manifest validator. */
 const MAX_CUSTOM_MODELS = 64;
 /** The host's own limit for one model id. */
@@ -1103,9 +1144,17 @@ function customModelIds(values) {
   const seen = new Set();
   let dropped = 0;
   for (const value of Array.isArray(values) ? values : []) {
-    const id = (typeof value === "string" ? value : String((value && value.id) || "")).trim();
-    if (!id) continue;
-    if (id.length > MAX_CUSTOM_MODEL_ID || seen.has(id) || ids.length >= MAX_CUSTOM_MODELS) {
+    const id = typeof value === "string"
+      ? value.trim()
+      : value && typeof value === "object" && !Array.isArray(value) && typeof value.id === "string"
+        ? value.id.trim()
+        : "";
+    if (!id) {
+      if (value !== null && value !== undefined && value !== "") dropped += 1;
+      continue;
+    }
+    if (seen.has(id)) continue;
+    if (id.length > MAX_CUSTOM_MODEL_ID || ids.length >= MAX_CUSTOM_MODELS) {
       dropped += 1;
       continue;
     }
@@ -1116,38 +1165,46 @@ function customModelIds(values) {
 }
 
 /**
+ * One stored record → the catalogue entry/**
  * One stored record → the catalogue entry and the record to write back, or the
  * reason it cannot back a pool. The same function validates a request and a file
  * that a person edited, so the rules cannot drift apart.
  */
 function normalizeCustomProvider(source) {
   const raw = source && typeof source === "object" && !Array.isArray(source) ? source : {};
-  const id = String(raw.id ?? raw.providerId ?? "").trim();
+  const rawId = raw.id !== undefined ? raw.id : raw.providerId;
+  const id = typeof rawId === "string" ? rawId.trim() : "";
   if (!CUSTOM_PROVIDER_ID_PATTERN.test(id)) {
     return {
       id: describeId(id) || "(no id)",
-      problem:
-        "the id must be 2-64 lower-case letters, digits, dashes or underscores, and must start and end with a letter or a digit",
+      problem: "the id must start with a lower-case letter and contain only lower-case letters, digits, dashes or underscores (64 characters at most)",
     };
   }
-
-  const baseUrl = String(raw.baseUrl ?? "").trim();
+  if (RESERVED_PROVIDER_IDS.has(id)) {
+    return { id, problem: "this id is reserved for a Key Pool configuration file" };
+  }
+  if (raw.baseUrl !== undefined && typeof raw.baseUrl !== "string") {
+    return { id, problem: "the base URL must be a string" };
+  }
+  const baseUrl = (raw.baseUrl || "").trim();
   if (!/^https?:\/\//i.test(baseUrl)) {
     return { id, problem: `the base URL must start with http:// or https:// (got "${describeId(baseUrl)}")` };
   }
-  // The endpoint is published in the manifest and shown on the card, so an URL
-  // carrying credentials is refused rather than written down.
   const urlProblem = syncLib.baseUrlProblem(baseUrl);
-  if (urlProblem) return { id, problem: `${urlProblem}: the endpoint is published in the manifest` };
+  if (urlProblem) return { id, problem: `${urlProblem}: the request builder appends /models to this endpoint` };
 
-  const apiStyle = String(raw.apiStyle ?? "").trim();
+  if (raw.apiStyle !== undefined && typeof raw.apiStyle !== "string") {
+    return { id, problem: "the API style must be a string" };
+  }
+  const apiStyle = (raw.apiStyle || "").trim();
   if (!CUSTOM_API_STYLES.includes(apiStyle)) {
     return { id, problem: `the API style must be one of ${CUSTOM_API_STYLES.join(", ")}` };
   }
-
+  if (raw.name !== undefined && typeof raw.name !== "string") {
+    return { id, problem: "the provider name must be a string" };
+  }
   const models = customModelIds(raw.models);
-  const name = String(raw.name ?? "").trim().slice(0, MAX_CUSTOM_NAME) || id;
-
+  const name = (raw.name || "").trim().slice(0, MAX_CUSTOM_NAME) || id;
   return {
     id,
     problem: null,
@@ -1162,13 +1219,13 @@ function normalizeCustomProvider(source) {
       category: "Key Pool",
       probePath: "/models",
       models: models.ids.map((modelId) => ({ id: modelId })),
-      // Provenance: the panel and the sync report both say where this came from.
       origin: "custom",
     },
   };
 }
 
 /**
+ * Read the stored list./**
  * Read the stored list.
  *
  * Any failure ends in an empty list with a reason, never in a throw: `overview()`
@@ -1186,11 +1243,17 @@ function readCustomProviders() {
     return { entries: [], records: [], dropped: [{ id: CUSTOM_PROVIDERS_FILE, reason }] };
   }
   if (report.source === "backup" || report.source === "empty") {
-    log("warn", `${CUSTOM_PROVIDERS_FILE}: ${report.reason || report.source}; starting from an empty list`);
+    log("warn", `${CUSTOM_PROVIDERS_FILE}: ${report.reason || report.source}; using the last recoverable copy`);
   }
 
   const parsed = report.value;
   const dropped = [];
+  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+    dropped.push({
+      id: CUSTOM_PROVIDERS_FILE,
+      reason: "the provider file is corrupt or only partially recovered; repair it before changing provider records",
+    });
+  }
   if (parsed !== null && parsed !== undefined && !Array.isArray(parsed)) {
     dropped.push({ id: CUSTOM_PROVIDERS_FILE, reason: "the file does not hold a list of providers" });
   }
@@ -1230,27 +1293,29 @@ function readCustomProviders() {
 }
 
 /** Save the list, atomically and under the same lock a pool file uses. */
-function writeCustomProviders(records) {
-  const valid = (value) =>
-    Array.isArray(value) &&
+function customProvidersValid(value) {
+  return Array.isArray(value) &&
     value.length <= MAX_CUSTOM_PROVIDERS &&
-    value.every(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        !Array.isArray(item) &&
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        typeof item.baseUrl === "string" &&
-        typeof item.apiStyle === "string" &&
-        Array.isArray(item.models),
+    value.every((item) =>
+      item && typeof item === "object" && !Array.isArray(item) &&
+      typeof item.id === "string" &&
+      typeof item.name === "string" &&
+      typeof item.baseUrl === "string" &&
+      typeof item.apiStyle === "string" &&
+      Array.isArray(item.models)
     );
-  return requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () =>
-    storage.writeJsonAtomic(customProvidersFile(), records, { validate: valid }),
-  );
+}
+
+function writeCustomProvidersUnlocked(records) {
+  return storage.writeJsonAtomic(customProvidersFile(), records, { validate: customProvidersValid });
+}
+
+function writeCustomProviders(records) {
+  return requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => writeCustomProvidersUnlocked(records));
 }
 
 /**
+ * The `keypool.addProvider` channel./**
  * The `keypool.addProvider` channel.
  *
  * Persist first, then rebuild the catalogue and the manifest, so the reply is only
@@ -1263,18 +1328,10 @@ function addCustomProvider(payload) {
   if (normalized.problem) throw new Error(`That provider cannot be added: ${normalized.problem}.`);
   const { entry, record } = normalized;
 
-  const existing = readCustomProviders();
-  if (existing.entries.some((candidate) => candidate.id === entry.id)) {
-    throw new Error(`The pool already has a provider with the id "${entry.id}". Pick another id.`);
-  }
   const clash = presets.getPreset(entry.id);
-  if (clash) {
-    throw new Error(`The id "${entry.id}" already belongs to ${clash.name}. Pick another id.`);
-  }
+  if (clash) throw new Error(`The id "${entry.id}" already belongs to ${clash.name}. Pick another id.`);
   const endpoint = syncLib.normalizeBaseUrl(entry.baseUrl);
-  const sameEndpoint = presets.PRESETS.find(
-    (candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint,
-  );
+  const sameEndpoint = presets.PRESETS.find((candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint);
   if (sameEndpoint) {
     throw new Error(
       `${sameEndpoint.name} already covers ${entry.baseUrl}, and two declarations on one endpoint show up as ` +
@@ -1282,25 +1339,50 @@ function addCustomProvider(payload) {
     );
   }
 
-  writeCustomProviders([...existing.records, record]);
+  requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => {
+    const existing = readCustomProviders();
+    if (existing.dropped.length > 0) {
+      throw new Error(`Cannot add a provider while ${CUSTOM_PROVIDERS_FILE} contains unreadable or invalid records. Repair that file first; no records were changed.`);
+    }
+    if (existing.records.some((candidate) => candidate.id === entry.id)) {
+      throw new Error(`The pool already has a provider with the id "${entry.id}". Pick another id.`);
+    }
+    if (existing.entries.some((candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint)) {
+      throw new Error(`A custom provider already covers ${entry.baseUrl}. Add keys to that provider instead.`);
+    }
+    writeCustomProvidersUnlocked([...existing.records, record]);
+  });
 
-  // Rebuild now: the panel's next render and the manifest a restart reads must both
-  // have it. A forced pass, because neither input of the fingerprint moved.
+  let publicationError = null;
   try {
-    syncProviders({ force: true });
+    commitCatalogueChange();
   } catch (error) {
-    log("warn", `sync after adding ${entry.id} failed: ${error && error.message}`);
+    publicationError = error;
   }
-  if (!presets.hasPreset(entry.id)) {
-    // Sync is switched off in this build, or the provider table could not be read:
-    // merge the stored list directly, so the card exists either way.
-    const stored = readCustomProviders();
-    presets.setSynced(presets.syncedEntries(), { customs: stored.entries });
-  }
+
   const pooled = presets.getPreset(entry.id);
   if (!pooled) {
-    throw new Error(`Added ${entry.id} to ${CUSTOM_PROVIDERS_FILE}, but this build's catalogue did not take it.`);
+    try {
+      requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => {
+        const current = readCustomProviders();
+        if (current.dropped.length > 0) {
+          throw new Error(`Cannot safely roll back ${entry.id}: ${CUSTOM_PROVIDERS_FILE} is now partially recovered.`);
+        }
+        writeCustomProvidersUnlocked(current.records.filter((candidate) => candidate.id !== entry.id));
+      });
+    } catch (rollbackError) {
+      throw new Error(
+        `The provider was not accepted by the catalogue, and its stored record could not be rolled back: ${rollbackError.message || rollbackError}. Repair ${CUSTOM_PROVIDERS_FILE} before retrying.`,
+      );
+    }
+    try {
+      commitCatalogueChange();
+    } catch (error) {
+      throw new Error(`The provider was rolled back, but manifest cleanup is pending: ${error.message || error}`);
+    }
+    throw new Error("The provider was not added: the current catalogue already represents this endpoint. No hidden record was kept.");
   }
+  if (publicationError) throw publicationError;
 
   log("info", `added custom provider ${pooled.id} (${pooled.baseUrl}, ${pooled.apiStyle})`);
   return {
@@ -1314,7 +1396,7 @@ function addCustomProvider(payload) {
   };
 }
 
-/* --------------------------------------------------- provider configuration */
+/* --------------------------------------------------- provider configuration *//* --------------------------------------------------- provider configuration *//* --------------------------------------------------- provider configuration */
 
 /**
  * The operator's model selections, per provider id.
@@ -1372,36 +1454,86 @@ function readModelOverrides() {
   return selections;
 }
 
+function readModelOverridesForWrite() {
+  const report = storage.readJsonReported(modelOverridesFile());
+  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+    throw new Error(`Cannot safely change provider settings: ${MODEL_OVERRIDES_FILE} is corrupt or only partially recovered. Preserve and repair it before retrying.`);
+  }
+  if (report.source === "absent" || report.value === null) return new Map();
+  const document = report.value;
+  if (!document || typeof document !== "object" || Array.isArray(document) ||
+      !document.providers || typeof document.providers !== "object" || Array.isArray(document.providers)) {
+    throw new Error(`Cannot safely change provider settings: ${MODEL_OVERRIDES_FILE} has an invalid structure.`);
+  }
+  const selections = new Map();
+  for (const [providerId, values] of Object.entries(document.providers)) {
+    const parsed = modelsLib.parseSelection(values);
+    if (parsed.problem) throw new Error(`Cannot safely change provider settings: the selection for ${providerId} is invalid (${parsed.problem}).`);
+    selections.set(providerId, parsed.ids);
+  }
+  return selections;
+}
+
 /** Save them: atomically, under a lock of their own, and never half a file. */
-function writeModelOverrides(selections) {
+function modelOverridesDocument(selections) {
   const providers = {};
   for (const [providerId, ids] of selections) providers[providerId] = ids.slice();
-  const document = { version: 1, providers };
-  const valid = (value) =>
-    Boolean(
-      value &&
-        typeof value === "object" &&
-        !Array.isArray(value) &&
-        value.version === 1 &&
-        value.providers &&
-        typeof value.providers === "object" &&
-        !Array.isArray(value.providers) &&
-        Object.entries(value.providers).every(
-          ([id, ids]) =>
-            typeof id === "string" &&
-            id.length > 0 &&
-            Array.isArray(ids) &&
-            ids.length > 0 &&
-            ids.length <= modelsLib.MAX_SELECTION_MODELS &&
-            ids.every(
-              (entry) =>
-                typeof entry === "string" && entry.length > 0 && entry.length <= modelsLib.MAX_MODEL_ID_LENGTH,
-            ),
-        ),
-    );
-  return requireStore().withLock(MODEL_OVERRIDES_LOCK, () =>
-    storage.writeJsonAtomic(modelOverridesFile(), document, { validate: valid }),
+  return { version: 1, providers };
+}
+
+function modelOverridesValid(value) {
+  return Boolean(
+    value && typeof value === "object" && !Array.isArray(value) &&
+    value.version === 1 && value.providers &&
+    typeof value.providers === "object" && !Array.isArray(value.providers) &&
+    Object.entries(value.providers).every(([id, ids]) =>
+      typeof id === "string" && id.length > 0 &&
+      Array.isArray(ids) && ids.length > 0 &&
+      ids.length <= modelsLib.MAX_SELECTION_MODELS &&
+      ids.every((entry) => typeof entry === "string" && entry.length > 0 && entry.length <= modelsLib.MAX_MODEL_ID_LENGTH)
+    )
   );
+}
+
+function writeModelOverridesUnlocked(selections) {
+  return storage.writeJsonAtomic(modelOverridesFile(), modelOverridesDocument(selections), { validate: modelOverridesValid });
+}
+
+function writeModelOverrides(selections) {
+  return requireStore().withLock(MODEL_OVERRIDES_LOCK, () => writeModelOverridesUnlocked(selections));
+}
+
+function writeProviderConfigTransactionUnlocked(records, selections, previousRecords, previousSelections) {
+  try {
+    writeCustomProvidersUnlocked(records);
+    writeModelOverridesUnlocked(selections);
+  } catch (cause) {
+    const rollbackErrors = [];
+    try { writeCustomProvidersUnlocked(previousRecords); }
+    catch (error) { rollbackErrors.push(`provider record: ${error.message || error}`); }
+    try { writeModelOverridesUnlocked(previousSelections); }
+    catch (error) { rollbackErrors.push(`model selection: ${error.message || error}`); }
+    const original = cause instanceof Error ? cause.message : String(cause);
+    if (rollbackErrors.length) {
+      throw new Error(`Combined provider/model edit failed (${original}); rollback was incomplete: ${rollbackErrors.join("; ")}. Inspect both configuration files before retrying.`);
+    }
+    throw new Error(`Combined provider/model edit failed (${original}); the previous provider and model settings were restored.`);
+  }
+}
+
+function writeProviderConfigTransaction(records, selections, previousRecords, previousSelections) {
+  return requireStore().withLocks([CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], () => {
+    const currentRecords = readCustomProviders();
+    const currentSelections = readModelOverridesForWrite();
+    if (
+      currentRecords.dropped.length > 0 ||
+      JSON.stringify(currentRecords.records) !== JSON.stringify(previousRecords) ||
+      JSON.stringify([...currentSelections]) !== JSON.stringify([...previousSelections])
+    ) {
+      throw new Error("Provider settings changed in another window. Refresh and retry; the newer settings were preserved.");
+    }
+    return writeProviderConfigTransactionUnlocked(records, selections, currentRecords.records, currentSelections);
+  });
 }
 
 /**
@@ -1412,8 +1544,6 @@ function writeModelOverrides(selections) {
  * that says `ok` cannot describe a card or a declaration that did not change.
  */
 function commitCatalogueChange() {
-  // Read the stored list and the selections again — from the files, not from what
-  // the caller had in hand — so a second panel window's write is not lost.
   presets.setOverrides(readModelOverrides());
   let result = null;
   try {
@@ -1421,31 +1551,41 @@ function commitCatalogueChange() {
   } catch (error) {
     log("warn", `sync after a provider change failed: ${error && error.message}`);
   }
-  // The sync short-circuits when the app's provider table cannot be read (or when
-  // a test build switches it off): rebuild from the stored list instead, so the
-  // reply never describes a card that did not change.
   if (!result || result.error) {
-    try {
-      presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });
-    } catch (error) {
-      log("warn", `catalogue rebuild after a provider change failed: ${error && error.message}`);
-    }
+    presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });
+    presets.setOverrides(readModelOverrides());
   } else {
     presets.applyOverrides();
   }
-  let written = { changed: false };
+
+  let written;
   try {
     written = manifestBuilder.writeManifestIfChanged(manifestDir());
+    manifestPublicationPending = false;
   } catch (error) {
-    log("warn", `could not rewrite the manifest: ${error && error.message}`);
+    manifestPublicationPending = true;
+    const message = error instanceof Error ? error.message : String(error);
+    if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+    throw new Error(
+      `The provider configuration was saved, but manifest publication failed: ${message}. The saved change will be retried automatically on the next sync; do not reload until publication succeeds.`,
+    );
   }
-  if (written.changed && lastSync) {
-    lastSync = { ...lastSync, changed: true, needsReload: true, at: Date.now() };
+
+  if (lastSync) {
+    lastSync = {
+      ...lastSync,
+      changed: Boolean(written.changed || lastSync.changed),
+      needsReload: Boolean(written.changed || lastSync.needsReload),
+      publicationPending: false,
+      publicationError: null,
+      at: Date.now(),
+    };
   }
   return written;
 }
 
 /**
+ * The `keypool.listModels` channel./**
  * The `keypool.listModels` channel.
  *
  * The host performs inference and this plugin has no API to enumerate a vendor's
@@ -1539,9 +1679,11 @@ function setProviderModels(payload) {
     );
   }
 
-  const selections = readModelOverrides();
-  selections.set(providerId, selection.ids);
-  writeModelOverrides(selections);
+  requireStore().withLock(MODEL_OVERRIDES_LOCK, () => {
+    const selections = readModelOverridesForWrite();
+    selections.set(providerId, selection.ids);
+    writeModelOverridesUnlocked(selections);
+  });
   commitCatalogueChange();
 
   log("info", `${providerId}: ${selection.ids.length} model(s) declared from the panel`);
@@ -1616,13 +1758,17 @@ function updateCustomProvider(payload) {
     );
   }
 
-  writeCustomProviders(existing.records.map((entry) => (entry.id === providerId ? normalized.record : entry)));
-  // A model list sent with the update is the operator's selection, kept in the same
-  // store `setModels` writes, so the two channels cannot disagree about the list.
+  if (existing.dropped.length > 0) {
+    throw new Error(`Cannot edit this provider while ${CUSTOM_PROVIDERS_FILE} contains invalid records. Repair the file first; no settings were changed.`);
+  }
+  const nextRecords = existing.records.map((entry) => (entry.id === providerId ? normalized.record : entry));
   if (has("models")) {
-    const selections = readModelOverrides();
+    const previousSelections = readModelOverridesForWrite();
+    const selections = new Map(previousSelections);
     selections.set(providerId, normalized.record.models);
-    writeModelOverrides(selections);
+    writeProviderConfigTransaction(nextRecords, selections, existing.records, previousSelections);
+  } else {
+    writeCustomProviders(nextRecords);
   }
   commitCatalogueChange();
 
@@ -1649,39 +1795,60 @@ function removeCustomProvider(payload) {
   if (preset.origin !== "custom") throw new Error(notOursToEdit(preset, "remove"));
 
   const existing = readCustomProviders();
+  if (existing.dropped.length > 0) {
+    throw new Error(`Cannot safely remove this provider while ${CUSTOM_PROVIDERS_FILE} contains invalid or unreadable records. Repair that file first; nothing was deleted.`);
+  }
   if (!existing.records.some((entry) => entry.id === providerId)) {
     throw new Error(`${describeId(providerId)} is not in ${CUSTOM_PROVIDERS_FILE}, so there is nothing to remove.`);
   }
+  const previousSelections = readModelOverridesForWrite();
+  const selections = new Map(previousSelections);
+  selections.delete(providerId);
+  const nextRecords = existing.records.filter((entry) => entry.id !== providerId);
 
-  let keys = 0;
-  try {
-    keys = readPool(providerId).keys.length;
-  } catch (error) {
-    log("warn", `could not read the ${providerId} pool: ${error && error.message}`);
-  }
-  if (keys > 0) {
-    throw new Error(
-      `${preset.name} still holds ${keys} key(s). Remove them on this card first: removing the provider deletes its ` +
-        "pool file, and it is refused while keys remain so nothing is left on disk where no card can reach it.",
-    );
-  }
+  requireStore().withLocks([providerId, CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], () => {
+    const currentRecords = readCustomProviders();
+    const currentSelections = readModelOverridesForWrite();
+    if (currentRecords.dropped.length > 0 ||
+        JSON.stringify(currentRecords.records) !== JSON.stringify(existing.records) ||
+        JSON.stringify([...currentSelections]) !== JSON.stringify([...previousSelections])) {
+      throw new Error("Provider settings changed in another window. Refresh the panel and retry removal; nothing was deleted.");
+    }
 
-  // Order matters: the selection first (nothing important dies with it), then the
-  // pool file, then the record. An interrupted removal therefore leaves a provider
-  // that is still visible and can simply be removed again — never keys stranded
-  // under an id that is no longer declared.
-  const selections = readModelOverrides();
-  if (selections.delete(providerId)) writeModelOverrides(selections);
-  try {
+    let report;
+    try {
+      report = requireStore().readReported(providerId);
+    } catch (error) {
+      throw new Error(
+        `Cannot safely remove ${preset.name}: its pool could not be read (${error.message || error}). The provider and pool files were retained; repair or recover the pool, then retry.`,
+      );
+    }
+    if (
+      report.source === "empty" ||
+      report.droppedSave ||
+      report.quarantineError ||
+      report.restoreError ||
+      !["absent", "file", "backup"].includes(report.source)
+    ) {
+      throw new Error(
+        `Cannot safely remove ${preset.name}: its pool is corrupt or only partially recovered. The provider, primary/backup files and quarantined data were retained; recover the pool before retrying.`,
+      );
+    }
+    const keys = report.value && Array.isArray(report.value.keys) ? report.value.keys.length : 0;
+    if (keys > 0) {
+      throw new Error(
+        `${preset.name} still holds ${keys} key(s). Remove every key from this card first; provider removal is allowed only after the pool is confirmed empty.`,
+      );
+    }
+
     requireStore().remove(providerId);
-  } catch (error) {
-    log("warn", `could not delete the ${providerId} pool file: ${error && error.message}`);
-  }
-  writeCustomProviders(existing.records.filter((entry) => entry.id !== providerId));
-  presets.dropOverride(providerId);
-  commitCatalogueChange();
+    writeProviderConfigTransactionUnlocked(nextRecords, selections, currentRecords.records, currentSelections);
+    presets.setOverrides(selections);
+    presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });
+  });
 
-  log("info", `removed custom provider ${providerId} and its empty pool file`);
+  commitCatalogueChange();
+  log("info", `removed custom provider ${providerId} and its verified-empty pool`);
   return { providerId, removed: true };
 }
 
@@ -1845,6 +2012,7 @@ function addKeyBatch(providerId, text, options = {}) {
   const rejected = [];
   if (batch.secrets.length > 0) {
     requireStore().withLock(providerId, () => {
+      if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
       const providerPool = readPool(providerId);
       for (let index = 0; index < batch.secrets.length; index += 1) {
         const secret = batch.secrets[index];
