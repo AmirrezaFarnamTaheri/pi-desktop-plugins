@@ -175,7 +175,7 @@ test("the merged model list is bounded", () => {
     {
       id: "openai",
       baseUrl: "https://api.openai.com/v1",
-      models: Array.from({ length: 30 }, (_, index) => ({ id: `curated-${index}` })),
+      models: Array.from({ length: sync.MAX_MERGED_MODELS + 6 }, (_, index) => ({ id: `curated-${index}` })),
     },
   ];
   const synced = [{ id: "p_o", baseUrl: "https://api.openai.com/v1", models: [{ id: "app-only" }] }];
@@ -497,5 +497,101 @@ test("syncing an unchanged provider table does no work at all", () => {
     sync.readAppProviders = realRead;
     builder.writeManifestIfChanged = realWrite;
     presets.setSynced([]);
+  }
+});
+
+test("custom and Settings provider IDs stay in separate namespaces", () => {
+  const custom = {
+    id: "p_settings1",
+    name: "Custom gateway",
+    baseUrl: "https://custom-settings.example/v1",
+    apiStyle: "chat_completions",
+    models: [{ id: "custom-model" }],
+    origin: "custom",
+  };
+  const app = sync.entryFromRow({
+    ...VERBOO,
+    id: "settings-1",
+    name: "Settings gateway",
+    base_url: "https://settings.example/v1",
+    config_json: JSON.stringify({ models: [{ id: "settings-model" }] }),
+  });
+
+  const merged = sync.mergeCatalogue([], [app], { customs: [custom] });
+  const customEntry = merged.find((entry) => entry.id === "p_settings1");
+  const settingsEntry = merged.find((entry) => entry.origin === "app");
+
+  assert.ok(customEntry, "the existing custom pool ID remains intact");
+  assert.ok(settingsEntry, "the Settings provider remains available");
+  assert.notEqual(settingsEntry.id, customEntry.id, "the providers never share a pool ID");
+  assert.match(settingsEntry.id, /^p_app_/, "a colliding Settings ID moves into its own namespace");
+  assert.equal(new Set(merged.map((entry) => entry.id)).size, merged.length);
+  const declarations = sync.providerDeclarations(merged);
+  assert.equal(new Set(declarations.map((entry) => entry.id)).size, declarations.length);
+});
+
+test("operator models are retained before curated supplements up to the add limit", () => {
+  const operatorModels = Array.from({ length: 25 }, (_, index) => ({ id: `operator-model-${index}` }));
+  const curated = [{
+    id: "curated",
+    baseUrl: "https://many-models.example/v1",
+    models: [{ id: "curated-supplement" }],
+  }];
+  const custom = {
+    id: "custom-many",
+    baseUrl: "https://many-models.example/v1",
+    models: operatorModels,
+    origin: "custom",
+  };
+
+  const [merged] = sync.mergeCatalogue(curated, [], { customs: [custom] });
+  assert.deepEqual(
+    merged.models.slice(0, operatorModels.length).map((model) => model.id),
+    operatorModels.map((model) => model.id),
+  );
+  assert.equal(merged.models.length, 26);
+  assert.equal(merged.models[25].id, "curated-supplement");
+});
+
+test("provider declarations refuse duplicate IDs rather than sharing a pool", () => {
+  const duplicate = [
+    { id: "same", baseUrl: "https://one.example/v1", name: "One" },
+    { id: "same", baseUrl: "https://two.example/v1", name: "Two" },
+  ];
+  assert.throws(() => sync.providerDeclarations(duplicate), /duplicate provider id/i);
+});
+
+test("base URLs reject query strings and fragments before path appending", () => {
+  assert.match(sync.baseUrlProblem("https://gateway.example/v1?region=us"), /query or fragment/i);
+  assert.match(sync.baseUrlProblem("https://gateway.example/v1#models"), /query or fragment/i);
+  assert.equal(sync.baseUrlProblem("https://gateway.example/v1"), null);
+});
+
+
+test("legacy collision alternatives stay stable and IDs are unique ignoring case", () => {
+  const custom = {
+    id: "p_settings1", origin: "custom", name: "Custom",
+    baseUrl: "https://custom.example/v1", models: [],
+  };
+  const app = sync.entryFromRow({ ...VERBOO, id: "Settings-1", base_url: "https://settings.example/v1" });
+  const first = sync.mergeCatalogue([], [app], { customs: [custom] });
+  const alternative = first.find(entry => entry.origin === "app").id;
+  assert.match(alternative, /^p_app_/);
+  assert.notEqual(alternative.toLowerCase(), custom.id);
+  const second = sync.mergeCatalogue([], [app], { knownIds: [alternative] });
+  assert.equal(second[0].id, alternative, "removing the legacy collision must not strand the app pool");
+  assert.throws(() => sync.providerDeclarations([custom, { ...app, id: "P_SETTINGS1" }]), /duplicate provider id/i);
+});
+
+test("two distinct Settings rows with the same derived ID receive distinct stable IDs", () => {
+  const a = sync.entryFromRow({ ...VERBOO, id: "a-b", base_url: "https://one.example/v1" });
+  const b = sync.entryFromRow({ ...VERBOO, id: "ab", base_url: "https://two.example/v1" });
+  const first = sync.mergeCatalogue([], [a, b]);
+  const reversed = sync.mergeCatalogue([], [b, a]);
+  assert.equal(first.length, 2);
+  assert.equal(new Set(first.map(entry => entry.id.toLowerCase())).size, 2);
+  for (const entry of first) {
+    assert.match(entry.id, /^p_app_/);
+    assert.equal(reversed.find(other => other.baseUrl === entry.baseUrl).id, entry.id);
   }
 });

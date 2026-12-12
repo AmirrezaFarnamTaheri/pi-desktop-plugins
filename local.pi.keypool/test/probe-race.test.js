@@ -45,6 +45,7 @@ globalThis.pi = {
 };
 
 const plugin = require("../main");
+const presets = require("../lib/presets");
 
 const OLD_SECRET = "sk-live-oooooooooooooooo";
 const NEW_SECRET = "sk-live-nnnnnnnnnnnnnnnn";
@@ -207,4 +208,38 @@ test("overlapping failures preserve the longest recorded deadline", async () => 
   const result = await short;
   assert.equal(result.results[0].applied, true);
   assert.ok(result.pool.keys.find(k => k.id === added.keyId).cooldownMs >= 599000);
+});
+
+
+test("a probe result from the previous endpoint cannot bench a key after provider reconfiguration", async () => {
+  const added = await plugin.onPanelInvoke("keypool.addKey", {
+    providerId: "openai",
+    label: "endpoint race",
+    secret: "sk-live-endpoint-race-000000",
+  });
+  assert.equal(added.ok, true);
+  const keyId = added.keyId;
+  const preset = presets.getPreset("openai");
+  const original = { baseUrl: preset.baseUrl, apiStyle: preset.apiStyle };
+
+  try {
+    const running = probe(keyId);
+    const request = inflight.at(-1).request;
+    assert.match(request.url, /api\.openai\.com/, "the request started against endpoint A");
+
+    preset.baseUrl = "https://new-endpoint.example/v1";
+    preset.apiStyle = "responses";
+    inflight.at(-1).resolve({ status: 429, headers: { "retry-after": "600" }, bodyText: "" });
+    const result = await running;
+
+    assert.equal(result.results[0].applied, false);
+    assert.equal(result.results[0].discarded, "provider_config_changed");
+    const view = result.pool.keys.find((row) => row.id === keyId);
+    assert.equal(view.state, "ready", "endpoint A's failure cannot bench the key for endpoint B");
+    assert.equal(view.cooldownMs, 0);
+    assert.ok(plugin.__internals.probeDiscards.provider_config_changed >= 1);
+  } finally {
+    preset.baseUrl = original.baseUrl;
+    preset.apiStyle = original.apiStyle;
+  }
 });

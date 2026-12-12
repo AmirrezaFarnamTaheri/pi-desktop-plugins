@@ -31,6 +31,9 @@ const state = {
   status: "loading",
   busy: false,
   prefs: { theme: "auto", revealKeys: false, collapsedPools: [] },
+  // The dialog on screen, if any. It lives on `document.body`, outside the list
+  // the two-second poll rebuilds, so a refresh cannot destroy it mid-edit.
+  dialog: null,
   // providerId → { keyId: secret } for the cards the operator chose to reveal.
   // Secrets live here and nowhere else in the page: never on a DOM node, so a
   // re-render cannot carry them along and nothing can read them back as data.
@@ -188,10 +191,26 @@ async function call(channel, payload) {
   }
   const result = await bridge.invoke(channel, payload || {});
   if (!result || typeof result !== "object") return result;
-  if (result.ok === false) throw new Error(result.error || "The plugin rejected the request.");
+  if (result.ok === false) throw new Error(refusalMessage(result.error));
   return result;
 }
 
+/**
+ * A channel's `error`, as a sentence.
+ *
+ * Two shapes arrive here. `keypool.deleteKeys` and friends reject with a plain
+ * string, but `keypool.listModels` rejects with `{ code, message }` — and the
+ * old `new Error(result.error)` printed that object as `[object Object]`, which
+ * told the operator nothing at all. The message is preferred; the code is only
+ * a last resort.
+ */
+function refusalMessage(error) {
+  if (error && typeof error === "object") {
+    const text = typeof error.message === "string" && error.message ? error.message : String(error.code || "");
+    return text || "The plugin rejected the request.";
+  }
+  return String(error || "The plugin rejected the request.");
+}
 function notify(message, level) {
   // Best effort: the host owns the toast UI, and a panel without it still works.
   try {
@@ -199,6 +218,556 @@ function notify(message, level) {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * An installed plugin version that does not implement a channel answers
+ * `unknown channel <name>`. That is a fact about the build, not something an
+ * operator can act on, so the panel answers with the route that does work.
+ */
+function explainFailure(cause, fallback) {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (fallback && /unknown channel/i.test(message)) return fallback;
+  return message;
+}
+
+const NO_ADD_PROVIDER =
+  "This build cannot create providers from the panel. Add the provider in Settings → AI providers, then press Sync here.";
+const NO_AUTH_START =
+  "This build cannot start a sign-in from the panel. Connect the provider in Settings → AI providers (Connect key pool), then press Refresh here.";
+const NO_LIST_MODELS =
+  "This build cannot ask the provider for its models. Set the model ids for this provider in Settings → AI providers.";
+const NO_SET_MODELS =
+  "This build cannot save a model list from the panel. Set the models for this provider in Settings → AI providers.";
+const NO_UPDATE_PROVIDER =
+  "This build cannot change a provider from the panel. Edit this provider in Settings → AI providers, then press Sync here.";
+const NO_REMOVE_PROVIDER =
+  "This build cannot remove a provider from the panel. Remove it in Settings → AI providers, then press Sync here.";
+
+/** The pool id is a file name and a host provider id, so it has one shape. */
+const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/* ------------------------------------------------------------ add provider */
+
+function showProviderError(message) {
+  const form = el("addProviderForm");
+  if (!form) return;
+  const error = form.querySelector(".provider-error");
+  error.hidden = !message;
+  error.textContent = message || "";
+}
+
+/** The one place that opens or closes the add-provider form. */
+function openProviderForm(open) {
+  const form = el("addProviderForm");
+  const button = el("addProviderBtn");
+  if (!form) return;
+  form.hidden = !open;
+  if (button) button.setAttribute("aria-expanded", String(open));
+  if (open) {
+    showProviderError("");
+    form.querySelector(".provider-id-input").focus();
+    return;
+  }
+  form.reset();
+  showProviderError("");
+}
+
+/** What the operator typed. `models` is a list of ids, never a sentence. */
+function readProviderForm() {
+  const form = el("addProviderForm");
+  return {
+    providerId: form.querySelector(".provider-id-input").value.trim().toLowerCase(),
+    name: form.querySelector(".provider-name-input").value.trim(),
+    baseUrl: form.querySelector(".provider-url-input").value.trim(),
+    apiStyle: form.querySelector(".provider-style-select").value,
+    models: form
+      .querySelector(".provider-models-input")
+      .value.split(/[\s,]+/)
+      .map((id) => id.trim())
+      .filter(Boolean),
+  };
+}
+
+/**
+ * The same checks the plugin makes, made here first: a round trip to be told the
+ * id has a space in it is a worse answer than the one under the field.
+ */
+function providerFormProblem(values) {
+  if (!PROVIDER_ID_PATTERN.test(values.providerId)) {
+    return "The provider id must start with a lower-case letter and use only lower-case letters, digits, dashes or underscores — e.g. my-gateway.";
+  }
+  if (values.providerId === "providers" || values.providerId === "model-overrides" || values.providerId.startsWith("p_")) {
+    return "That provider id is reserved for configuration or Settings providers. Choose a different id.";
+  }
+  if (!values.name) return "Give the provider a name: it is what the model picker shows.";
+  if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) return "The base URL must start with http:// or https://.";
+  try {
+    const url = new URL(values.baseUrl);
+    if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) return "The base URL cannot include a query string or fragment.";
+  } catch {
+    return "Enter a valid base URL.";
+  }
+  if (new Set(values.models).size > 64) return "A provider can declare at most 64 distinct model ids.";
+  return "";
+}
+
+async function addProvider() {
+  const values = readProviderForm();
+  const problem = providerFormProblem(values);
+  if (problem) {
+    showProviderError(problem);
+    return;
+  }
+  showProviderError("");
+  try {
+    const result = await call("keypool.addProvider", values);
+    openProviderForm(false);
+    notify(`${values.name} added to the pool.`);
+    await refresh(true);
+    const dropped = Number(result && result.data && result.data.modelsDropped) || 0;
+    const omitted = dropped ? ` ${dropped} model id(s) were not saved; edit the provider to add them.` : "";
+    setStatus("info", `${values.name} added. ${RELOAD_NOTICE}${omitted}`);
+  } catch (cause) {
+    showProviderError(explainFailure(cause, NO_ADD_PROVIDER));
+  }
+}
+
+/* ------------------------------------------------------ provider dialogs */
+
+/**
+ * The dialogs, all of them on `document.body` and none inside a card.
+ *
+ * `render()` rebuilds the whole provider list on every poll, so a form living
+ * inside a card would be destroyed under the operator's hands, mid-edit, with
+ * the model list half ticked. One dialog at a time, and it owns the keyboard
+ * while it is open.
+ */
+function closeDialog(expected) {
+  const open = state.dialog;
+  if (expected && open !== expected) return false;
+  state.dialog = null;
+  if (!open) return false;
+  open.remove();
+  document.removeEventListener("keydown", onDialogKey);
+  return true;
+}
+
+/** Keep keyboard traversal inside the active modal, in document order. */
+function trapDialogTab(event, card) {
+  if (event.key !== "Tab" || !card) return;
+  const focusable = [...card.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")]
+    .filter((item) => !item.disabled && !item.hidden && item.getAttribute("tabindex") !== "-1");
+  const active = document.activeElement;
+  const index = focusable.indexOf(active);
+  if (!focusable.length) {
+    event.preventDefault();
+    card.tabIndex = -1;
+    card.focus();
+  } else if (index < 0 || (event.shiftKey ? index === 0 : index === focusable.length - 1)) {
+    event.preventDefault();
+    focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
+  }
+}
+
+function onDialogKey(event) {
+  if (!state.dialog || !event) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDialog();
+  } else {
+    trapDialogTab(event, state.dialog.querySelector(".dialog"));
+  }
+}
+
+/** Build a labelled modal with one document-level keyboard listener. */
+function openDialog(options) {
+  closeDialog();
+  const backdrop = make("div", "dialog-backdrop");
+  const card = make("div", `dialog ${options.className || ""}`.trim());
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-modal", "true");
+  card.setAttribute("aria-label", options.label || options.title);
+  card.appendChild(make("h3", "dialog-title", options.title));
+  if (options.hint) card.appendChild(make("p", "dialog-help", options.hint));
+  if (options.body) card.appendChild(options.body);
+
+  const message = make("p", "dialog-message");
+  message.hidden = true;
+  message.setAttribute("role", "alert");
+  card.appendChild(message);
+
+  const actions = make("div", "dialog-actions");
+  card.appendChild(actions);
+
+  backdrop.appendChild(card);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeDialog(backdrop);
+  });
+  document.addEventListener("keydown", onDialogKey);
+  document.body.appendChild(backdrop);
+  state.dialog = backdrop;
+
+  const showMessage = (kind, text) => {
+    message.hidden = !text;
+    message.className = kind === "error" ? "dialog-message is-error" : "dialog-message";
+    message.textContent = text || "";
+  };
+
+  return { backdrop, card, message, actions, showMessage };
+}
+
+/** `[{ id }]` or `["id"]` becomes `["id"]`: the panel never assumes which. */
+function currentProvider(provider) {
+  const latest = state.overview && Array.isArray(state.overview.providers)
+    ? state.overview.providers.find((entry) => entry.providerId === provider.providerId)
+    : null;
+  return latest || provider;
+}
+
+function modelIds(value) {
+  return (Array.isArray(value) ? value : [])
+    .map((entry) => (entry && typeof entry === "object" ? entry.id : entry))
+    .map((id) => (id === null || id === undefined ? "" : String(id).trim()))
+    .filter(Boolean);
+}
+
+/** The API styles a provider can speak; the same list main.js accepts. */
+const API_STYLES = ["chat_completions", "responses", "anthropic_messages", "google_generative_ai"];
+
+/**
+ * The model list of one provider.
+ *
+ * Two ways in, on purpose: the ids this pool already declares are on screen from
+ * the first frame, so one can be unticked without a round trip, and "Reload from
+ * provider" asks the endpoint what it actually offers. A reload that comes back
+ * `source: "declared"` carries the plugin's own sentence about why the fetch was
+ * not possible; it is printed verbatim, because "the list did not change" and
+ * "the endpoint refused me" look identical otherwise.
+ *
+ * Model ids are provider-supplied text: they reach the page as `textContent` and
+ * as a checkbox `value`, never as markup.
+ */
+function openModelsDialog(provider) {
+  provider = currentProvider(provider);
+  const name = String(provider.name || provider.providerId);
+  const selected = new Set(modelIds(provider.models));
+
+  const body = make("div", "dialog-fields");
+  const reload = make("button", "btn btn-small models-reload", "Reload from provider");
+  reload.type = "button";
+  reload.title = "Ask this provider's endpoint which models it offers";
+  body.appendChild(reload);
+  const list = make("div", "models-list");
+  body.appendChild(list);
+  const manual = make("textarea", "input models-manual");
+  manual.rows = 2;
+  manual.placeholder = "model-a, model-b";
+  manual.setAttribute("aria-label", "Additional model IDs");
+  const manualField = make("label", "dialog-field");
+  manualField.appendChild(make("span", "dialog-label", "Add model IDs manually (comma or newline separated)"));
+  manualField.appendChild(manual);
+  body.appendChild(manualField);
+
+  const dialog = openDialog({
+    className: "models-dialog",
+    label: `Models for ${name}`,
+    title: `Models: ${name}`,
+    hint: "Tick the model ids this pool should offer or enter them manually below. Reloading asks the provider's own /models endpoint; if that cannot be read, the ids this pool already declares are shown instead.",
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet models-cancel", "Cancel");
+  cancel.type = "button";
+  const save = make("button", "btn btn-primary models-save", "Save");
+  save.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(save);
+
+  const paint = (ids) => {
+    clear(list);
+    for (const id of ids) {
+      const row = make("label", "models-row");
+      const box = make("input", "models-check");
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = selected.has(id);
+      box.dataset.modelId = id;
+      box.addEventListener("change", () => {
+        if (box.checked) selected.add(id);
+        else selected.delete(id);
+      });
+      row.appendChild(box);
+      row.appendChild(make("span", "models-id", id));
+      list.appendChild(row);
+    }
+    if (list.children.length === 0) {
+      list.appendChild(
+        make("p", "models-empty", "No model ids discovered yet. Enter model IDs below or reload from the provider."),
+      );
+    }
+  };
+  paint([...selected]);
+
+  reload.addEventListener("click", () => {
+    reload.disabled = true;
+    reload.textContent = "Reloading…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        const result = await call("keypool.listModels", { providerId: provider.providerId });
+        const data = (result && result.data) || {};
+        const fetched = modelIds(data.models);
+        // A tick the fetch did not return is kept: an endpoint that answers with
+        // fewer ids than the pool already uses must not silently drop one.
+        paint([...fetched, ...[...selected].filter((id) => !fetched.includes(id))]);
+        // Two different answers, said differently. `upstream` means the endpoint
+        // listed its models; `declared` means the fetch failed and the list on
+        // screen is what the pool already had — with the plugin's own sentence
+        // about why, printed verbatim. Otherwise "nothing changed" and "the
+        // endpoint refused me" look identical.
+        if (data.source === "declared") {
+          dialog.showMessage(
+            "info",
+            typeof data.message === "string" && data.message
+              ? data.message
+              : "The provider did not answer for its model list; the ids this pool already declares are shown.",
+          );
+        } else {
+          dialog.showMessage(
+            "info",
+            `Reloaded from the provider: ${fetched.length} model id${fetched.length === 1 ? "" : "s"} offered.`,
+          );
+        }
+      } catch (cause) {
+        dialog.showMessage("error", explainFailure(cause, NO_LIST_MODELS));
+      } finally {
+        reload.disabled = false;
+        reload.textContent = "Reload from provider";
+      }
+    })();
+  });
+
+  save.addEventListener("click", () => {
+    const models = [...list.querySelectorAll(".models-check")]
+      .filter((box) => box.checked)
+      .map((box) => String(box.value));
+    save.disabled = true;
+    save.textContent = "Saving…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        const manualIds = manual.value.split(/[\s,]+/).map((id) => id.trim()).filter(Boolean);
+        const combined = [...new Set([...models, ...manualIds])];
+        await call("keypool.setModels", { providerId: provider.providerId, models: combined });
+        closeDialog(dialog.backdrop);
+        notify(`${name}: model list saved.`);
+        await refresh(true);
+        setStatus(
+          "info",
+          `${name}: ${combined.length} model${combined.length === 1 ? "" : "s"} declared. ${RELOAD_NOTICE}`,
+        );
+      } catch (cause) {
+        // The dialog stays open: the list, and what was wrong with it, is right
+        // here. A refusal printed above the cards is a refusal nobody reads.
+        save.disabled = false;
+        save.textContent = "Save";
+        dialog.showMessage("error", explainFailure(cause, NO_SET_MODELS));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
+  const firstBox = list.querySelector(".models-check");
+  (firstBox || reload).focus();
+  return dialog;
+}
+
+/**
+ * Name, endpoint and API style of a provider this plugin created.
+ *
+ * Saving asks first: the keys already in the pool are sent to whatever endpoint
+ * is set here, so a typo in the URL points a live pool at nothing.
+ */
+function openEditDialog(provider) {
+  provider = currentProvider(provider);
+  const current = String(provider.name || provider.providerId);
+  const field = (labelText, control) => {
+    const wrap = make("label", "dialog-field");
+    wrap.appendChild(make("span", "dialog-label", labelText));
+    wrap.appendChild(control);
+    return wrap;
+  };
+
+  const nameInput = make("input", "input edit-name");
+  nameInput.type = "text";
+  nameInput.maxLength = 80;
+  nameInput.autocomplete = "off";
+  nameInput.value = provider.name || "";
+
+  const urlInput = make("input", "input edit-url");
+  urlInput.type = "url";
+  urlInput.autocomplete = "off";
+  urlInput.spellcheck = false;
+  urlInput.value = provider.baseUrl || "";
+
+  const modelsInput = make("textarea", "input edit-models");
+  modelsInput.rows = 3;
+  modelsInput.value = modelIds(provider.models).join(", ");
+  modelsInput.setAttribute("aria-label", "Model IDs");
+  const styleSelect = make("select", "input edit-style");
+  for (const style of API_STYLES) {
+    const option = make("option", null, style);
+    option.value = style;
+    styleSelect.appendChild(option);
+  }
+  styleSelect.value = API_STYLES.includes(provider.apiStyle) ? provider.apiStyle : API_STYLES[0];
+
+  const body = make("div", "dialog-fields");
+  body.appendChild(field("Name shown in the model picker", nameInput));
+  body.appendChild(field("Base URL", urlInput));
+  body.appendChild(field("API style", styleSelect));
+  body.appendChild(field("Model IDs (comma or newline separated)", modelsInput));
+
+  const dialog = openDialog({
+    className: "edit-dialog",
+    label: `Edit ${current}`,
+    title: `Edit: ${current}`,
+    hint: "A provider this pool created. Its id stays the same; the keys already in the pool are sent to the endpoint set here.",
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet edit-cancel", "Cancel");
+  cancel.type = "button";
+  const save = make("button", "btn btn-primary edit-save", "Save");
+  save.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(save);
+
+  save.addEventListener("click", () => {
+    const values = {
+      providerId: provider.providerId,
+      name: nameInput.value.trim(),
+      baseUrl: urlInput.value.trim(),
+      apiStyle: styleSelect.value,
+    };
+    const enteredModels = modelsInput.value.split(/[\s,]+/).map((id) => id.trim()).filter(Boolean);
+    if (enteredModels.length === 0 && modelIds(provider.models).length > 0) {
+      dialog.showMessage("error", "Keep at least one model ID; use the Models dialog to change the selection.");
+      return;
+    }
+    if (enteredModels.length > 0) values.models = enteredModels;
+    if (!values.name) {
+      dialog.showMessage("error", "Give the provider a name: it is what the model picker shows.");
+      return;
+    }
+    if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) {
+      dialog.showMessage("error", "The base URL must start with http:// or https://.");
+      return;
+    }
+    try {
+      const url = new URL(values.baseUrl);
+      if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) {
+        dialog.showMessage("error", "The base URL cannot include a query string or fragment.");
+        return;
+      }
+    } catch {
+      dialog.showMessage("error", "Enter a valid base URL.");
+      return;
+    }
+    const moved = values.baseUrl !== provider.baseUrl;
+    const question = moved
+      ? `Point ${current} at ${values.baseUrl}? Every key in this pool will be sent there from now on.`
+      : `Save the changes to ${current}?`;
+    if (!window.confirm(question)) return;
+
+    save.disabled = true;
+    save.textContent = "Saving…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        await call("keypool.updateProvider", values);
+        closeDialog(dialog.backdrop);
+        notify(`${values.name} updated.`);
+        await refresh(true);
+        setStatus("info", `${values.name} updated. ${RELOAD_NOTICE}`);
+      } catch (cause) {
+        save.disabled = false;
+        save.textContent = "Save";
+        dialog.showMessage("error", explainFailure(cause, NO_UPDATE_PROVIDER));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
+  nameInput.focus();
+  return dialog;
+}
+
+/**
+ * Provider removal is available only after every key has been removed. The
+ * backend rechecks the pool under its storage lock and refuses unreadable or
+ * partially recovered files, so this dialog never promises to delete credentials.
+ * A refusal stays beside the button that requested it, with the provider intact.
+ *
+ * Only a provider this plugin created can be removed; the card for an app
+ * provider never shows the button.
+ */
+function openRemoveDialog(provider) {
+  provider = currentProvider(provider);
+  const name = String(provider.name || provider.providerId);
+  const held = provider.pool && Number(provider.pool.total) ? Number(provider.pool.total) : 0;
+
+  const body = make("div", "dialog-fields");
+  body.appendChild(
+    make(
+      "p",
+      "dialog-help",
+      held
+        ? `${name} still holds ${held} key${held === 1 ? "" : "s"}. Remove every key from this pool first; provider removal is refused until the pool is empty. No keys are deleted.`
+        : `Remove ${name} only if the pool can be verified empty. No keys will be deleted; an unreadable or damaged pool must be recovered first.`,
+    ),
+  );
+
+  const dialog = openDialog({
+    className: "remove-dialog",
+    label: `Remove ${name}`,
+    title: `Remove ${name}?`,
+    body,
+  });
+
+  const cancel = make("button", "btn btn-quiet remove-cancel", "Keep it");
+  cancel.type = "button";
+  const confirmRemove = make("button", "btn btn-danger remove-confirm", "Remove provider");
+  confirmRemove.type = "button";
+  dialog.actions.appendChild(cancel);
+  dialog.actions.appendChild(confirmRemove);
+
+  confirmRemove.addEventListener("click", () => {
+    confirmRemove.disabled = true;
+    confirmRemove.textContent = "Removing…";
+    dialog.showMessage("", "");
+    void (async () => {
+      try {
+        await call("keypool.removeProvider", { providerId: provider.providerId });
+        closeDialog(dialog.backdrop);
+        notify(`${name} removed from the pool.`);
+        await refresh(true);
+        setStatus("info", `${name} removed from the pool.`);
+      } catch (cause) {
+        // A pool that still holds keys is refused, with a sentence saying how
+        // many. It belongs here, next to the button that asked, not above the
+        // cards where the operator is not looking.
+        confirmRemove.disabled = false;
+        confirmRemove.textContent = "Remove provider";
+        dialog.showMessage("error", explainFailure(cause, NO_REMOVE_PROVIDER));
+      }
+    })();
+  });
+
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
+  cancel.focus();
+  return dialog;
 }
 
 /* ------------------------------------------------------------------ render */
@@ -236,7 +805,10 @@ function providerCard(provider) {
   card.querySelector(".provider-name").textContent = provider.name;
   card.querySelector(".provider-endpoint").textContent = `${provider.baseUrl} · ${provider.apiStyle}`;
 
-  const chip = make("span", "chip", provider.origin === "app" ? "from PI-Desktop" : "starter");
+  // The chip says where the provider came from. A pool the operator added in this
+  // panel is not part of the curated starter catalogue and must not be labelled so.
+  const originLabel = provider.origin === "app" ? "from PI-Desktop" : provider.origin === "custom" ? "added here" : "starter";
+  const chip = make("span", "chip", originLabel);
   if (provider.appHasKey) {
     chip.classList.add("is-app-key");
     chip.title = "PI-Desktop holds a key for this provider; the pool keeps its own.";
@@ -289,6 +861,58 @@ function providerCard(provider) {
       }
     });
   });
+
+  /**
+   * Signing in belongs to the host, not to this page: a plugin provider declared
+   * `authKind: "oauth"` is asked for its credential through PI-Desktop's own
+   * Connect flow, so the only thing the panel can do is ask the plugin to start
+   * that flow. Without this, a provider whose pool has keys could never be
+   * connected from here — the card only printed a tooltip pointing at Settings.
+   */
+  const authBtn = card.querySelector(".auth-start");
+  if (authBtn) {
+    authBtn.hidden = provider.connected !== false;
+    if (provider.connected === false) {
+      authBtn.addEventListener("click", () => {
+        authBtn.disabled = true;
+        void run(async () => {
+          try {
+            const result = await call("keypool.authStart", { providerId: provider.providerId });
+            const data = (result && result.data) || {};
+            const message =
+              typeof data.message === "string" && data.message
+                ? data.message
+                : `Signing in to ${provider.name}. Finish in the window PI-Desktop opened, then press Refresh.`;
+            // After the refresh: a poll clears the status line.
+            await refresh(true);
+            setStatus("info", message);
+          } catch (cause) {
+            setStatus("error", explainFailure(cause, NO_AUTH_START));
+          } finally {
+            authBtn.disabled = false;
+          }
+        });
+      });
+    }
+  }
+
+  // Configuring the provider itself. The model list is a property of every pool;
+  // the name, endpoint and existence of a provider belong to the pool only when
+  // the pool is what created it — a provider from PI-Desktop is configured in
+  // Settings, and `updateProvider` refuses it for the same reason.
+  const customProvider = provider.origin === "custom";
+  const modelsBtn = card.querySelector(".models-open");
+  if (modelsBtn) modelsBtn.addEventListener("click", () => openModelsDialog(provider));
+  const editBtn = card.querySelector(".provider-edit");
+  if (editBtn) {
+    editBtn.hidden = !customProvider;
+    if (customProvider) editBtn.addEventListener("click", () => openEditDialog(provider));
+  }
+  const removeBtn = card.querySelector(".provider-remove");
+  if (removeBtn) {
+    removeBtn.hidden = !customProvider;
+    if (customProvider) removeBtn.addEventListener("click", () => openRemoveDialog(provider));
+  }
 
   const rows = card.querySelector(".keys-body");
   const empty = card.querySelector(".empty");
@@ -430,34 +1054,43 @@ function providerCard(provider) {
       return;
     }
     void run(async () => {
-      // One call for the whole paste: the plugin process owns the batch format
-      // (commas, semicolons or new lines) and the numbering of the labels, so the
-      // panel and the dock cannot drift apart on what a batch means.
-      const result = await call("keypool.addKeys", {
-        providerId: provider.providerId,
-        text: field.value,
-        label,
-        weight,
-      });
-      const data = result.data || {};
-      const added = (data.added || []).length;
-      const rejected = data.rejected || [];
-      const ignored = Number(data.duplicates) || 0;
-      // The secrets leave the DOM as soon as they are stored.
-      form.reset();
-      if (rejected.length > 0) {
+      try {
+        // One call for the whole paste: the plugin process owns the batch format
+        // (commas, semicolons or new lines) and the numbering of the labels, so the
+        // panel and the dock cannot drift apart on what a batch means.
+        const result = await call("keypool.addKeys", {
+          providerId: provider.providerId,
+          text: field.value,
+          label,
+          weight,
+        });
+        const data = result.data || {};
+        const added = (data.added || []).length;
+        const rejected = data.rejected || [];
+        const ignored = Number(data.duplicates) || 0;
+        // The secrets leave the DOM as soon as they are stored.
+        form.reset();
+        if (rejected.length > 0) {
+          error.hidden = false;
+          error.textContent = `${added} added, ${rejected.length} rejected — ${rejected
+            .map((entry) => `${entry.masked}: ${entry.error}`)
+            .join("; ")}`;
+        } else if (ignored > 0) {
+          error.hidden = false;
+          error.textContent = `${added} added, ${ignored} repeated in the paste and ignored.`;
+        } else {
+          showForm(false);
+        }
+        notify(added === 1 ? "1 key added." : `${added} keys added.`);
+        await refresh(true);
+      } catch (cause) {
+        // A refusal — a duplicate, a pool at its key limit, a key under eight
+        // characters — is thrown by the plugin with a message written for the
+        // person pasting. The page-wide status line lives above the cards, so a
+        // paste that was refused used to look like a paste that did nothing.
         error.hidden = false;
-        error.textContent = `${added} added, ${rejected.length} rejected — ${rejected
-          .map((entry) => `${entry.masked}: ${entry.error}`)
-          .join("; ")}`;
-      } else if (ignored > 0) {
-        error.hidden = false;
-        error.textContent = `${added} added, ${ignored} repeated in the paste and ignored.`;
-      } else {
-        showForm(false);
+        error.textContent = explainFailure(cause, "This build cannot add keys from the panel.");
       }
-      notify(added === 1 ? "1 key added." : `${added} keys added.`);
-      await refresh(true);
     });
   });
 
@@ -659,8 +1292,16 @@ function render() {
   // Providers you configured in PI-Desktop come first, always expanded: those
   // are the pools worth watching. The starter catalogue collapses into one
   // details block so it cannot bury them.
-  const configured = overview.providers.filter((provider) => provider.origin === "app");
-  const starters = overview.providers.filter((provider) => provider.origin !== "app");
+  // Providers you configured in PI-Desktop, and the ones you added in this panel,
+  // come first and stay expanded: those are the pools worth watching. Only the
+  // curated starter catalogue collapses into one details block, so it cannot bury
+  // them.
+  const configured = overview.providers.filter(
+    (provider) => provider.origin === "app" || provider.origin === "custom",
+  );
+  const starters = overview.providers.filter(
+    (provider) => provider.origin !== "app" && provider.origin !== "custom",
+  );
   for (const provider of configured) host.appendChild(providerCard(provider));
   if (starters.length > 0) {
     const wrap = make("details", "starters");
@@ -707,6 +1348,11 @@ function fingerprint(overview) {
   const stable = {
     providers: overview.providers.map((provider) => ({
       id: provider.providerId,
+      name: provider.name,
+      baseUrl: provider.baseUrl,
+      apiStyle: provider.apiStyle,
+      origin: provider.origin,
+      models: modelIds(provider.models),
       error: provider.error,
       strategy: provider.pool ? provider.pool.strategy : null,
       keys: provider.pool
@@ -867,6 +1513,20 @@ async function revealVisibleKeys() {
 
 function bindEvents() {
   el("refreshBtn").addEventListener("click", () => void refresh(true));
+
+  // Adding a provider: the form is the topbar button's other half, so the two
+  // are wired together here and nowhere else. Guarded, because a panel whose
+  // `index.html` is older than this script must still render the pools.
+  const addProviderForm = el("addProviderForm");
+  const addProviderBtn = el("addProviderBtn");
+  if (addProviderForm && addProviderBtn) {
+    addProviderBtn.addEventListener("click", () => openProviderForm(addProviderForm.hidden));
+    el("addProviderCancel").addEventListener("click", () => openProviderForm(false));
+    addProviderForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void run(addProvider);
+    });
+  }
 
   el("keysBtn").addEventListener("click", () => {
     state.prefs.revealKeys = !state.prefs.revealKeys;

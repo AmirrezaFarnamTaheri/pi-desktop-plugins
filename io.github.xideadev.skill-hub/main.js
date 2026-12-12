@@ -506,6 +506,21 @@ async function onPanelInvoke(channel, payload) {
   }
 }
 
+/**
+ * The learn prompt is a *user* message, so it only means something on a facade
+ * that can send one. The agent sidecar (src/extension.js) owns the documented
+ * channel (`sendMessage`, or the older `sendUserMessage`); resolve whichever
+ * this facade exposes instead of assuming a name.
+ */
+function messageChannel(p) {
+  if (!p) return null;
+  for (const name of ["sendMessage", "sendUserMessage"]) {
+    if (typeof p[name] === "function") return (text) => p[name](text);
+  }
+  if (p.agent && typeof p.agent.sendMessage === "function") return (text) => p.agent.sendMessage(text);
+  return null;
+}
+
 async function onLoad(ctx) {
   await loadConfig();
   await syncLearningConfigFromSettings();
@@ -536,6 +551,29 @@ async function onLoad(ctx) {
           if (p.ui && typeof p.ui.showToast === "function") {
             await p.ui.showToast(`Skill review queue drained (${res.drained} processed)`);
           }
+        }
+      });
+      // The palette entry is namespaced so it cannot shadow the agent's real
+      // `/learn` command. The manifest and this registration must use the same
+      // ID; the agent extension continues to own the bare slash command.
+      await p.commands.register({
+        id: "skill-hub.learn",
+        title: "Skill Hub: Distill a learned skill (/learn)",
+        keywords: ["skill", "learn", "distill"],
+        run: async () => {
+          const prompt = prompts.buildLearnPrompt("");
+          const send = messageChannel(p);
+          if (send) {
+            await send(prompt);
+            return;
+          }
+          const message =
+            "Typing /learn in the chat composer is the working entry point: the Skill Hub agent extension handles it there. Nothing was queued. To save a skill right now, call the skill_manage tool with action=create.";
+          if (p.ui && typeof p.ui.showToast === "function") {
+            await p.ui.showToast(message, "warn");
+            return;
+          }
+          throw new Error(message);
         }
       });
     } catch {}
@@ -596,6 +634,7 @@ async function onUnload() {
     try {
       await p.commands.unregister("skill-hub.open");
       await p.commands.unregister("skill-hub.review-now");
+      await p.commands.unregister("skill-hub.learn");
     } catch {}
   }
 }

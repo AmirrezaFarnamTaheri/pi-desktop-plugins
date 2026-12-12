@@ -129,3 +129,12 @@ test("the CLI builds the shipped manifest from lib/catalogue.json, not from this
     fs.rmSync(pluginDir, { recursive: true, force: true });
   }
 });
+
+
+test("the 403 release note describes only the authentication penalty", () => {
+  const manifest = manifestBuilder.buildManifest(presets.manifestProviders());
+  const sentence = "A 403 is recorded without adding authentication cooldown or backoff.";
+  assert.ok(manifest.changelog.includes(sentence));
+  assert.ok(SOURCE.includes(sentence), "the builder literal and generated manifest use the same release note");
+  assert.doesNotMatch(manifest.changelog, /stays in rotation|keeps? the key in rotation/i);
+});

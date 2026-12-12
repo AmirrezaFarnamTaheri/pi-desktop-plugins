@@ -1,6 +1,6 @@
 {
   "name": "io.github.xideadev.skill-hub",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "PI-Desktop skill management workspace in the sidebar",
   "main": "main.js",
   "scripts": {

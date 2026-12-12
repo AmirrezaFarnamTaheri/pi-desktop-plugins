@@ -659,9 +659,16 @@ function skillHubExtension(pi) {
               ? pi.sendUserMessage.bind(pi)
               : null;
         if (!send) {
-          if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
-            ctx.ui.notify("/learn is unavailable: this host exposes no message channel.");
-          }
+          // Returning quietly here was a dead slash command: the user typed
+          // /learn, nothing was queued, and nothing said so. Always leave a
+          // trace, name the one thing that still works, and refuse loudly when
+          // the host gave us no surface to speak on at all.
+          const message =
+            "/learn needs a message channel (pi.sendMessage or pi.sendUserMessage) and this host exposes neither, so nothing was queued. Write the skill yourself with the skill_manage tool (action=create) instead.";
+          compose.log(`learn-no-channel host-keys=${Object.keys(pi || {}).join("|")}`);
+          const notify = ctx && ctx.ui && typeof ctx.ui.notify === "function" ? ctx.ui.notify : null;
+          if (!notify) throw new Error(message);
+          notify(message);
           return;
         }
         try {
@@ -670,9 +677,13 @@ function skillHubExtension(pi) {
             ctx.ui.notify("Queued /learn — gather sources, then call skill_manage.");
           }
         } catch (err) {
-          if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
-            ctx.ui.notify(`/learn failed: ${String(err && err.message ? err.message : err)}`);
-          }
+          // Same rule as above: a failed send on a host with no UI used to
+          // vanish, leaving a command that looked like it worked.
+          const detail = String(err && err.message ? err.message : err);
+          compose.log(`learn-send-fail ${detail}`);
+          const notify = ctx && ctx.ui && typeof ctx.ui.notify === "function" ? ctx.ui.notify : null;
+          if (!notify) throw new Error(`/learn could not send its request to the model: ${detail}`);
+          notify(`/learn failed: ${detail}`);
         }
       },
     });

@@ -23,6 +23,7 @@
  */
 
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 
 const pool = require("./lib/pool");
@@ -34,6 +35,7 @@ const manifestBuilder = require("./tools/build-manifest");
 const storage = require("./lib/storage");
 const probeLib = require("./lib/probe");
 const ratelimit = require("./lib/ratelimit");
+const modelsLib = require("./lib/models");
 
 /** Marker stored in `refreshToken`; the host requires the field to exist. */
 const REFRESH_MARKER = "keypool.v1";
@@ -51,6 +53,7 @@ const AUTO_PROBE_PER_TICK = 3;
 let store = null;
 let autoProbeTimer = null;
 let autoProbeRunning = false;
+let manifestPublicationPending = false;
 
 function hostPi() {
   if (typeof pi !== "undefined" && pi) return pi;
@@ -196,6 +199,7 @@ function writePool(providerPool) {
  */
 function mutatePool(providerId, mutator) {
   return requireStore().withLock(providerId, () => {
+    if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
     const providerPool = readPool(providerId);
     const result = mutator(providerPool);
     writePool(providerPool);
@@ -334,7 +338,7 @@ function secretFingerprint(secret) {
 }
 
 /** Probe results thrown away instead of landing on a key, counted by reason. */
-const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0 };
+const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0, provider_config_changed: 0 };
 
 /**
  * Probe one key, or every key of a provider.
@@ -350,8 +354,7 @@ const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0 };
  * is still in the pool and its secret is the one that was probed.
  */
 async function probeOne(providerId, keyId) {
-  const preset = presets.getPreset(providerId);
-  if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+  if (!presets.getPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
   const api = hostPi();
   const fetch = api && api.net && typeof api.net.fetch === "function" ? api.net.fetch.bind(api.net) : null;
 
@@ -366,6 +369,8 @@ async function probeOne(providerId, keyId) {
   const results = [];
   let latest = providerPool;
   for (const target of targets) {
+    const preset = presets.getPreset(providerId);
+    if (!preset) break;
     // Re-read between probes: an earlier probe in this run may have run for
     // seconds, and the operator may have added, replaced or removed a key.
     const key = pool.findKey(readPool(providerId), target.id);
@@ -389,6 +394,8 @@ async function probeOne(providerId, keyId) {
     const snapshot = {
       keyId: key.id,
       secretPrint: secretFingerprint(key.secret),
+      baseUrl: preset.baseUrl,
+      apiStyle: preset.apiStyle,
       cooldownUntil: key.cooldownUntil,
       backoffLevel: key.backoffLevel,
       outcome: JSON.stringify(key.lastOutcome ?? null),
@@ -399,7 +406,9 @@ async function probeOne(providerId, keyId) {
     let applied = false;
     let discarded = null;
     let currentPenalty = null;
-    latest = mutatePool(providerId, (current) => {
+    if (!presets.getPreset(providerId)) {
+      discarded = "provider_config_changed";
+    } else latest = mutatePool(providerId, (current) => {
       const live = pool.findKey(current, snapshot.keyId);
       if (!live) {
         discarded = "key_removed";
@@ -409,6 +418,16 @@ async function probeOne(providerId, keyId) {
         // The credential this result describes is gone. Writing it here would
         // bench (or clear) a key the probe never touched.
         discarded = "secret_changed";
+        currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
+        return current;
+      }
+      const currentPreset = presets.getPreset(providerId);
+      if (
+        !currentPreset ||
+        currentPreset.baseUrl !== snapshot.baseUrl ||
+        currentPreset.apiStyle !== snapshot.apiStyle
+      ) {
+        discarded = "provider_config_changed";
         currentPenalty = { cooldownUntil: live.cooldownUntil, backoffLevel: live.backoffLevel };
         return current;
       }
@@ -457,7 +476,9 @@ async function probeOne(providerId, keyId) {
           ? "the key was removed while the probe was in flight"
           : discarded === "secret_changed"
             ? "its secret was replaced while the probe was in flight"
-            : "a newer outcome was recorded while the probe was in flight";
+            : discarded === "provider_config_changed"
+              ? "the provider endpoint or API style changed while the probe was in flight"
+              : "a newer outcome was recorded while the probe was in flight";
       const now = currentPenalty
         ? `cooldown ${currentPenalty.cooldownUntil}ms / backoff ${currentPenalty.backoffLevel}`
         : "key gone";
@@ -623,10 +644,32 @@ function connectionState() {
   return connectedPools;
 }
 
-/** Where the manifest lives: overridable so a test never writes the shipped file. */
+/**
+ * Where the manifest lives.
+ *
+ * `PI_KEYPOOL_MANIFEST_DIR` overrides it, and a test run gets a private copy: a suite
+ * that exercises the sync path must never rewrite the manifest this installation ships.
+ * It used to, and the consequence was a real one — "the committed manifest declares the
+ * curated catalogue only" passed in the repository and failed in an installed tree,
+ * because a sibling suite had regenerated the file from that machine's provider table
+ * before the assertion read it.
+ */
+let testManifestDir = null;
 function manifestDir() {
   const override = process.env.PI_KEYPOOL_MANIFEST_DIR;
-  return override && override.trim() ? override.trim() : __dirname;
+  if (override && override.trim()) return override.trim();
+  if (process.env.NODE_TEST_CONTEXT) {
+    if (!testManifestDir) {
+      testManifestDir = fs.mkdtempSync(path.join(os.tmpdir(), "keypool-manifest-"));
+      try {
+        fs.copyFileSync(path.join(__dirname, "manifest.json"), path.join(testManifestDir, "manifest.json"));
+      } catch {
+        /* a missing shipped manifest is written from scratch by the builder */
+      }
+    }
+    return testManifestDir;
+  }
+  return __dirname;
 }
 
 /** A declaration list as text, for "is this the list the host holds?" comparisons. */
@@ -752,8 +795,40 @@ function declareAtLoad() {
  * work at all — no catalogue rebuild, no manifest read, no write — which is what
  * makes it safe to call from every panel poll and from a timer.
  */
+function setProviderCatalogue(entries, customs) {
+  const declarations = manifestBuilder.readManifestProviders(manifestDir()) || [];
+  const knownIds = [
+    ...presets.PRESETS.filter(entry => entry.origin === "app").map(entry => entry.id),
+    ...declarations.map(entry => entry.id),
+    ...(store ? store.listFiles() : []),
+  ];
+  return presets.setSynced(entries, { customs, knownIds });
+}
+
 function syncProviders(options = {}) {
   const force = Boolean(options && options.force);
+  let retriedChange = false;
+  if (manifestPublicationPending && !force) {
+    try {
+      const retried = manifestBuilder.writeManifestIfChanged(manifestDir());
+      manifestPublicationPending = false;
+      retriedChange = Boolean(retried.changed);
+      if (lastSync) {
+        lastSync = {
+          ...lastSync,
+          changed: retriedChange,
+          needsReload: Boolean(retried.changed || lastSync.needsReload),
+          publicationPending: false,
+          publicationError: null,
+          at: Date.now(),
+        };
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+      log("warn", `manifest publication remains pending: ${message}`);
+    }
+  }
   // Tests and offline runs opt out: sync reads the real provider table.
   if (process.env.PI_KEYPOOL_DISABLE_SYNC === "1") {
     lastSync = {
@@ -764,6 +839,10 @@ function syncProviders(options = {}) {
       adopted: 0,
       skipped: [],
       error: "sync disabled",
+      // No rebuild happens in this mode, so nothing can be dropped: the catalogue
+      // keeps the custom providers it was last given.
+      customs: presets.customEntries().length,
+      customsDropped: [],
       fingerprint: lastSyncFingerprint,
       modelsMerged: 0,
       ...registrationCounters(),
@@ -781,13 +860,11 @@ function syncProviders(options = {}) {
     // error — and keep it *in the stored result*, because `overview()` reads `sync`
     // from there: returning the error without storing it left a missing provider
     // table looking healthy on every panel card.
-    lastSync = { ...lastSync, changed: false, error, at: Date.now() };
+    lastSync = { ...lastSync, changed: retriedChange, error, at: Date.now() };
     return lastSync;
   }
   if (!force && lastSync && fingerprint === lastSyncFingerprint) {
-    // The table has not moved since this catalogue was built from it. A previous
-    // read error ends here: the table is readable again and unchanged.
-    lastSync = { ...lastSync, changed: false, error: null, at: Date.now() };
+    lastSync = { ...lastSync, changed: retriedChange, error: null, at: Date.now() };
     return lastSync;
   }
   // What the running host holds is the manifest it read *before* this sync, so
@@ -804,16 +881,43 @@ function syncProviders(options = {}) {
   // not delete provider rows a plugin stops declaring, so trimming the manifest
   // would leave orphan "key pool" entries in Settings. The panel and dock show
   // your configured providers first and collapse the starters instead.
-  presets.setSynced(entries);
+  // The operator's own providers are the third input to the merge, read here on
+  // every rebuild — from the same place the app's rows come from. Anything not in
+  // this merge is gone again on the next poll, because `setSynced` replaces the
+  // whole list.
+  const customs = readCustomProviders();
+  // The operator's model selections are read here, on every rebuild, exactly like
+  // the stored custom providers: `setSynced` replaces the whole catalogue, so a
+  // selection that is not part of the merge is gone two seconds after the panel
+  // showed it, and one that is not in this pass never reaches the next manifest.
+  presets.setOverrides(readModelOverrides());
+  setProviderCatalogue(entries, customs.entries);
+  // A custom provider whose endpoint PI-Desktop now configures itself gets no card
+  // of its own: the merge keeps one per endpoint and the app's row is the live
+  // truth. That is not silent — the pool under the custom id is unreachable while
+  // that row exists, and an operator who cannot see the card cannot guess why.
+  for (const custom of customs.entries) {
+    if (!presets.hasPreset(custom.id)) {
+      log(
+        "warn",
+        `${custom.id}: ${custom.baseUrl} is now configured in PI-Desktop, so this pool has no card of its own ` +
+          "while that provider exists; add the keys to that card",
+      );
+    }
+  }
   // A curated pool the app's own provider replaced is no longer served, so any keys
   // already under that id would be stranded. Rescue them before anything reads the
   // catalogue (the panel, the dock and the credential hook all come after this).
   const adopted = adoptReplacedPools();
   let written = { changed: false, providers: null };
+  let publicationError = null;
   try {
     written = manifestBuilder.writeManifestIfChanged(manifestDir());
+    manifestPublicationPending = false;
   } catch (cause) {
-    log("warn", `could not rewrite the manifest: ${cause && cause.message}`);
+    manifestPublicationPending = true;
+    publicationError = cause instanceof Error ? cause.message : String(cause);
+    log("warn", `could not rewrite the manifest: ${publicationError}`);
   }
   lastSyncFingerprint = fingerprint;
   const declarations = written.providers || presets.manifestProviders();
@@ -836,6 +940,12 @@ function syncProviders(options = {}) {
     // The running host cannot be handed a new list, so a change here is only
     // visible to its Settings list after a reload.
     needsReload: declarationText(declarations) !== hostDeclarations,
+    // Providers the operator added in the panel: how many are pooled, and which
+    // stored entries could not be used (reported, never thrown).
+    customs: customs.entries.length,
+    customsDropped: customs.dropped,
+    publicationPending: manifestPublicationPending,
+    publicationError,
   };
   return lastSync;
 }
@@ -907,6 +1017,14 @@ function stopSyncTimer() {
  */
 function adoptReplacedPools() {
   let adopted = 0;
+  // Even hidden legacy custom records own their pool files. A colliding app
+  // row must never adopt those credentials, or an ambiguous derived ID.
+  const customIds = new Set(presets.customEntries().map(entry => entry.id.toLowerCase()));
+  const derivedCounts = new Map();
+  for (const entry of presets.syncedEntries()) {
+    const id = entry.id.toLowerCase();
+    derivedCounts.set(id, (derivedCounts.get(id) || 0) + 1);
+  }
   const curatedByUrl = new Map();
   for (const entry of presets.CURATED) {
     const key = syncLib.normalizeBaseUrl(entry.baseUrl);
@@ -921,7 +1039,8 @@ function adoptReplacedPools() {
     const candidates = [];
     if (preset.appProviderId) {
       const derived = syncLib.poolIdForRow({ id: preset.appProviderId });
-      if (derived) candidates.push(derived);
+      if (derived && !preset.id.startsWith("p_app_") &&
+          derivedCounts.get(derived.toLowerCase()) === 1) candidates.push(derived);
     }
     const curated = curatedByUrl.get(syncLib.normalizeBaseUrl(preset.baseUrl));
     if (curated) candidates.push(curated.id);
@@ -929,7 +1048,8 @@ function adoptReplacedPools() {
     for (const staleId of candidates) {
       if (staleId === preset.id) continue;
       // Still served in its own right (another card owns it): not ours to drain.
-      if (presets.hasPreset(staleId)) continue;
+      if (customIds.has(staleId.toLowerCase()) ||
+          presets.PRESETS.some(entry => entry.id.toLowerCase() === staleId.toLowerCase())) continue;
 
       try {
         requireStore().withLocks([staleId, preset.id], () => {
@@ -995,6 +1115,809 @@ function adoptReplacedPools() {
     }
   }
   return adopted;
+}
+
+/* -------------------------------------------------------- custom providers */
+
+/**
+ * Providers added from the Key Pool panel.
+ *
+ * `sync.js` can only see what the app's provider table holds. A provider that
+ * exists nowhere but here therefore has to be a third input to the catalogue
+ * merge: `overview()` re-syncs on every poll and `presets.setSynced` replaces the
+ * whole list, so anything that is not part of the merge is dropped again two
+ * seconds after the panel showed it — the card disappears, the keys under that id
+ * become unreachable, and nothing is declared to the host.
+ *
+ * `<dataDir>/providers.json` holds exactly what the form asked for:
+ *
+ *   [{ id, name, baseUrl, apiStyle, models: [modelId, ...] }]
+ *
+ * A record that cannot back a pool (unusable id, endpoint or style) is dropped on
+ * read and reported in `sync.customsDropped`; one hand-edited line must never
+ * throw out of a panel poll. The write goes through the plugin's own store, so it
+ * is atomic and serialised against a second panel window.
+ */
+const CUSTOM_PROVIDERS_FILE = "providers.json";
+/** The lock id: `<dir>/providers.json` is locked exactly like a pool file. */
+const CUSTOM_PROVIDERS_LOCK = "providers";
+/** The four styles the add-provider form offers, and the only ones accepted. */
+const CUSTOM_API_STYLES = ["chat_completions", "responses", "anthropic_messages", "google_generative_ai"];
+/**
+ * The host's provider id rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`), narrowed to
+ * lower case so two ids cannot differ by case alone.
+ */
+const CUSTOM_PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const RESERVED_PROVIDER_IDS = new Set(["providers", "model-overrides"]);
+/** `MAX_PLUGIN_PROVIDER_MODELS` in the host's manifest validator. */
+const MAX_CUSTOM_MODELS = 64;
+/** The host's own limit for one model id. */
+const MAX_CUSTOM_MODEL_ID = 256;
+/** A name is shown in the host's model picker, so it is bounded like one. */
+const MAX_CUSTOM_NAME = 60;
+/** A ceiling on the file itself: it holds ids and endpoints, nothing else. */
+const MAX_CUSTOM_PROVIDERS = 64;
+
+/** Where the operator's own providers are stored. */
+function customProvidersFile() {
+  return path.join(pluginDataDir || fallbackDataDir(), CUSTOM_PROVIDERS_FILE);
+}
+
+/** Model ids as the host accepts them: strings, trimmed, deduped, bounded. */
+function customModelIds(values) {
+  const ids = [];
+  const seen = new Set();
+  let dropped = 0;
+  for (const value of Array.isArray(values) ? values : []) {
+    const id = typeof value === "string"
+      ? value.trim()
+      : value && typeof value === "object" && !Array.isArray(value) && typeof value.id === "string"
+        ? value.id.trim()
+        : "";
+    if (!id) {
+      if (value !== null && value !== undefined && value !== "") dropped += 1;
+      continue;
+    }
+    if (seen.has(id)) continue;
+    if (id.length > MAX_CUSTOM_MODEL_ID || ids.length >= MAX_CUSTOM_MODELS) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return { ids, dropped };
+}
+
+/**
+ * One stored record → the catalogue entry/**
+ * One stored record → the catalogue entry and the record to write back, or the
+ * reason it cannot back a pool. The same function validates a request and a file
+ * that a person edited, so the rules cannot drift apart.
+ */
+function normalizeCustomProvider(source) {
+  const raw = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const rawId = raw.id !== undefined ? raw.id : raw.providerId;
+  const id = typeof rawId === "string" ? rawId.trim() : "";
+  if (!CUSTOM_PROVIDER_ID_PATTERN.test(id)) {
+    return {
+      id: describeId(id) || "(no id)",
+      problem: "the id must start with a lower-case letter and contain only lower-case letters, digits, dashes or underscores (64 characters at most)",
+    };
+  }
+  if (RESERVED_PROVIDER_IDS.has(id)) {
+    return { id, problem: "this id is reserved for a Key Pool configuration file" };
+  }
+  if (raw.baseUrl !== undefined && typeof raw.baseUrl !== "string") {
+    return { id, problem: "the base URL must be a string" };
+  }
+  const baseUrl = (raw.baseUrl || "").trim();
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    return { id, problem: `the base URL must start with http:// or https:// (got "${describeId(baseUrl)}")` };
+  }
+  const urlProblem = syncLib.baseUrlProblem(baseUrl);
+  if (urlProblem) return { id, problem: `${urlProblem}: the request builder appends /models to this endpoint` };
+
+  if (raw.apiStyle !== undefined && typeof raw.apiStyle !== "string") {
+    return { id, problem: "the API style must be a string" };
+  }
+  const apiStyle = (raw.apiStyle || "").trim();
+  if (!CUSTOM_API_STYLES.includes(apiStyle)) {
+    return { id, problem: `the API style must be one of ${CUSTOM_API_STYLES.join(", ")}` };
+  }
+  if (raw.name !== undefined && typeof raw.name !== "string") {
+    return { id, problem: "the provider name must be a string" };
+  }
+  const models = customModelIds(raw.models);
+  const name = (raw.name || "").trim().slice(0, MAX_CUSTOM_NAME) || id;
+  return {
+    id,
+    problem: null,
+    modelsDropped: models.dropped,
+    record: { id, name, baseUrl, apiStyle, models: models.ids },
+    entry: {
+      id,
+      name,
+      vendorKey: "custom",
+      baseUrl,
+      apiStyle,
+      category: "Key Pool",
+      probePath: "/models",
+      models: models.ids.map((modelId) => ({ id: modelId })),
+      origin: "custom",
+    },
+  };
+}
+
+/**
+ * Read the stored list.
+ *
+ * Any failure ends in an empty list with a reason, never in a throw: `overview()`
+ * runs this on a poll, and a providers file a person edited must not take the
+ * panel down. Duplicates are dropped too — the merge keeps one card per endpoint.
+ */
+function readCustomProviders() {
+  const file = customProvidersFile();
+  let report;
+  try {
+    report = storage.readJsonReported(file);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    log("warn", `${CUSTOM_PROVIDERS_FILE} could not be read: ${reason}`);
+    return { entries: [], records: [], dropped: [{ id: CUSTOM_PROVIDERS_FILE, reason }] };
+  }
+  if (report.source === "backup" || report.source === "empty") {
+    log("warn", `${CUSTOM_PROVIDERS_FILE}: ${report.reason || report.source}; using the last recoverable copy`);
+  }
+
+  const parsed = report.value;
+  const dropped = [];
+  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+    dropped.push({
+      id: CUSTOM_PROVIDERS_FILE,
+      reason: "the provider file is corrupt or only partially recovered; repair it before changing provider records",
+    });
+  }
+  if (parsed !== null && parsed !== undefined && !Array.isArray(parsed)) {
+    dropped.push({ id: CUSTOM_PROVIDERS_FILE, reason: "the file does not hold a list of providers" });
+  }
+
+  const entries = [];
+  const records = [];
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  for (const item of Array.isArray(parsed) ? parsed : []) {
+    const normalized = normalizeCustomProvider(item);
+    if (normalized.problem) {
+      dropped.push({ id: normalized.id, reason: normalized.problem });
+      continue;
+    }
+    const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
+    if (seenIds.has(normalized.record.id) || seenUrls.has(endpoint)) {
+      dropped.push({
+        id: normalized.id,
+        reason: `a second entry for ${normalized.record.id}${seenUrls.has(endpoint) ? ` or ${endpoint}` : ""}`,
+      });
+      continue;
+    }
+    seenIds.add(normalized.record.id);
+    seenUrls.add(endpoint);
+    entries.push(normalized.entry);
+    records.push(normalized.record);
+  }
+
+  if (dropped.length > 0) {
+    log(
+      "warn",
+      `${CUSTOM_PROVIDERS_FILE}: dropped ${dropped.length} unusable entr${dropped.length === 1 ? "y" : "ies"} ` +
+        `(${dropped[0].id}: ${dropped[0].reason})`,
+    );
+  }
+  return { entries, records, dropped };
+}
+
+/** Save the list, atomically and under the same lock a pool file uses. */
+function customProvidersValid(value) {
+  return Array.isArray(value) &&
+    value.length <= MAX_CUSTOM_PROVIDERS &&
+    value.every((item) =>
+      item && typeof item === "object" && !Array.isArray(item) &&
+      typeof item.id === "string" &&
+      typeof item.name === "string" &&
+      typeof item.baseUrl === "string" &&
+      typeof item.apiStyle === "string" &&
+      Array.isArray(item.models)
+    );
+}
+
+function writeCustomProvidersUnlocked(records) {
+  return storage.writeJsonAtomic(customProvidersFile(), records, { validate: customProvidersValid });
+}
+
+function writeCustomProviders(records) {
+  return requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => writeCustomProvidersUnlocked(records));
+}
+
+/**
+ * The `keypool.addProvider` channel./**
+ * The `keypool.addProvider` channel.
+ *
+ * Persist first, then rebuild the catalogue and the manifest, so the reply is only
+ * `ok` when the provider really is pooled and really is declared. `needsReload` is
+ * always true: a packaged host drains its provider queue at startup, so nothing
+ * added mid-session can reach its Settings list until it reloads.
+ */
+function addCustomProvider(payload) {
+  const normalized = normalizeCustomProvider(payload);
+  if (normalized.problem) throw new Error(`That provider cannot be added: ${normalized.problem}.`);
+  const { entry, record } = normalized;
+  // Existing custom IDs are retained for recovery, but new custom pools may
+  // not claim the namespace used for Settings-derived credential files.
+  if (entry.id.startsWith("p_")) {
+    throw new Error('Provider IDs starting with "p_" are reserved for Settings providers. Choose a different ID.');
+  }
+
+  const clash = presets.PRESETS.find(candidate => candidate.id.toLowerCase() === entry.id);
+  if (clash) throw new Error(`The id "${entry.id}" already belongs to ${clash.name}. Pick another id.`);
+  const endpoint = syncLib.normalizeBaseUrl(entry.baseUrl);
+  const sameEndpoint = presets.PRESETS.find((candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint);
+  if (sameEndpoint) {
+    throw new Error(
+      `${sameEndpoint.name} already covers ${entry.baseUrl}, and two declarations on one endpoint show up as ` +
+        "two identical providers in Settings. Add the keys to that card instead.",
+    );
+  }
+
+  requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => {
+    const existing = readCustomProviders();
+    if (existing.dropped.length > 0) {
+      throw new Error(`Cannot add a provider while ${CUSTOM_PROVIDERS_FILE} contains unreadable or invalid records. Repair that file first; no records were changed.`);
+    }
+    if (existing.records.some((candidate) => candidate.id === entry.id)) {
+      throw new Error(`The pool already has a provider with the id "${entry.id}". Pick another id.`);
+    }
+    if (existing.entries.some((candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint)) {
+      throw new Error(`A custom provider already covers ${entry.baseUrl}. Add keys to that provider instead.`);
+    }
+    writeCustomProvidersUnlocked([...existing.records, record]);
+  });
+
+  let publicationError = null;
+  try {
+    commitCatalogueChange();
+  } catch (error) {
+    publicationError = error;
+  }
+
+  const pooled = presets.getPreset(entry.id);
+  if (!pooled || pooled.origin !== "custom" || syncLib.normalizeBaseUrl(pooled.baseUrl) !== endpoint) {
+    try {
+      requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => {
+        const current = readCustomProviders();
+        if (current.dropped.length > 0) {
+          throw new Error(`Cannot safely roll back ${entry.id}: ${CUSTOM_PROVIDERS_FILE} is now partially recovered.`);
+        }
+        const pending = current.records.find(candidate => candidate.id === entry.id);
+        if (pending && JSON.stringify(pending) !== JSON.stringify(record)) {
+          throw new Error("The provider was changed in another window; the newer record was retained.");
+        }
+        writeCustomProvidersUnlocked(current.records.filter((candidate) => candidate.id !== entry.id));
+      });
+    } catch (rollbackError) {
+      throw new Error(
+        `The provider was not accepted by the catalogue, and its stored record could not be rolled back: ${rollbackError.message || rollbackError}. Repair ${CUSTOM_PROVIDERS_FILE} before retrying.`,
+      );
+    }
+    try {
+      commitCatalogueChange();
+    } catch (error) {
+      throw new Error(`The provider was rolled back, but manifest cleanup is pending: ${error.message || error}`);
+    }
+    throw new Error("The provider was not added: the current catalogue already represents this endpoint. No hidden record was kept.");
+  }
+  if (publicationError) throw publicationError;
+
+  log("info", `added custom provider ${pooled.id} (${pooled.baseUrl}, ${pooled.apiStyle})`);
+  return {
+    providerId: pooled.id,
+    name: pooled.name,
+    baseUrl: pooled.baseUrl,
+    apiStyle: pooled.apiStyle,
+    models: pooled.models.map((model) => ({ id: model.id })),
+    needsReload: true,
+    modelsDropped: normalized.modelsDropped,
+  };
+}
+
+/* --------------------------------------------------- provider configuration */
+
+/**
+ * The operator's model selections, per provider id.
+ *
+ * `providers.json` can only hold providers this plugin *added*; the model list of
+ * a curated or app-provided pool has nowhere to live, and PI-Desktop shows a
+ * plugin-declared provider as an account it will not let anyone edit. So a
+ * selection gets a file of its own, keyed by provider id, applied after the
+ * catalogue merge (`lib/presets.js`) and read again on every rebuild. That is what
+ * makes it survive the 2 s `overview()` poll — and what puts it into the rebuilt
+ * `manifest.json`, which is what a restart reads.
+ *
+ * It applies to any origin. Configuring the model list of a provider whose
+ * endpoint belongs to the app is the whole point of the file: the app owns the
+ * endpoint, the plugin owns which of its models the host may offer.
+ */
+const MODEL_OVERRIDES_FILE = "model-overrides.json";
+/** The lock id: `<dir>/model-overrides.json` is locked exactly like a pool file. */
+const MODEL_OVERRIDES_LOCK = "model-overrides";
+
+function modelOverridesFile() {
+  return path.join(pluginDataDir || fallbackDataDir(), MODEL_OVERRIDES_FILE);
+}
+
+/**
+ * Every stored selection, as `providerId → model ids`.
+ *
+ * A file a person edited must not take the panel down, so an unusable entry is
+ * dropped with a log line and the rest is kept — the same rule `providers.json`
+ * follows.
+ */
+function readModelOverrides() {
+  const selections = new Map();
+  let report;
+  try {
+    report = storage.readJsonReported(modelOverridesFile());
+  } catch (error) {
+    log("warn", `${MODEL_OVERRIDES_FILE} could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    return selections;
+  }
+  if (report.source === "backup" || report.source === "empty") {
+    log("warn", `${MODEL_OVERRIDES_FILE}: ${report.reason || report.source}; starting from no selections`);
+  }
+  const document = report.value;
+  const providers = document && typeof document === "object" && !Array.isArray(document) ? document.providers : null;
+  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return selections;
+  for (const [providerId, models] of Object.entries(providers)) {
+    const selection = modelsLib.parseSelection(models);
+    if (selection.problem) {
+      log("warn", `${MODEL_OVERRIDES_FILE}: dropped the selection for ${providerId} (${selection.problem})`);
+      continue;
+    }
+    selections.set(providerId, selection.ids);
+  }
+  return selections;
+}
+
+function readModelOverridesForWrite() {
+  const report = storage.readJsonReported(modelOverridesFile());
+  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+    throw new Error(`Cannot safely change provider settings: ${MODEL_OVERRIDES_FILE} is corrupt or only partially recovered. Preserve and repair it before retrying.`);
+  }
+  if (report.source === "absent" || report.value === null) return new Map();
+  const document = report.value;
+  if (!document || typeof document !== "object" || Array.isArray(document) ||
+      !document.providers || typeof document.providers !== "object" || Array.isArray(document.providers)) {
+    throw new Error(`Cannot safely change provider settings: ${MODEL_OVERRIDES_FILE} has an invalid structure.`);
+  }
+  const selections = new Map();
+  for (const [providerId, values] of Object.entries(document.providers)) {
+    const parsed = modelsLib.parseSelection(values);
+    if (parsed.problem) throw new Error(`Cannot safely change provider settings: the selection for ${providerId} is invalid (${parsed.problem}).`);
+    selections.set(providerId, parsed.ids);
+  }
+  return selections;
+}
+
+/** Save them: atomically, under a lock of their own, and never half a file. */
+function modelOverridesDocument(selections) {
+  const providers = {};
+  for (const [providerId, ids] of selections) providers[providerId] = ids.slice();
+  return { version: 1, providers };
+}
+
+function modelOverridesValid(value) {
+  return Boolean(
+    value && typeof value === "object" && !Array.isArray(value) &&
+    value.version === 1 && value.providers &&
+    typeof value.providers === "object" && !Array.isArray(value.providers) &&
+    Object.entries(value.providers).every(([id, ids]) =>
+      typeof id === "string" && id.length > 0 &&
+      Array.isArray(ids) && ids.length > 0 &&
+      ids.length <= modelsLib.MAX_SELECTION_MODELS &&
+      ids.every((entry) => typeof entry === "string" && entry.length > 0 && entry.length <= modelsLib.MAX_MODEL_ID_LENGTH)
+    )
+  );
+}
+
+function writeModelOverridesUnlocked(selections) {
+  return storage.writeJsonAtomic(modelOverridesFile(), modelOverridesDocument(selections), { validate: modelOverridesValid });
+}
+
+function writeModelOverrides(selections) {
+  return requireStore().withLock(MODEL_OVERRIDES_LOCK, () => writeModelOverridesUnlocked(selections));
+}
+
+function writeProviderConfigTransactionUnlocked(records, selections, previousRecords, previousSelections) {
+  try {
+    writeCustomProvidersUnlocked(records);
+    writeModelOverridesUnlocked(selections);
+  } catch (cause) {
+    const rollbackErrors = [];
+    try { writeCustomProvidersUnlocked(previousRecords); }
+    catch (error) { rollbackErrors.push(`provider record: ${error.message || error}`); }
+    try { writeModelOverridesUnlocked(previousSelections); }
+    catch (error) { rollbackErrors.push(`model selection: ${error.message || error}`); }
+    const original = cause instanceof Error ? cause.message : String(cause);
+    if (rollbackErrors.length) {
+      throw new Error(`Combined provider/model edit failed (${original}); rollback was incomplete: ${rollbackErrors.join("; ")}. Inspect both configuration files before retrying.`);
+    }
+    throw new Error(`Combined provider/model edit failed (${original}); the previous provider and model settings were restored.`);
+  }
+}
+
+function writeProviderConfigTransaction(records, selections, previousRecords, previousSelections) {
+  return requireStore().withLocks([CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], () => {
+    const currentRecords = readCustomProviders();
+    const currentSelections = readModelOverridesForWrite();
+    if (
+      currentRecords.dropped.length > 0 ||
+      JSON.stringify(currentRecords.records) !== JSON.stringify(previousRecords) ||
+      JSON.stringify([...currentSelections]) !== JSON.stringify([...previousSelections])
+    ) {
+      throw new Error("Provider settings changed in another window. Refresh and retry; the newer settings were preserved.");
+    }
+    return writeProviderConfigTransactionUnlocked(records, selections, currentRecords.records, currentSelections);
+  });
+}
+
+/**
+ * Persist → rebuild → declare, for every channel that changes the catalogue.
+ *
+ * A write is only half a change: `manifest.json` is what a restart reads, and
+ * `sync` is what the panel reports. Both happen here, in this order, so a reply
+ * that says `ok` cannot describe a card or a declaration that did not change.
+ */
+function commitCatalogueChange() {
+  presets.setOverrides(readModelOverrides());
+  let result = null;
+  try {
+    result = syncProviders({ force: true });
+  } catch (error) {
+    log("warn", `sync after a provider change failed: ${error && error.message}`);
+  }
+  if (!result || result.error) {
+    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
+    presets.setOverrides(readModelOverrides());
+  } else {
+    presets.applyOverrides();
+  }
+
+  let written;
+  try {
+    written = manifestBuilder.writeManifestIfChanged(manifestDir());
+    manifestPublicationPending = false;
+  } catch (error) {
+    manifestPublicationPending = true;
+    const message = error instanceof Error ? error.message : String(error);
+    if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+    throw new Error(
+      `The provider configuration was saved, but manifest publication failed: ${message}. The saved change will be retried automatically on the next sync; do not reload until publication succeeds.`,
+    );
+  }
+
+  if (lastSync) {
+    lastSync = {
+      ...lastSync,
+      changed: Boolean(written.changed || lastSync.changed),
+      needsReload: Boolean(written.changed || lastSync.needsReload),
+      publicationPending: false,
+      publicationError: null,
+      at: Date.now(),
+    };
+  }
+  return written;
+}
+
+/**
+ * The `keypool.listModels` channel.
+ *
+ * The host performs inference and this plugin has no API to enumerate a vendor's
+ * models, but it does have keys — so it asks the provider itself, with one
+ * *enabled* key, on the same authenticated `GET` the health probe uses
+ * (`lib/probe.js`, so the credential rules are identical).
+ *
+ * A failed read is not a failed channel: the answer is then the models this
+ * provider already declares, plus a `message` naming what happened. An empty list
+ * with no explanation is what an operator cannot act on — and it is
+ * indistinguishable from a working provider that offers nothing.
+ *
+ * No key is ever echoed: not the secret, not its digest, not the header it went
+ * out in.
+ */
+async function listModelsReply(payload) {
+  const requested = payload && payload.providerId;
+  const preset = presets.getPreset(requested);
+  if (!preset) {
+    return {
+      ok: false,
+      error: { code: "unknown_provider", message: `Unknown key pool provider: ${describeId(requested)}` },
+    };
+  }
+  const declared = modelsLib.declaredModelIds(preset);
+
+  let selected = null;
+  try {
+    // `selectKey` prefers an eligible key and falls back to the soonest-recovering
+    // one; either way it only ever returns a key that is enabled.
+    selected = pool.selectKey(readPool(preset.id), Date.now()).key;
+  } catch (error) {
+    log("warn", `could not read the ${preset.id} pool: ${error && error.message}`);
+  }
+  if (!selected) {
+    return {
+      ok: false,
+      error: {
+        code: "no_key",
+        message: `${preset.name} has no enabled key, so there is nothing to ask its endpoint with. Add a key on this card first.`,
+      },
+    };
+  }
+
+  const api = hostPi();
+  const fetch = api && api.net && typeof api.net.fetch === "function" ? api.net.fetch : null;
+  const result = await modelsLib.fetchModels({ preset, secret: selected.secret, fetch });
+
+  if (result.ok) {
+    log("info", `${preset.id}: read ${result.models.length} model(s) from the provider`);
+    return {
+      ok: true,
+      data: { providerId: preset.id, models: result.models.map((id) => ({ id })), source: "upstream" },
+    };
+  }
+  if (result.code === "no_base_url" || result.code === "no_key") {
+    // Nothing was asked, so there is nothing to fall back *from*: say why.
+    return { ok: false, error: { code: result.code, message: result.message } };
+  }
+  log("info", `${preset.id}: the provider's list could not be read (${result.code}); answering with the declared models`);
+  return {
+    ok: true,
+    data: {
+      providerId: preset.id,
+      models: declared.map((id) => ({ id })),
+      source: "declared",
+      message: result.message,
+    },
+  };
+}
+
+/**
+ * The `keypool.setModels` channel.
+ *
+ * The selection applies to *any* origin — `catalogue`, `app` or `custom`. That is
+ * the point of the file it is written to: this plugin can configure a model list
+ * the app will not let anyone configure.
+ *
+ * Validation is strict and happens before anything is written: 1..64 ids, each a
+ * non-empty trimmed string of at most 256 characters, deduplicated. A refused
+ * selection leaves the stored one exactly as it was.
+ */
+function setProviderModels(payload) {
+  const providerId = validateProviderId(payload && payload.providerId);
+  const preset = presets.getPreset(providerId);
+  const selection = modelsLib.parseSelection(payload && payload.models);
+  if (selection.problem) {
+    throw new Error(
+      `${preset.name}: ${selection.problem}. ${modelsLib.MAX_SELECTION_MODELS} models at most, each a non-empty id of ` +
+        `${modelsLib.MAX_MODEL_ID_LENGTH} characters or less; nothing was written.`,
+    );
+  }
+
+  requireStore().withLock(MODEL_OVERRIDES_LOCK, () => {
+    const selections = readModelOverridesForWrite();
+    selections.set(providerId, selection.ids);
+    writeModelOverridesUnlocked(selections);
+  });
+  commitCatalogueChange();
+
+  log("info", `${providerId}: ${selection.ids.length} model(s) declared from the panel`);
+  return { providerId, models: selection.ids.map((id) => ({ id })), needsReload: true };
+}
+
+/** The refusal for a provider this plugin did not add, in each origin's terms. */
+function notOursToEdit(preset, action) {
+  if (preset.origin === "app") {
+    return (
+      `${preset.name} is configured in PI-Desktop: its endpoint belongs to the app's Settings, so ` +
+      `only the model list can be changed here${action === "remove" ? " — remove the provider in Settings → AI providers" : ""}.`
+    );
+  }
+  return (
+    `${preset.name} comes from this plugin's curated catalogue (its endpoint ships in lib/catalogue.json), ` +
+    `so the endpoint belongs to the app's Settings and only the model list can be changed here` +
+    `${action === "remove" ? " — a curated starter cannot be removed" : " — configure its endpoint in Settings → AI providers"}.`
+  );
+}
+
+/**
+ * The `keypool.updateProvider` channel.
+ *
+ * Only a provider this plugin added. An `app` row is the app's: two writers on one
+ * row is how an endpoint gets reverted under the operator's hands, and the model
+ * list — the part that has nowhere else to live — is already handled by
+ * `setModels`. A curated entry is worse: its endpoint lives in a shipped JSON file
+ * that an update replaces.
+ */
+function updateCustomProvider(payload) {
+  const providerId = validateProviderId(payload && payload.providerId);
+  const preset = presets.getPreset(providerId);
+  if (preset.origin !== "custom") throw new Error(notOursToEdit(preset, "update"));
+
+  const existing = readCustomProviders();
+  const record = existing.records.find((entry) => entry.id === providerId);
+  if (!record) {
+    throw new Error(`${describeId(providerId)} is not in ${CUSTOM_PROVIDERS_FILE}, so there is nothing to edit. Add it again from the panel.`);
+  }
+  const asked = payload || {};
+  const has = (key) => asked[key] !== undefined;
+  if (!has("name") && !has("baseUrl") && !has("apiStyle") && !has("models")) {
+    throw new Error("Nothing to change: send a name, a base URL, an API style or a model list.");
+  }
+
+  const patch = { ...record };
+  if (has("name")) patch.name = asked.name;
+  if (has("baseUrl")) patch.baseUrl = asked.baseUrl;
+  if (has("apiStyle")) patch.apiStyle = asked.apiStyle;
+  if (has("models")) {
+    const selection = modelsLib.parseSelection(asked.models);
+    if (selection.problem) throw new Error(`That model list cannot be saved: ${selection.problem}.`);
+    patch.models = selection.ids;
+  }
+
+  // The same validator `addProvider` uses, so the two cannot drift apart.
+  const normalized = normalizeCustomProvider(patch);
+  if (normalized.problem) throw new Error(`That provider cannot be saved: ${normalized.problem}.`);
+
+  // One endpoint gets one card, and the app's row wins: re-pointing a custom
+  // provider onto an endpoint another card already covers would delete this one
+  // from the panel without a word.
+  const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
+  const clash = presets.PRESETS.find(
+    (candidate) => candidate.id !== providerId && syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint,
+  );
+  if (clash) {
+    throw new Error(
+      `${clash.name} already covers ${normalized.record.baseUrl}, and two declarations on one endpoint show up as ` +
+        "two identical providers in Settings.",
+    );
+  }
+
+  if (existing.dropped.length > 0) {
+    throw new Error(`Cannot edit this provider while ${CUSTOM_PROVIDERS_FILE} contains invalid records. Repair the file first; no settings were changed.`);
+  }
+  const nextRecords = existing.records.map((entry) => (entry.id === providerId ? normalized.record : entry));
+  if (has("models")) {
+    const previousSelections = readModelOverridesForWrite();
+    const selections = new Map(previousSelections);
+    selections.set(providerId, normalized.record.models);
+    writeProviderConfigTransaction(nextRecords, selections, existing.records, previousSelections);
+  } else {
+    writeCustomProviders(nextRecords);
+  }
+  commitCatalogueChange();
+
+  log("info", `updated custom provider ${providerId} (${normalized.record.baseUrl}, ${normalized.record.apiStyle})`);
+  return { providerId, needsReload: true };
+}
+
+/**
+ * The `keypool.removeProvider` channel.
+ *
+ * Only a provider this plugin added — anything else is the app's or the shipped
+ * catalogue's.
+ *
+ * **The pool file is deleted, and only once it holds no keys.** The alternative
+ * (delete it with the keys) destroys credentials the operator may still need, and
+ * dropping just the record leaves the keys on disk under an id no card can reach
+ * — which is exactly the failure this plugin already spends a migration
+ * (`adoptReplacedPools`) cleaning up after. So the channel refuses while keys
+ * remain and says so, and an empty pool file is removed with its provider.
+ */
+function removeCustomProvider(payload) {
+  const providerId = validateProviderId(payload && payload.providerId);
+  const preset = presets.getPreset(providerId);
+  if (preset.origin !== "custom") throw new Error(notOursToEdit(preset, "remove"));
+
+  const existing = readCustomProviders();
+  if (existing.dropped.length > 0) {
+    throw new Error(`Cannot safely remove this provider while ${CUSTOM_PROVIDERS_FILE} contains invalid or unreadable records. Repair that file first; nothing was deleted.`);
+  }
+  if (!existing.records.some((entry) => entry.id === providerId)) {
+    throw new Error(`${describeId(providerId)} is not in ${CUSTOM_PROVIDERS_FILE}, so there is nothing to remove.`);
+  }
+  const previousSelections = readModelOverridesForWrite();
+  const selections = new Map(previousSelections);
+  selections.delete(providerId);
+  const nextRecords = existing.records.filter((entry) => entry.id !== providerId);
+
+  requireStore().withLocks([providerId, CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], () => {
+    const currentRecords = readCustomProviders();
+    const currentSelections = readModelOverridesForWrite();
+    if (currentRecords.dropped.length > 0 ||
+        JSON.stringify(currentRecords.records) !== JSON.stringify(existing.records) ||
+        JSON.stringify([...currentSelections]) !== JSON.stringify([...previousSelections])) {
+      throw new Error("Provider settings changed in another window. Refresh the panel and retry removal; nothing was deleted.");
+    }
+
+    requireStore().removeEmpty(providerId);
+    writeProviderConfigTransactionUnlocked(nextRecords, selections, currentRecords.records, currentSelections);
+    presets.setOverrides(selections);
+    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
+  });
+
+  commitCatalogueChange();
+  log("info", `removed custom provider ${providerId} and its verified-empty pool`);
+  return { providerId, removed: true };
+}
+
+/** Enabled keys in one pool; 0 when the pool cannot be read. */
+function readyKeyCount(providerId) {
+  try {
+    return readPool(providerId).keys.filter((key) => key.enabled).length;
+  } catch (error) {
+    log("warn", `could not read the ${providerId} pool: ${error && error.message}`);
+    return 0;
+  }
+}
+
+/**
+ * The `keypool.authStart` channel.
+ *
+ * A plugin cannot start the host's sign-in: `onProviderOAuth({operation:"login"})`
+ * is invoked *by* the host when the operator connects the provider, and this
+ * manifest grants no `shell.openExternal` — so there is no flow to drive and no URL
+ * to hand back. It also matters that the step is real: the host offers a provider's
+ * models only once it holds a credential for it (`isChatProviderReady` needs
+ * `hasSecret`), and a pool declares `authKind: "oauth"`, so the one useful, truthful
+ * answer is which step is missing and exactly where it happens.
+ */
+function authStart(providerId) {
+  const id = validateProviderId(providerId);
+  const preset = presets.getPreset(id);
+  const label = preset.name;
+  const connections = connectionState();
+
+  if (connections && connections.has(id)) {
+    return {
+      state: "connected",
+      message: `PI-Desktop already holds a credential for ${label}: every request draws the next healthy key from the pool. Nothing left to sign in to.`,
+    };
+  }
+
+  const route = `Settings → AI providers and press “Connect key pool” on ${label}`;
+  if (connections === null) {
+    return {
+      state: "unsupported",
+      message:
+        `PI-Desktop's provider table could not be read, so whether it holds a credential for ${label} is unknown. ` +
+        `Open ${route} if the model picker does not offer this provider.`,
+    };
+  }
+
+  const ready = readyKeyCount(id);
+  if (ready === 0) {
+    return {
+      state: "unsupported",
+      message:
+        `${label} has no enabled key, so there is nothing to connect yet. Paste a key on this card, ` +
+        `then open ${route}.`,
+    };
+  }
+
+  return {
+    state: "unsupported",
+    message:
+      `This plugin cannot start the sign-in itself. Open ${route}: PI-Desktop asks the plugin for the credential, ` +
+      `stores it and only then offers this provider's models. ${ready} key${ready === 1 ? "" : "s"} ready in the pool.`,
+  };
 }
 
 function overview() {
@@ -1095,6 +2018,7 @@ function addKeyBatch(providerId, text, options = {}) {
   const rejected = [];
   if (batch.secrets.length > 0) {
     requireStore().withLock(providerId, () => {
+      if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
       const providerPool = readPool(providerId);
       for (let index = 0; index < batch.secrets.length; index += 1) {
         const secret = batch.secrets[index];
@@ -1344,6 +2268,32 @@ async function onPanelInvoke(channel, payload = {}) {
           },
         };
       }
+
+      // The panel's two calls that used to have no backend: add a provider the app
+      // has never heard of, and ask to connect one. Both live above the agent tools
+      // section, next to the catalogue they change.
+      case "keypool.addProvider":
+        return { ok: true, data: addCustomProvider(payload || {}) };
+
+      case "keypool.authStart":
+        return { ok: true, data: authStart(payload && payload.providerId) };
+
+      // Provider configuration, the part PI-Desktop's own Settings cannot offer
+      // for a provider a plugin declares: its model list, its endpoint when it
+      // exists only here, and removing it. `listModels` answers its refusals as
+      // `{ error: { code, message } }` — the panel shows the message and uses the
+      // code to decide whether there is a declared list to fall back to.
+      case "keypool.listModels":
+        return listModelsReply(payload || {});
+
+      case "keypool.setModels":
+        return { ok: true, data: setProviderModels(payload || {}) };
+
+      case "keypool.updateProvider":
+        return { ok: true, data: updateCustomProvider(payload || {}) };
+
+      case "keypool.removeProvider":
+        return { ok: true, data: removeCustomProvider(payload || {}) };
 
       default:
         return { ok: false, error: `unknown channel ${channel}` };
@@ -1641,5 +2591,13 @@ module.exports = {
     // the tools and the panel actually use instead of guessing at it.
     appProviderDbPath,
     declareToHost,
+    // The provider-configuration channels, so the plugin side can be driven
+    // without a panel: the model list, the selection, and the two edits that only
+    // a provider this plugin added may receive.
+    listModels: listModelsReply,
+    setModels: setProviderModels,
+    updateProvider: updateCustomProvider,
+    removeProvider: removeCustomProvider,
+    readModelOverrides,
   },
 };
