@@ -800,7 +800,7 @@ function setProviderCatalogue(entries, customs) {
   const knownIds = [
     ...presets.PRESETS.filter(entry => entry.origin === "app").map(entry => entry.id),
     ...declarations.map(entry => entry.id),
-    ...requireStore().listFiles(),
+    ...(store ? store.listFiles() : []),
   ];
   return presets.setSynced(entries, { customs, knownIds });
 }
