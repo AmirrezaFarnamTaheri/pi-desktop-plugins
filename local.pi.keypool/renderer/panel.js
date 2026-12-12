@@ -304,7 +304,7 @@ function providerFormProblem(values) {
   if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) return "The base URL must start with http:// or https://.";
   try {
     const url = new URL(values.baseUrl);
-    if (url.search || url.hash) return "The base URL cannot include a query string or fragment.";
+    if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) return "The base URL cannot include a query string or fragment.";
   } catch {
     return "Enter a valid base URL.";
   }
@@ -353,48 +353,34 @@ function closeDialog(expected) {
   return true;
 }
 
-function onDialogKey(event) {
-  if (!event) return;
-  if (event.key === "Escape") {
-    closeDialog();
-    return;
-  }
-  if (event.key !== "Tab" || !state.dialog) return;
-  const card = state.dialog.querySelector(".dialog");
-  if (!card) return;
-  const focusable = [
-    ...card.querySelectorAll("button"),
-    ...card.querySelectorAll("input"),
-    ...card.querySelectorAll("select"),
-    ...card.querySelectorAll("textarea"),
-  ].filter((item) => !item.disabled && !item.hidden && item.getAttribute("tabindex") !== "-1");
-  if (focusable.length === 0) {
+/** Keep keyboard traversal inside the active modal, in document order. */
+function trapDialogTab(event, card) {
+  if (event.key !== "Tab" || !card) return;
+  const focusable = [...card.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")]
+    .filter((item) => !item.disabled && !item.hidden && item.getAttribute("tabindex") !== "-1");
+  const active = document.activeElement;
+  const index = focusable.indexOf(active);
+  if (!focusable.length) {
     event.preventDefault();
     card.tabIndex = -1;
     card.focus();
-    return;
-  }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  const active = document.activeElement;
-  if (event.shiftKey && (active === first || !card.contains(active))) {
+  } else if (index < 0 || (event.shiftKey ? index === 0 : index === focusable.length - 1)) {
     event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && (active === last || !card.contains(active))) {
-    event.preventDefault();
-    first.focus();
+    focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
   }
 }
 
-/**
- * Build the shell every dialog shares: a labelled modal card, a message line
- * that holds either an explanation or a refusal, and the action row.
- *
- * The Escape listener is attached to the card as well as to the document: in a
- * webview the key goes to the node that has focus, and a page-level listener
- * alone would leave the dialog open whenever focus stayed on the button that
- * opened it.
- */
+function onDialogKey(event) {
+  if (!state.dialog || !event) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDialog();
+  } else {
+    trapDialogTab(event, state.dialog.querySelector(".dialog"));
+  }
+}
+
+/** Build a labelled modal with one document-level keyboard listener. */
 function openDialog(options) {
   closeDialog();
   const backdrop = make("div", "dialog-backdrop");
@@ -416,7 +402,7 @@ function openDialog(options) {
 
   backdrop.appendChild(card);
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) closeDialog();
+    if (event.target === backdrop) closeDialog(backdrop);
   });
   document.addEventListener("keydown", onDialogKey);
   document.body.appendChild(backdrop);
@@ -591,7 +577,7 @@ function openModelsDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   const firstBox = list.querySelector(".models-check");
   (firstBox || reload).focus();
   return dialog;
@@ -681,7 +667,7 @@ function openEditDialog(provider) {
     }
     try {
       const url = new URL(values.baseUrl);
-      if (url.search || url.hash) {
+      if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) {
         dialog.showMessage("error", "The base URL cannot include a query string or fragment.");
         return;
       }
@@ -713,7 +699,7 @@ function openEditDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   nameInput.focus();
   return dialog;
 }
@@ -739,7 +725,7 @@ function openRemoveDialog(provider) {
       "dialog-help",
       held
         ? `${name} still holds ${held} key${held === 1 ? "" : "s"}. Remove every key from this pool first; provider removal is refused until the pool is empty. No keys are deleted.`
-        : `${name} is removed from this plugin. Its pool file is empty, so no key is lost. This cannot be undone.`,
+        : `Remove ${name} only if the pool can be verified empty. No keys will be deleted; an unreadable or damaged pool must be recovered first.`,
     ),
   );
 
@@ -779,7 +765,7 @@ function openRemoveDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   cancel.focus();
   return dialog;
 }

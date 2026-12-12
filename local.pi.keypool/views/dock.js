@@ -471,45 +471,34 @@ function closeDialog(expected) {
   return true;
 }
 
-function onDialogKey(event) {
-  if (!event) return;
-  if (event.key === "Escape") {
-    closeDialog();
-    return;
-  }
-  if (event.key !== "Tab" || !state.dialog) return;
-  const card = state.dialog.querySelector(".dialog");
-  if (!card) return;
-  const focusable = [
-    ...card.querySelectorAll("button"),
-    ...card.querySelectorAll("input"),
-    ...card.querySelectorAll("select"),
-    ...card.querySelectorAll("textarea"),
-  ].filter((item) => !item.disabled && !item.hidden && item.getAttribute("tabindex") !== "-1");
-  if (focusable.length === 0) {
+/** Keep keyboard traversal inside the active modal, in document order. */
+function trapDialogTab(event, card) {
+  if (event.key !== "Tab" || !card) return;
+  const focusable = [...card.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")]
+    .filter((item) => !item.disabled && !item.hidden && item.getAttribute("tabindex") !== "-1");
+  const active = document.activeElement;
+  const index = focusable.indexOf(active);
+  if (!focusable.length) {
     event.preventDefault();
     card.tabIndex = -1;
     card.focus();
-    return;
-  }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  const active = document.activeElement;
-  if (event.shiftKey && (active === first || !card.contains(active))) {
+  } else if (index < 0 || (event.shiftKey ? index === 0 : index === focusable.length - 1)) {
     event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && (active === last || !card.contains(active))) {
-    event.preventDefault();
-    first.focus();
+    focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
   }
 }
 
-/**
- * The shell every dialog shares: a labelled modal card, one message line that
- * carries either an explanation or a refusal, and the action row. Escape is
- * handled on the card as well as on the document, because in a webview the key
- * goes to whatever has focus.
- */
+function onDialogKey(event) {
+  if (!state.dialog || !event) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDialog();
+  } else {
+    trapDialogTab(event, state.dialog.querySelector(".dialog"));
+  }
+}
+
+/** Build a labelled modal with one document-level keyboard listener. */
 function openDialog(options) {
   closeDialog();
   closeAddDialog();
@@ -532,7 +521,7 @@ function openDialog(options) {
 
   backdrop.appendChild(card);
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) closeDialog();
+    if (event.target === backdrop) closeDialog(backdrop);
   });
   document.addEventListener("keydown", onDialogKey);
   document.body.appendChild(backdrop);
@@ -712,7 +701,7 @@ function openModelsDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   const firstBox = list.querySelector(".models-check");
   (firstBox || reload).focus();
   return dialog;
@@ -784,7 +773,7 @@ function openEditDialog(provider) {
     }
     try {
       const url = new URL(values.baseUrl);
-      if (url.search || url.hash) {
+      if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) {
         dialog.showMessage("error", "The base URL cannot include a query string or fragment.");
         return;
       }
@@ -815,7 +804,7 @@ function openEditDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   nameInput.focus();
   return dialog;
 }
@@ -897,7 +886,7 @@ function openAddProviderDialog() {
     }
     try {
       const url = new URL(values.baseUrl);
-      if (url.search || url.hash) {
+      if (values.baseUrl.includes("?") || values.baseUrl.includes("#")) {
         dialog.showMessage("error", "The base URL cannot include a query string or fragment.");
         return;
       }
@@ -925,21 +914,12 @@ function openAddProviderDialog() {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   idInput.focus();
   return dialog;
 }
 
-/**
- * Removing a provider takes its keys with it, so it asks in a dialog that says
- * how many.
- *
- * A dialog rather than `window.confirm`, because the plugin refuses to remove a
- * pool that still holds keys and answers with a sentence saying how many are
- * left. A confirm box is gone before that answer arrives; here the refusal is
- * printed next to the button that asked, the dialog stays open, and the row is
- * untouched — a refused removal is not a removal.
- */
+/** Confirm provider removal; the backend refuses any pool not verified empty. */
 function openRemoveDialog(provider) {
   provider = currentProvider(provider);
   const name = String(provider.name || provider.providerId).replace(/\s*key pool$/i, "");
@@ -952,7 +932,7 @@ function openRemoveDialog(provider) {
       "dialog-help",
       held
         ? `${name} still holds ${held} key${held === 1 ? "" : "s"}. Remove every key from this pool first; provider removal is refused until the pool is empty. No keys are deleted.`
-        : `${name} is removed from this plugin. Its pool file is empty, so no key is lost. This cannot be undone.`,
+        : `Remove ${name} only if the pool can be verified empty. No keys will be deleted; an unreadable or damaged pool must be recovered first.`,
     ),
   );
 
@@ -988,7 +968,7 @@ function openRemoveDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", () => closeDialog());
+  cancel.addEventListener("click", () => closeDialog(dialog.backdrop));
   cancel.focus();
   return dialog;
 }
@@ -996,12 +976,18 @@ function openRemoveDialog(provider) {
 /* ------------------------------------------------------------------ add keys */
 
 function onAddDialogKey(event) {
-  if (event.key === "Escape") closeAddDialog();
+  if (!state.addDialog || !event) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeAddDialog();
+  } else {
+    trapDialogTab(event, state.addDialog.querySelector(".add-card"));
+  }
 }
 
 /** Close the paste dialog, if one is open. */
-function closeAddDialog() {
-  if (!state.addDialog) return;
+function closeAddDialog(expected) {
+  if (!state.addDialog || (expected && state.addDialog !== expected)) return;
   state.addDialog.remove();
   state.addDialog = null;
   document.removeEventListener("keydown", onAddDialogKey);
@@ -1092,7 +1078,7 @@ function openAddDialog(provider) {
               .join("; ")}`,
           );
         } else {
-          closeAddDialog();
+          closeAddDialog(backdrop);
           const repeated = ignored > 0 ? ` ${ignored} repeated in the paste ignored.` : "";
           setStatus("info", `${name}: ${added === 1 ? "1 key added" : `${added} keys added`}.${repeated}`);
         }
@@ -1106,9 +1092,9 @@ function openAddDialog(provider) {
     })();
   });
 
-  cancel.addEventListener("click", closeAddDialog);
+  cancel.addEventListener("click", () => closeAddDialog(backdrop));
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) closeAddDialog();
+    if (event.target === backdrop) closeAddDialog(backdrop);
   });
 
   backdrop.appendChild(card);

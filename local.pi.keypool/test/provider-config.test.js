@@ -253,7 +253,8 @@ test("Escape closes the Models dialog without a channel call", async () => {
   dialog.fire("keydown", { key: "Escape" });
   await flush();
 
-  assert.equal(modelsDialog(page), null, "Escape must close the dialog");
+  assert.ok(!modelsDialog(page), "Escape must close the dialog");
+  assert.equal((page.document.listeners.get("keydown") || []).length, 0, "the closed modal releases its keyboard listener");
   assert.equal(page.callsTo("keypool.listModels").length, 0, "closing is not a request");
   assert.equal(page.callsTo("keypool.setModels").length, 0, "closing never saves");
 });
@@ -612,7 +613,8 @@ test("the dock's Models dialog closes on Escape without a call", async () => {
   dialog.fire("keydown", { key: "Escape" });
   await flush();
 
-  assert.equal(modelsDialog(page), null, "Escape must close the dialog");
+  assert.ok(!modelsDialog(page), "Escape must close the dialog");
+  assert.equal((page.document.listeners.get("keydown") || []).length, 0, "the closed modal releases its keyboard listener");
   assert.equal(page.callsTo("keypool.setModels").length, 0, "closing never saves");
 });
 
@@ -708,10 +710,20 @@ test("Tab and Shift+Tab stay inside the panel and dock configuration modals", as
 
     first.focus();
     page.document.dispatchEvent({ type: "keydown", key: "Tab", shiftKey: true, preventDefault() {} });
-    assert.equal(page.document.activeElement, last, "Shift+Tab from the first control wraps to the last");
+    assert.ok(page.document.activeElement === last, "Shift+Tab from the first control wraps to the last");
     last.focus();
-    page.document.dispatchEvent({ type: "keydown", key: "Tab", shiftKey: false, preventDefault() {} });
-    assert.equal(page.document.activeElement, first, "Tab from the last control wraps to the first");
+    const wrapped = last.fire("keydown", { key: "Tab", shiftKey: false });
+    assert.ok(wrapped.defaultPrevented, "the browser's default tab action is suppressed at the boundary");
+    assert.ok(page.document.activeElement === first, "Tab from the last control wraps to the first");
+    // Neither the textarea nor the checkbox is the final focusable control.
+    const manual = dialog.querySelector(".models-manual");
+    manual.focus();
+    assert.equal(manual.fire("keydown", { key: "Tab" }).defaultPrevented, false);
+    last.disabled = true;
+    const cancel = dialog.querySelector(".models-cancel");
+    cancel.focus();
+    assert.ok(cancel.fire("keydown", { key: "Tab" }).defaultPrevented);
+    assert.ok(page.document.activeElement === first, "disabled Save is not a tab stop");
   }
 });
 
@@ -741,7 +753,7 @@ test("a completed edit closes only its own dialog, not a newer dialog", async ()
   page.sandbox.confirm = () => true;
   edit.querySelector(".edit-name").value = "Updated gateway";
   edit.querySelector(".edit-save").click();
-  await settle(() => typeof finish === "function");
+  assert.ok(await settle(() => typeof finish === "function"), "the request is pending");
 
   edit.querySelector(".edit-cancel").click();
   card.querySelector(".models-open").click();
@@ -751,7 +763,7 @@ test("a completed edit closes only its own dialog, not a newer dialog", async ()
 
   finish({ ok: true, data: { providerId: CUSTOM_ID, needsReload: true } });
   await flush();
-  assert.equal(modelsDialog(page), newer, "the older completion cannot close the newer dialog");
+  assert.ok(modelsDialog(page) === newer, "the older completion cannot close the newer dialog");
   assert.equal(newer.querySelector(".models-manual").value, "keep-this-input", "the newer unsaved input survives");
 });
 
@@ -771,7 +783,7 @@ test("a completed dock add closes only the add dialog that submitted it", async 
   add.querySelector(".provider-url-input").value = "https://later.example/v1";
   add.querySelector(".provider-models-input").value = "later-model";
   add.querySelector(".provider-submit").click();
-  await settle(() => typeof finish === "function");
+  assert.ok(await settle(() => typeof finish === "function"), "the request is pending");
 
   add.querySelector(".provider-cancel").click();
   page.selectors(".provider")[0].querySelector(".models-open").click();
@@ -781,7 +793,7 @@ test("a completed dock add closes only the add dialog that submitted it", async 
 
   finish({ ok: true, data: { providerId: "later-gateway", needsReload: true, modelsDropped: 0 } });
   await flush();
-  assert.equal(modelsDialog(page), newer, "the older add completion cannot close the newer dialog");
+  assert.ok(modelsDialog(page) === newer, "the older add completion cannot close the newer dialog");
   assert.equal(newer.querySelector(".models-manual").value, "keep-this-dock-input");
 });
 

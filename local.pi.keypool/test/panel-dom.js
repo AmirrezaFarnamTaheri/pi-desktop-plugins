@@ -409,6 +409,7 @@ class FakeNode {
 
   dispatchEvent(event) {
     const shaped = {
+      ...event,
       type: event.type,
       target: this,
       currentTarget: this,
@@ -421,15 +422,15 @@ class FakeNode {
         shaped._stopped = true;
         if (typeof event.stopPropagation === "function") event.stopPropagation();
       },
-      ...event,
     };
-    shaped.target = this;
-    let current = this;
-    while (current) {
+    // Capture the propagation path before dispatch: a listener may detach the
+    // dialog, but its event still reaches the original ancestors in a browser.
+    const ancestors = [];
+    for (let current = this; current; current = current.parentNode) ancestors.push(current);
+    for (const current of ancestors) {
       shaped.currentTarget = current;
       for (const handler of [...(current.listeners.get(shaped.type) || [])]) handler(shaped);
       if (shaped._stopped) break;
-      current = current.parentNode;
     }
     return shaped;
   }
@@ -481,7 +482,7 @@ function parseCompound(source) {
 }
 
 function matchesCompound(node, compound) {
-  if (!node || node.nodeType === "text" || node.__text) return false;
+  if (!node || node.nodeType === "document" || node.nodeType === "text" || node.__text) return false;
   if (compound.tag && node.tagName !== compound.tag) return false;
   if (compound.id && node.getAttribute("id") !== compound.id) return false;
   for (const className of compound.classes) if (!node.classList.contains(className)) return false;
@@ -526,12 +527,12 @@ function matchesChain(node, parts) {
 }
 
 function search(root, selector, firstOnly) {
-  const parts = splitSelector(selector).map(parseCompound);
+  const alternatives = String(selector).split(",").map((part) => splitSelector(part.trim()).map(parseCompound));
   const results = [];
   const walk = (node) => {
     for (const child of node.children || []) {
       if (child.nodeType === "text" || child.__text) continue;
-      if (matchesChain(child, parts)) {
+      if (alternatives.some((parts) => matchesChain(child, parts))) {
         results.push(child);
         if (firstOnly) return true;
       }
@@ -595,7 +596,13 @@ function createDocument(html) {
       if (!document.listeners.has(type)) document.listeners.set(type, []);
       document.listeners.get(type).push(handler);
     },
-    removeEventListener() {},
+    removeEventListener(type, handler) {
+      const list = document.listeners.get(type);
+      if (list) document.listeners.set(type, list.filter((entry) => entry !== handler));
+    },
+    dispatchEvent(event) {
+      return FakeNode.prototype.dispatchEvent.call(document, event);
+    },
   };
 
   document.documentElement = document.createElement("html");
@@ -609,6 +616,7 @@ function createDocument(html) {
     }
   }
   document.root = root;
+  root.parentNode = document;
   if (!document.body) {
     document.body = document.createElement("body");
     root.appendChild(document.body);

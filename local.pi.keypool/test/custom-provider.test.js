@@ -361,8 +361,15 @@ test("authStart reports connected when the host already holds a credential", asy
 });
 
 test("authStart asks for a key first when the pool is empty", async () => {
-  // `hand-made` came from the providers file and holds no key at all.
-  const reply = await plugin.onPanelInvoke("keypool.authStart", { providerId: "hand-made" });
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: "empty-auth",
+    name: "Empty auth pool",
+    baseUrl: "https://empty-auth.example/v1",
+    apiStyle: "chat_completions",
+    models: ["auth-model"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const reply = await plugin.onPanelInvoke("keypool.authStart", { providerId: "empty-auth" });
   assert.equal(reply.ok, true, reply.error);
   assert.equal(reply.data.state, "unsupported");
   assert.match(reply.data.message, /key/i, "an empty pool is a missing key, not a missing sign-in");
@@ -440,14 +447,10 @@ test("an add that loses a race to a newly configured Settings endpoint rolls bac
   appRows = [];
   plugin.__internals.syncProviders({ force: true });
   const originalRead = syncLib.readAppProviders;
-  let first = true;
-  syncLib.readAppProviders = () => {
-    if (first) {
-      first = false;
-      return { rows: [appRow("late-settings", endpoint, "2026-02-11 11:00:00")], error: null };
-    }
-    return { rows: [appRow("late-settings", endpoint, "2026-02-11 11:00:00")], error: null };
-  };
+  syncLib.readAppProviders = () => ({
+    rows: [appRow("late-settings", endpoint, "2026-02-11 11:00:00")],
+    error: null,
+  });
   try {
     const reply = await plugin.onPanelInvoke("keypool.addProvider", {
       providerId: id,
