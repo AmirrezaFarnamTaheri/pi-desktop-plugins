@@ -354,8 +354,7 @@ const probeDiscards = { secret_changed: 0, key_removed: 0, outcome_changed: 0, p
  * is still in the pool and its secret is the one that was probed.
  */
 async function probeOne(providerId, keyId) {
-  const preset = presets.getPreset(providerId);
-  if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+  if (!presets.getPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
   const api = hostPi();
   const fetch = api && api.net && typeof api.net.fetch === "function" ? api.net.fetch.bind(api.net) : null;
 
@@ -370,6 +369,8 @@ async function probeOne(providerId, keyId) {
   const results = [];
   let latest = providerPool;
   for (const target of targets) {
+    const preset = presets.getPreset(providerId);
+    if (!preset) break;
     // Re-read between probes: an earlier probe in this run may have run for
     // seconds, and the operator may have added, replaced or removed a key.
     const key = pool.findKey(readPool(providerId), target.id);
@@ -405,7 +406,9 @@ async function probeOne(providerId, keyId) {
     let applied = false;
     let discarded = null;
     let currentPenalty = null;
-    latest = mutatePool(providerId, (current) => {
+    if (!presets.getPreset(providerId)) {
+      discarded = "provider_config_changed";
+    } else latest = mutatePool(providerId, (current) => {
       const live = pool.findKey(current, snapshot.keyId);
       if (!live) {
         discarded = "key_removed";
@@ -792,6 +795,16 @@ function declareAtLoad() {
  * work at all — no catalogue rebuild, no manifest read, no write — which is what
  * makes it safe to call from every panel poll and from a timer.
  */
+function setProviderCatalogue(entries, customs) {
+  const declarations = manifestBuilder.readManifestProviders(manifestDir()) || [];
+  const knownIds = [
+    ...presets.PRESETS.filter(entry => entry.origin === "app").map(entry => entry.id),
+    ...declarations.map(entry => entry.id),
+    ...requireStore().listFiles(),
+  ];
+  return presets.setSynced(entries, { customs, knownIds });
+}
+
 function syncProviders(options = {}) {
   const force = Boolean(options && options.force);
   let retriedChange = false;
@@ -878,7 +891,7 @@ function syncProviders(options = {}) {
   // selection that is not part of the merge is gone two seconds after the panel
   // showed it, and one that is not in this pass never reaches the next manifest.
   presets.setOverrides(readModelOverrides());
-  presets.setSynced(entries, { customs: customs.entries });
+  setProviderCatalogue(entries, customs.entries);
   // A custom provider whose endpoint PI-Desktop now configures itself gets no card
   // of its own: the merge keeps one per endpoint and the app's row is the live
   // truth. That is not silent — the pool under the custom id is unreachable while
@@ -1004,6 +1017,14 @@ function stopSyncTimer() {
  */
 function adoptReplacedPools() {
   let adopted = 0;
+  // Even hidden legacy custom records own their pool files. A colliding app
+  // row must never adopt those credentials, or an ambiguous derived ID.
+  const customIds = new Set(presets.customEntries().map(entry => entry.id.toLowerCase()));
+  const derivedCounts = new Map();
+  for (const entry of presets.syncedEntries()) {
+    const id = entry.id.toLowerCase();
+    derivedCounts.set(id, (derivedCounts.get(id) || 0) + 1);
+  }
   const curatedByUrl = new Map();
   for (const entry of presets.CURATED) {
     const key = syncLib.normalizeBaseUrl(entry.baseUrl);
@@ -1018,7 +1039,8 @@ function adoptReplacedPools() {
     const candidates = [];
     if (preset.appProviderId) {
       const derived = syncLib.poolIdForRow({ id: preset.appProviderId });
-      if (derived) candidates.push(derived);
+      if (derived && !preset.id.startsWith("p_app_") &&
+          derivedCounts.get(derived.toLowerCase()) === 1) candidates.push(derived);
     }
     const curated = curatedByUrl.get(syncLib.normalizeBaseUrl(preset.baseUrl));
     if (curated) candidates.push(curated.id);
@@ -1026,7 +1048,8 @@ function adoptReplacedPools() {
     for (const staleId of candidates) {
       if (staleId === preset.id) continue;
       // Still served in its own right (another card owns it): not ours to drain.
-      if (presets.hasPreset(staleId)) continue;
+      if (customIds.has(staleId.toLowerCase()) ||
+          presets.PRESETS.some(entry => entry.id.toLowerCase() === staleId.toLowerCase())) continue;
 
       try {
         requireStore().withLocks([staleId, preset.id], () => {
@@ -1328,8 +1351,13 @@ function addCustomProvider(payload) {
   const normalized = normalizeCustomProvider(payload);
   if (normalized.problem) throw new Error(`That provider cannot be added: ${normalized.problem}.`);
   const { entry, record } = normalized;
+  // Existing custom IDs are retained for recovery, but new custom pools may
+  // not claim the namespace used for Settings-derived credential files.
+  if (entry.id.startsWith("p_")) {
+    throw new Error('Provider IDs starting with "p_" are reserved for Settings providers. Choose a different ID.');
+  }
 
-  const clash = presets.getPreset(entry.id);
+  const clash = presets.PRESETS.find(candidate => candidate.id.toLowerCase() === entry.id);
   if (clash) throw new Error(`The id "${entry.id}" already belongs to ${clash.name}. Pick another id.`);
   const endpoint = syncLib.normalizeBaseUrl(entry.baseUrl);
   const sameEndpoint = presets.PRESETS.find((candidate) => syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint);
@@ -1362,12 +1390,16 @@ function addCustomProvider(payload) {
   }
 
   const pooled = presets.getPreset(entry.id);
-  if (!pooled) {
+  if (!pooled || pooled.origin !== "custom" || syncLib.normalizeBaseUrl(pooled.baseUrl) !== endpoint) {
     try {
       requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => {
         const current = readCustomProviders();
         if (current.dropped.length > 0) {
           throw new Error(`Cannot safely roll back ${entry.id}: ${CUSTOM_PROVIDERS_FILE} is now partially recovered.`);
+        }
+        const pending = current.records.find(candidate => candidate.id === entry.id);
+        if (pending && JSON.stringify(pending) !== JSON.stringify(record)) {
+          throw new Error("The provider was changed in another window; the newer record was retained.");
         }
         writeCustomProvidersUnlocked(current.records.filter((candidate) => candidate.id !== entry.id));
       });
@@ -1553,7 +1585,7 @@ function commitCatalogueChange() {
     log("warn", `sync after a provider change failed: ${error && error.message}`);
   }
   if (!result || result.error) {
-    presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });
+    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
     presets.setOverrides(readModelOverrides());
   } else {
     presets.applyOverrides();
@@ -1818,7 +1850,7 @@ function removeCustomProvider(payload) {
     requireStore().removeEmpty(providerId);
     writeProviderConfigTransactionUnlocked(nextRecords, selections, currentRecords.records, currentSelections);
     presets.setOverrides(selections);
-    presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });
+    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
   });
 
   commitCatalogueChange();

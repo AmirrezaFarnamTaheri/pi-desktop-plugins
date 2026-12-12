@@ -297,8 +297,8 @@ function providerFormProblem(values) {
   if (!PROVIDER_ID_PATTERN.test(values.providerId)) {
     return "The provider id must start with a lower-case letter and use only lower-case letters, digits, dashes or underscores — e.g. my-gateway.";
   }
-  if (values.providerId === "providers" || values.providerId === "model-overrides") {
-    return "That provider id is reserved for a Key Pool configuration file.";
+  if (values.providerId === "providers" || values.providerId === "model-overrides" || values.providerId.startsWith("p_")) {
+    return "That provider id is reserved for configuration or Settings providers. Choose a different id.";
   }
   if (!values.name) return "Give the provider a name: it is what the model picker shows.";
   if (!/^https?:\/\/\S+$/i.test(values.baseUrl)) return "The base URL must start with http:// or https://.";

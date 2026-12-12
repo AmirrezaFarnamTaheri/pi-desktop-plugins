@@ -469,3 +469,13 @@ test("an add that loses a race to a newly configured Settings endpoint rolls bac
     plugin.__internals.syncProviders({ force: true });
   }
 });
+
+
+test("new custom providers cannot claim the Settings ID namespace", async () => {
+  const reply = await plugin.onPanelInvoke("keypool.addProvider", {
+    ...ADD, providerId: "p_unconfigured", baseUrl: "https://reserved-id.example/v1",
+  });
+  assert.equal(reply.ok, false);
+  assert.match(String(reply.error), /reserved for Settings/i);
+  assert.ok(!stored().some(entry => entry.id === "p_unconfigured"));
+});

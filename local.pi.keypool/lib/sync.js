@@ -270,27 +270,43 @@ function mergeCatalogue(curated, synced, options) {
   // Custom pool IDs own credential files. Reserve them before assigning any
   // Settings IDs so an ID collision can never make two cards share credentials.
   const customByUrl = new Map();
+  const customIds = new Set();
   for (const entry of Array.isArray(options && options.customs) ? options.customs : []) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (!key || customByUrl.has(key)) continue;
+    const id = String(entry.id).toLowerCase();
+    if (!key || customByUrl.has(key) || customIds.has(id)) continue;
     customByUrl.set(key, entry);
+    customIds.add(id);
   }
-  const usedIds = new Set([...customByUrl.values()].map((entry) => String(entry.id)));
+  const usedIds = new Set(customIds);
+  const knownIds = new Set((options?.knownIds || []).map(id => String(id).toLowerCase()));
+  const preferredCounts = new Map();
+  for (const entry of syncedByUrl.values()) {
+    const preferred = String(curatedByUrl.get(normalizeBaseUrl(entry.baseUrl))?.id || entry.id).toLowerCase();
+    preferredCounts.set(preferred, (preferredCounts.get(preferred) || 0) + 1);
+  }
 
   function uniqueAppId(entry, preferredId) {
     const preferred = String(preferredId);
-    if (!usedIds.has(preferred)) {
-      usedIds.add(preferred);
-      return preferred;
-    }
+    const folded = preferred.toLowerCase();
     const source = String(entry.appProviderId || entry.id);
     const flat = source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40) || "provider";
     const digest = crypto.createHash("sha256").update(source).digest("hex").slice(0, 10);
     let candidate = `p_app_${flat}_${digest}`;
     let suffix = 2;
-    while (usedIds.has(candidate)) candidate = `p_app_${flat.slice(0, 36)}_${digest}_${suffix++}`;
-    usedIds.add(candidate);
+    // Keep an alternate ID after a legacy custom collision disappears. A
+    // previously published or populated alternate still owns its credentials.
+    while (usedIds.has(candidate.toLowerCase()) ||
+           preferredCounts.has(candidate.toLowerCase())) {
+      candidate = `p_app_${flat.slice(0, 36)}_${digest}_${suffix++}`;
+    }
+    const alternateKnown = knownIds.has(candidate.toLowerCase());
+    if (!alternateKnown && !usedIds.has(folded) && preferredCounts.get(folded) === 1) {
+      usedIds.add(folded);
+      return preferred;
+    }
+    usedIds.add(candidate.toLowerCase());
     return candidate;
   }
 
@@ -328,9 +344,9 @@ function mergeCatalogue(curated, synced, options) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
     if (key && seenEndpoints.has(key)) continue;
-    if (usedIds.has(String(entry.id))) continue;
+    if (usedIds.has(String(entry.id).toLowerCase())) continue;
     if (key) seenEndpoints.add(key);
-    usedIds.add(String(entry.id));
+    usedIds.add(String(entry.id).toLowerCase());
     merged.push({ ...entry, origin: entry.origin || "catalogue" });
   }
   return merged;
@@ -342,10 +358,10 @@ function providerDeclarations(entries) {
     if (typeof preset.id !== "string" || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(preset.id)) {
       throw new Error(`Refusing to declare an invalid provider id: ${String(preset.id)}.`);
     }
-    if (seenIds.has(preset.id)) {
+    if (seenIds.has(preset.id.toLowerCase())) {
       throw new Error(`Refusing to declare duplicate provider id ${preset.id}; pool credentials must never be shared.`);
     }
-    seenIds.add(preset.id);
+    seenIds.add(preset.id.toLowerCase());
     const problem = baseUrlProblem(preset.baseUrl);
     if (problem) {
       throw new Error(`Refusing to declare ${preset.id}: ${problem}. The manifest is published with the plugin.`);

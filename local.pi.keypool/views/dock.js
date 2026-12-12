@@ -872,8 +872,8 @@ function openAddProviderDialog() {
       dialog.showMessage("error", "The provider id must start with a lower-case letter and use only lower-case letters, digits, dashes or underscores.");
       return;
     }
-    if (values.providerId === "providers" || values.providerId === "model-overrides") {
-      dialog.showMessage("error", "That provider id is reserved for a Key Pool configuration file.");
+    if (values.providerId === "providers" || values.providerId === "model-overrides" || values.providerId.startsWith("p_")) {
+      dialog.showMessage("error", "That provider id is reserved for configuration or Settings providers. Choose a different id.");
       return;
     }
     if (!values.name) {

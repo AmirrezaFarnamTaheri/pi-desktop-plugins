@@ -566,3 +566,32 @@ test("base URLs reject query strings and fragments before path appending", () =>
   assert.match(sync.baseUrlProblem("https://gateway.example/v1#models"), /query or fragment/i);
   assert.equal(sync.baseUrlProblem("https://gateway.example/v1"), null);
 });
+
+
+test("legacy collision alternatives stay stable and IDs are unique ignoring case", () => {
+  const custom = {
+    id: "p_settings1", origin: "custom", name: "Custom",
+    baseUrl: "https://custom.example/v1", models: [],
+  };
+  const app = sync.entryFromRow({ ...VERBOO, id: "Settings-1", base_url: "https://settings.example/v1" });
+  const first = sync.mergeCatalogue([], [app], { customs: [custom] });
+  const alternative = first.find(entry => entry.origin === "app").id;
+  assert.match(alternative, /^p_app_/);
+  assert.notEqual(alternative.toLowerCase(), custom.id);
+  const second = sync.mergeCatalogue([], [app], { knownIds: [alternative] });
+  assert.equal(second[0].id, alternative, "removing the legacy collision must not strand the app pool");
+  assert.throws(() => sync.providerDeclarations([custom, { ...app, id: "P_SETTINGS1" }]), /duplicate provider id/i);
+});
+
+test("two distinct Settings rows with the same derived ID receive distinct stable IDs", () => {
+  const a = sync.entryFromRow({ ...VERBOO, id: "a-b", base_url: "https://one.example/v1" });
+  const b = sync.entryFromRow({ ...VERBOO, id: "ab", base_url: "https://two.example/v1" });
+  const first = sync.mergeCatalogue([], [a, b]);
+  const reversed = sync.mergeCatalogue([], [b, a]);
+  assert.equal(first.length, 2);
+  assert.equal(new Set(first.map(entry => entry.id.toLowerCase())).size, 2);
+  for (const entry of first) {
+    assert.match(entry.id, /^p_app_/);
+    assert.equal(reversed.find(other => other.baseUrl === entry.baseUrl).id, entry.id);
+  }
+});
