@@ -794,14 +794,16 @@ function declareAtLoad() {
  */
 function syncProviders(options = {}) {
   const force = Boolean(options && options.force);
+  let retriedChange = false;
   if (manifestPublicationPending && !force) {
     try {
       const retried = manifestBuilder.writeManifestIfChanged(manifestDir());
       manifestPublicationPending = false;
+      retriedChange = Boolean(retried.changed);
       if (lastSync) {
         lastSync = {
           ...lastSync,
-          changed: Boolean(retried.changed || lastSync.changed),
+          changed: retriedChange,
           needsReload: Boolean(retried.changed || lastSync.needsReload),
           publicationPending: false,
           publicationError: null,
@@ -845,11 +847,11 @@ function syncProviders(options = {}) {
     // error — and keep it *in the stored result*, because `overview()` reads `sync`
     // from there: returning the error without storing it left a missing provider
     // table looking healthy on every panel card.
-    lastSync = { ...lastSync, changed: false, error, at: Date.now() };
+    lastSync = { ...lastSync, changed: retriedChange, error, at: Date.now() };
     return lastSync;
   }
   if (!force && lastSync && fingerprint === lastSyncFingerprint) {
-    lastSync = { ...lastSync, error: null, at: Date.now() };
+    lastSync = { ...lastSync, changed: retriedChange, error: null, at: Date.now() };
     return lastSync;
   }
   // What the running host holds is the manifest it read *before* this sync, so
@@ -1225,7 +1227,6 @@ function normalizeCustomProvider(source) {
 }
 
 /**
- * Read the stored list./**
  * Read the stored list.
  *
  * Any failure ends in an empty list with a reason, never in a throw: `overview()`
@@ -1396,7 +1397,7 @@ function addCustomProvider(payload) {
   };
 }
 
-/* --------------------------------------------------- provider configuration *//* --------------------------------------------------- provider configuration *//* --------------------------------------------------- provider configuration */
+/* --------------------------------------------------- provider configuration */
 
 /**
  * The operator's model selections, per provider id.
@@ -1585,7 +1586,6 @@ function commitCatalogueChange() {
 }
 
 /**
- * The `keypool.listModels` channel./**
  * The `keypool.listModels` channel.
  *
  * The host performs inference and this plugin has no API to enumerate a vendor's
@@ -1815,33 +1815,7 @@ function removeCustomProvider(payload) {
       throw new Error("Provider settings changed in another window. Refresh the panel and retry removal; nothing was deleted.");
     }
 
-    let report;
-    try {
-      report = requireStore().readReported(providerId);
-    } catch (error) {
-      throw new Error(
-        `Cannot safely remove ${preset.name}: its pool could not be read (${error.message || error}). The provider and pool files were retained; repair or recover the pool, then retry.`,
-      );
-    }
-    if (
-      report.source === "empty" ||
-      report.droppedSave ||
-      report.quarantineError ||
-      report.restoreError ||
-      !["absent", "file", "backup"].includes(report.source)
-    ) {
-      throw new Error(
-        `Cannot safely remove ${preset.name}: its pool is corrupt or only partially recovered. The provider, primary/backup files and quarantined data were retained; recover the pool before retrying.`,
-      );
-    }
-    const keys = report.value && Array.isArray(report.value.keys) ? report.value.keys.length : 0;
-    if (keys > 0) {
-      throw new Error(
-        `${preset.name} still holds ${keys} key(s). Remove every key from this card first; provider removal is allowed only after the pool is confirmed empty.`,
-      );
-    }
-
-    requireStore().remove(providerId);
+    requireStore().removeEmpty(providerId);
     writeProviderConfigTransactionUnlocked(nextRecords, selections, currentRecords.records, currentSelections);
     presets.setOverrides(selections);
     presets.setSynced(presets.syncedEntries(), { customs: readCustomProviders().entries });

@@ -175,7 +175,7 @@ test("the merged model list is bounded", () => {
     {
       id: "openai",
       baseUrl: "https://api.openai.com/v1",
-      models: Array.from({ length: 30 }, (_, index) => ({ id: `curated-${index}` })),
+      models: Array.from({ length: sync.MAX_MERGED_MODELS + 6 }, (_, index) => ({ id: `curated-${index}` })),
     },
   ];
   const synced = [{ id: "p_o", baseUrl: "https://api.openai.com/v1", models: [{ id: "app-only" }] }];

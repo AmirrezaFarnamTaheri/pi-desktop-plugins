@@ -649,3 +649,28 @@ test("provider removal refuses unreadable pools and retains the provider until d
   assert.equal(storedProviders().some((entry) => entry.id === id), false);
   assert.equal(fs.existsSync(file), false);
 });
+
+
+test("a recovered empty pool cannot be removed while quarantined credentials remain", async () => {
+  const id = "quarantined-gw";
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: id, name: "Quarantined gateway", baseUrl: "https://quarantined.example/v1",
+    apiStyle: "chat_completions", models: ["model"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const store = await plugin.__internals.initStore();
+  const file = store.file(id);
+  const empty = { version: 1, providerId: id, keys: [] };
+  store.write(id, empty);
+  store.write(id, empty);
+  fs.writeFileSync(file, '{"version":1,"keys":[');
+  const first = await plugin.onPanelInvoke("keypool.removeProvider", { providerId: id });
+  assert.equal(first.ok, false);
+  assert.equal(fs.readFileSync(file, "utf8"), '{"version":1,"keys":[');
+  assert.deepEqual(store.read(id), empty);
+  const retry = await plugin.onPanelInvoke("keypool.removeProvider", { providerId: id });
+  assert.equal(retry.ok, false);
+  assert.match(String(retry.error), /quarantined/i);
+  assert.ok(storedProviders().some(entry => entry.id === id));
+  assert.ok(card(id));
+});

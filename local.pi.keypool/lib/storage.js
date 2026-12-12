@@ -107,7 +107,7 @@ const CONFIG_FILE_IDS = new Set(["providers", "model-overrides"]);
 
 function poolFile(dir, providerId) {
   const id = safeId(providerId);
-  if (!id || CONFIG_FILE_IDS.has(id)) throw new Error(`Invalid pool provider id: ${providerId}`);
+  if (!id || CONFIG_FILE_IDS.has(id.toLowerCase())) throw new Error(`Invalid pool provider id: ${providerId}`);
   return path.join(dir, `${id}.json`);
 }
 
@@ -587,6 +587,44 @@ function createStore(dir, options) {
     return report;
   }
 
+  function removeFiles(providerId) {
+    const file = poolFile(dir, providerId);
+    // Remove the backup first so a crash cannot resurrect a deleted pool.
+    for (const target of [backupPathFor(file), file]) {
+      try { fs.unlinkSync(target); }
+      catch (error) { if (!error || error.code !== "ENOENT") throw error; }
+    }
+  }
+
+  // Destructive operations must not use the recovery reader: a missing primary
+  // after quarantine is not proof that the original pool contained no keys.
+  function inspectForRemoval(providerId) {
+    const file = poolFile(dir, providerId);
+    const prefix = (path.basename(file) + CORRUPT_SUFFIX).toLowerCase();
+    if (fs.readdirSync(dir).some(name => name.toLowerCase().startsWith(prefix))) {
+      throw new Error("Cannot safely remove this provider: quarantined pool data remains. Recover or archive it before retrying; no files were deleted.");
+    }
+    const inspect = target => {
+      try {
+        const raw = readTextFile(target);
+        if (raw === null) return null;
+        const value = JSON.parse(raw);
+        if (!validPool(providerId)(value)) throw new Error("invalid pool document");
+        return value;
+      } catch (error) {
+        throw new Error(`Cannot safely remove this provider: its pool could not be read (${error.message || error}). Repair or recover it before retrying; no files were deleted.`);
+      }
+    };
+    const primary = inspect(file);
+    const backup = inspect(backupPathFor(file));
+    // A valid empty primary is authoritative after intentional key removal.
+    // Without a primary, the backup may be the only copy of live credentials.
+    const current = primary || backup;
+    if (current && current.keys.length) {
+      throw new Error(`This provider still holds ${current.keys.length} key(s). Remove every key first; the provider and pool files were retained.`);
+    }
+  }
+
   return {
     dir,
     file: (providerId) => poolFile(dir, providerId),
@@ -599,17 +637,12 @@ function createStore(dir, options) {
       return access(providerId, () => writeJsonAtomic(poolFile(dir, providerId), value, { validate: validPool(providerId) }));
     },
     remove(providerId) {
+      return access(providerId, () => removeFiles(providerId));
+    },
+    removeEmpty(providerId) {
       return access(providerId, () => {
-        const file = poolFile(dir, providerId);
-        // Remove the backup first so a crash after removing the primary cannot
-        // resurrect the deleted pool on the next read.
-        for (const target of [backupPathFor(file), file]) {
-          try { fs.unlinkSync(target); }
-          catch (error) { if (!error || error.code !== "ENOENT") throw error; }
-        }
-        if (fs.existsSync(file) || fs.existsSync(backupPathFor(file))) {
-          throw new Error(`Could not fully remove the ${providerId} pool files; the provider record must be retained for retry.`);
-        }
+        inspectForRemoval(providerId);
+        removeFiles(providerId);
       });
     },
     listFiles() {
@@ -617,7 +650,7 @@ function createStore(dir, options) {
         return [...new Set(fs.readdirSync(dir)
           .filter(name => /\.json(?:\.bak)?$/.test(name))
           .map(name => name.replace(/\.json(?:\.bak)?$/, ""))
-          .filter(id => safeId(id) && !CONFIG_FILE_IDS.has(id)))].sort();
+          .filter(id => safeId(id) && !CONFIG_FILE_IDS.has(id.toLowerCase())))].sort();
       } catch {
         return [];
       }
