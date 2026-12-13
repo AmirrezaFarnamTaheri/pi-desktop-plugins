@@ -631,6 +631,7 @@ function appProviderDbPath() {
 let lastSync = null;
 /** Fingerprint of the provider table the current catalogue was built from. */
 let lastSyncFingerprint = null;
+let lastConfigFingerprint = null;
 
 /**
  * The provider list the currently running host knows about, as JSON.
@@ -828,115 +829,67 @@ function setProviderCatalogue(entries, customs) {
   return presets.setSynced(entries, { customs, knownIds });
 }
 
+function withConfigLocks(fn) {
+  return store ? store.withLocks([CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], fn) : fn();
+}
+
 function syncProviders(options = {}) {
-  const force = Boolean(options && options.force);
-  let retriedChange = false;
-  let retryError = lastSync?.publicationError || null;
-  if (manifestPublicationPending && !force) {
-    try {
-      const retried = manifestBuilder.writeManifestIfChanged(manifestDir());
-      manifestPublicationPending = false;
-      retriedChange = Boolean(retried.changed);
-      retryError = null;
-      if (lastSync) {
-        lastSync = {
-          ...lastSync,
-          changed: retriedChange,
-          needsReload: Boolean(retried.changed || lastSync.needsReload),
-          publicationPending: false,
-          publicationError: null,
-          at: Date.now(),
-        };
-      }
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
-      retryError = message;
-      log("warn", `manifest publication remains pending: ${message}`);
-    }
+  const result = withConfigLocks(() => syncProvidersLocked(options));
+  // Migration takes its own pool locks. Do not acquire those while holding the
+  // configuration locks (removal uses the same global lock order).
+  if (result.rebuilt && store && !result.error && !result.publicationPending && !result.customsDropped.length) {
+    result.adopted = adoptReplacedPools();
   }
-  // Tests and offline runs opt out: sync reads the real provider table.
-  if (process.env.PI_KEYPOOL_DISABLE_SYNC === "1") {
-    lastSync = {
-      at: Date.now(),
-      synced: 0,
-      providers: presets.PRESETS.length,
-      changed: retriedChange,
-      adopted: 0,
-      skipped: [],
-      error: "sync disabled",
-      // No rebuild happens in this mode, so nothing can be dropped: the catalogue
-      // keeps the custom providers it was last given.
-      customs: presets.customEntries().length,
-      customsDropped: [],
-      fingerprint: lastSyncFingerprint,
-      modelsMerged: 0,
-      ...registrationCounters(),
-      needsReload: !manifestPublicationPending && Boolean(lastSync && lastSync.needsReload),
-      publicationPending: manifestPublicationPending,
-      publicationError: retryError,
-    };
+  return result;
+}
+
+// The same two locks protect writes, the input snapshot, and manifest publication.
+// Settings itself has a separate owner; on read failure retain the last rows.
+function syncProvidersLocked(options = {}) {
+  const disabled = process.env.PI_KEYPOOL_DISABLE_SYNC === "1";
+  const { rows, error } = disabled
+    ? { rows: [], error: "sync disabled" }
+    : syncLib.readAppProviders(appProviderDbPath());
+  const fingerprint = error ? lastSyncFingerprint : syncLib.providerFingerprint(rows, error);
+  const customs = readCustomProviders();
+  const selections = readModelOverrides();
+  const configFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections]]);
+  const force = Boolean(options.force);
+  if (!force && !manifestPublicationPending && lastSync &&
+      fingerprint === lastSyncFingerprint && configFingerprint === lastConfigFingerprint) {
+    lastSync = { ...lastSync, changed: false, rebuilt: false, error: error || null, at: Date.now() };
     return lastSync;
   }
 
-  const { rows, error } = syncLib.readAppProviders(appProviderDbPath());
-  const fingerprint = syncLib.providerFingerprint(rows, error);
-  if (error && lastSync) {
-    // A failed read is not a provider-list change: rebuilding from an empty table
-    // would rewrite the manifest with the curated-only set and flip every card every
-    // time the database is locked or missing. Keep the catalogue and report the
-    // error — and keep it *in the stored result*, because `overview()` reads `sync`
-    // from there: returning the error without storing it left a missing provider
-    // table looking healthy on every panel card.
-    lastSync = { ...lastSync, changed: retriedChange, error, at: Date.now() };
-    return lastSync;
-  }
-  if (!force && lastSync && fingerprint === lastSyncFingerprint) {
-    lastSync = { ...lastSync, changed: retriedChange, error: null, at: Date.now() };
-    return lastSync;
-  }
-  // What the running host holds is the manifest it read *before* this sync, so
-  // that is captured before the write; only the load-time pass ever sees it.
   if (hostDeclarations === null) {
     hostDeclarations = declarationText(manifestBuilder.readManifestProviders(manifestDir()) || []);
   }
-
-  // Reuse the rows already in hand rather than reading the table twice.
-  connectedPools = error ? null : syncLib.connectedPoolIds(rows);
-  connectedPoolsAt = Date.now();
-  const entries = rows.map(syncLib.entryFromRow).filter(Boolean);
-  // Keep the curated starter set alongside the app's providers: the host does
-  // not delete provider rows a plugin stops declaring, so trimming the manifest
-  // would leave orphan "key pool" entries in Settings. The panel and dock show
-  // your configured providers first and collapse the starters instead.
-  // The operator's own providers are the third input to the merge, read here on
-  // every rebuild — from the same place the app's rows come from. Anything not in
-  // this merge is gone again on the next poll, because `setSynced` replaces the
-  // whole list.
-  const customs = readCustomProviders();
-  // The operator's model selections are read here, on every rebuild, exactly like
-  // the stored custom providers: `setSynced` replaces the whole catalogue, so a
-  // selection that is not part of the merge is gone two seconds after the panel
-  // showed it, and one that is not in this pass never reaches the next manifest.
-  presets.setOverrides(readModelOverrides());
+  if (!error) {
+    connectedPools = syncLib.connectedPoolIds(rows);
+    connectedPoolsAt = Date.now();
+  }
+  const entries = error ? presets.syncedEntries() : rows.map(syncLib.entryFromRow).filter(Boolean);
+  presets.setOverrides(selections);
   setProviderCatalogue(entries, customs.entries);
-  // A custom provider whose endpoint PI-Desktop now configures itself gets no card
-  // of its own: the merge keeps one per endpoint and the app's row is the live
-  // truth. That is not silent — the pool under the custom id is unreachable while
-  // that row exists, and an operator who cannot see the card cannot guess why.
-  for (const custom of customs.entries) {
-    if (!presets.hasPreset(custom.id)) {
-      log(
-        "warn",
-        `${custom.id}: ${custom.baseUrl} is now configured in PI-Desktop, so this pool has no card of its own ` +
-          "while that provider exists; add the keys to that card",
-      );
+
+  // An edit cannot succeed if the freshly read Settings catalogue hides it.
+  if (options.expectedCustom) {
+    const expected = options.expectedCustom;
+    const actual = presets.getPreset(expected.id);
+    if (!actual || actual.origin !== "custom" ||
+        actual.baseUrl !== expected.baseUrl || actual.apiStyle !== expected.apiStyle) {
+      const conflict = new Error("The current Settings catalogue already represents that endpoint; the provider edit was rejected.");
+      conflict.code = "CATALOGUE_CONFLICT";
+      throw conflict;
     }
   }
-  // A curated pool the app's own provider replaced is no longer served, so any keys
-  // already under that id would be stranded. Rescue them before anything reads the
-  // catalogue (the panel, the dock and the credential hook all come after this).
-  const adopted = adoptReplacedPools();
+
+  for (const custom of customs.entries) {
+    if (!presets.hasPreset(custom.id)) {
+      log("warn", `${custom.id}: ${custom.baseUrl} is now configured in PI-Desktop; its separate custom pool is not represented in the catalogue.`);
+    }
+  }
+
   let written = { changed: false, providers: null };
   let publicationError = null;
   try {
@@ -948,28 +901,21 @@ function syncProviders(options = {}) {
     log("warn", `could not rewrite the manifest: ${publicationError}`);
   }
   lastSyncFingerprint = fingerprint;
+  lastConfigFingerprint = configFingerprint;
   const declarations = written.providers || presets.manifestProviders();
   lastSync = {
     at: Date.now(),
     synced: entries.length,
     providers: presets.PRESETS.length,
     changed: Boolean(written.changed),
-    // Keys rescued from a curated pool that one of the app's providers replaced.
-    adopted,
-    // This plugin's own provider rows are not interesting to skip-report.
-    skipped: syncLib.skippedRows(rows.filter((row) => !row || !row.owner_plugin_id)),
+    rebuilt: true,
+    adopted: 0,
+    skipped: error ? (lastSync?.skipped || []) : syncLib.skippedRows(rows.filter(row => !row || !row.owner_plugin_id)),
     error: error || null,
-    // What this catalogue was built from, so the next pass can skip the work.
     fingerprint,
-    // Model ids the app's rows added to a card that already existed: the live case
-    // is six curated NVIDIA models plus three bound in Settings, on one card.
     modelsMerged: syncLib.countAppOnlyModels(presets.CURATED, entries),
     ...registrationCounters(),
-    // The running host cannot be handed a new list, so a change here is only
-    // visible to its Settings list after a reload.
     needsReload: !manifestPublicationPending && declarationText(declarations) !== hostDeclarations,
-    // Providers the operator added in the panel: how many are pooled, and which
-    // stored entries could not be used (reported, never thrown).
     customs: customs.entries.length,
     customsDropped: customs.dropped,
     publicationPending: manifestPublicationPending,
@@ -1362,10 +1308,6 @@ function writeCustomProvidersUnlocked(records, { skipBackup = false } = {}) {
   return storage.writeJsonAtomic(customProvidersFile(), records, { validate: customProvidersValid, skipBackup });
 }
 
-function writeCustomProviders(records) {
-  return requireStore().withLock(CUSTOM_PROVIDERS_LOCK, () => writeCustomProvidersUnlocked(records));
-}
-
 /**
  * The `keypool.addProvider` channel./**
  * The `keypool.addProvider` channel.
@@ -1565,10 +1507,10 @@ function writeModelOverrides(selections) {
   return requireStore().withLock(MODEL_OVERRIDES_LOCK, () => writeModelOverridesUnlocked(selections));
 }
 
-function writeProviderConfigTransactionUnlocked(records, selections, previousRecords, previousSelections) {
+function writeProviderConfigTransactionUnlocked(records, selections, previousRecords, previousSelections, options = {}) {
   try {
-    writeCustomProvidersUnlocked(records);
-    writeModelOverridesUnlocked(selections);
+    writeCustomProvidersUnlocked(records, options);
+    writeModelOverridesUnlocked(selections, options);
   } catch (cause) {
     const rollbackErrors = [];
     try { writeCustomProvidersUnlocked(previousRecords, { skipBackup: true }); }
@@ -1583,21 +1525,6 @@ function writeProviderConfigTransactionUnlocked(records, selections, previousRec
   }
 }
 
-function writeProviderConfigTransaction(records, selections, previousRecords, previousSelections) {
-  return requireStore().withLocks([CUSTOM_PROVIDERS_LOCK, MODEL_OVERRIDES_LOCK], () => {
-    const currentRecords = readCustomProviders();
-    const currentSelections = readModelOverridesForWrite();
-    if (
-      currentRecords.dropped.length > 0 ||
-      JSON.stringify(currentRecords.records) !== JSON.stringify(previousRecords) ||
-      JSON.stringify([...currentSelections]) !== JSON.stringify([...previousSelections])
-    ) {
-      throw new Error("Provider settings changed in another window. Refresh and retry; the newer settings were preserved.");
-    }
-    return writeProviderConfigTransactionUnlocked(records, selections, currentRecords.records, currentSelections);
-  });
-}
-
 /**
  * Persist → rebuild → declare, for every channel that changes the catalogue.
  *
@@ -1605,45 +1532,33 @@ function writeProviderConfigTransaction(records, selections, previousRecords, pr
  * `sync` is what the panel reports. Both happen here, in this order, so a reply
  * that says `ok` cannot describe a card or a declaration that did not change.
  */
+function requirePublished(result) {
+  if (result.publicationPending) {
+    throw new Error(
+      `The provider configuration was saved, but manifest publication failed: ${result.publicationError}. The saved change will be retried automatically on the next sync; do not reload until publication succeeds.`,
+    );
+  }
+  return result;
+}
+
+function markPublicationPending(error) {
+  manifestPublicationPending = true;
+  const message = error instanceof Error ? error.message : String(error);
+  lastSync = {
+    ...lastSync, needsReload: false, publicationPending: true,
+    publicationError: message, at: Date.now(),
+  };
+  return lastSync;
+}
+
 function commitCatalogueChange() {
-  presets.setOverrides(readModelOverrides());
-  let result = null;
+  let result;
   try {
     result = syncProviders({ force: true });
   } catch (error) {
-    log("warn", `sync after a provider change failed: ${error && error.message}`);
+    result = markPublicationPending(error);
   }
-  if (!result || result.error) {
-    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
-    presets.setOverrides(readModelOverrides());
-  } else {
-    presets.applyOverrides();
-  }
-
-  let written;
-  try {
-    written = manifestBuilder.writeManifestIfChanged(manifestDir());
-    manifestPublicationPending = false;
-  } catch (error) {
-    manifestPublicationPending = true;
-    const message = error instanceof Error ? error.message : String(error);
-    if (lastSync) lastSync = { ...lastSync, needsReload: false, publicationPending: true, publicationError: message, at: Date.now() };
-    throw new Error(
-      `The provider configuration was saved, but manifest publication failed: ${message}. The saved change will be retried automatically on the next sync; do not reload until publication succeeds.`,
-    );
-  }
-
-  if (lastSync) {
-    lastSync = {
-      ...lastSync,
-      changed: Boolean(written.changed || lastSync.changed),
-      needsReload: declarationText(presets.manifestProviders()) !== hostDeclarations,
-      publicationPending: false,
-      publicationError: null,
-      at: Date.now(),
-    };
-  }
-  return written;
+  return requirePublished(result);
 }
 
 /**
@@ -1780,61 +1695,73 @@ function updateCustomProvider(payload) {
   const preset = presets.getPreset(providerId);
   if (preset.origin !== "custom") throw new Error(notOursToEdit(preset, "update"));
 
-  const existing = readCustomProviders();
-  const record = existing.records.find((entry) => entry.id === providerId);
-  if (!record) {
-    throw new Error(`${describeId(providerId)} is not in ${CUSTOM_PROVIDERS_FILE}, so there is nothing to edit. Add it again from the panel.`);
-  }
   const asked = payload || {};
-  const has = (key) => asked[key] !== undefined;
-  if (!has("name") && !has("baseUrl") && !has("apiStyle") && !has("models")) {
+  const has = key => asked[key] !== undefined;
+  if (!["name", "baseUrl", "apiStyle", "models"].some(has)) {
     throw new Error("Nothing to change: send a name, a base URL, an API style or a model list.");
   }
 
-  const patch = { ...record };
-  if (has("name")) patch.name = asked.name;
-  if (has("baseUrl")) patch.baseUrl = asked.baseUrl;
-  if (has("apiStyle")) patch.apiStyle = asked.apiStyle;
-  if (has("models")) {
-    const selection = modelsLib.parseSelection(asked.models);
-    if (selection.problem) throw new Error(`That model list cannot be saved: ${selection.problem}.`);
-    patch.models = selection.ids;
-  }
+  return withConfigLocks(() => {
+    const existing = readCustomProviders();
+    if (existing.dropped.length) throw new Error("Cannot edit a provider while its configuration needs repair.");
+    const record = existing.records.find(entry => entry.id === providerId);
+    if (!record) throw new Error("This provider was removed in another window. Refresh the catalogue.");
 
-  // The same validator `addProvider` uses, so the two cannot drift apart.
-  const normalized = normalizeCustomProvider(patch);
-  if (normalized.problem) throw new Error(`That provider cannot be saved: ${normalized.problem}.`);
+    const patch = { ...record };
+    for (const key of ["name", "baseUrl", "apiStyle"]) {
+      if (has(key)) patch[key] = asked[key];
+    }
+    if (has("models")) {
+      const selection = modelsLib.parseSelection(asked.models);
+      if (selection.problem) throw new Error(`That model list cannot be saved: ${selection.problem}.`);
+      patch.models = selection.ids;
+    }
+    const normalized = normalizeCustomProvider(patch);
+    if (normalized.problem) throw new Error(`That provider cannot be saved: ${normalized.problem}.`);
 
-  // One endpoint gets one card, and the app's row wins: re-pointing a custom
-  // provider onto an endpoint another card already covers would delete this one
-  // from the panel without a word.
-  const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
-  const clash = presets.PRESETS.find(
-    (candidate) => candidate.id !== providerId && syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint,
-  );
-  if (clash) {
-    throw new Error(
-      `${clash.name} already covers ${normalized.record.baseUrl}, and two declarations on one endpoint show up as ` +
-        "two identical providers in Settings.",
+    const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
+    const clash = [...presets.PRESETS, ...existing.entries].find(
+      candidate => candidate.id !== providerId && syncLib.normalizeBaseUrl(candidate.baseUrl) === endpoint,
     );
-  }
+    if (clash) throw new Error(`${clash.name} already covers ${normalized.record.baseUrl}.`);
 
-  if (existing.dropped.length > 0) {
-    throw new Error(`Cannot edit this provider while ${CUSTOM_PROVIDERS_FILE} contains invalid records. Repair the file first; no settings were changed.`);
-  }
-  const nextRecords = existing.records.map((entry) => (entry.id === providerId ? normalized.record : entry));
-  if (has("models")) {
+    const nextRecords = existing.records.map(entry => entry.id === providerId ? normalized.record : entry);
     const previousSelections = readModelOverridesForWrite();
     const selections = new Map(previousSelections);
-    selections.set(providerId, normalized.record.models);
-    writeProviderConfigTransaction(nextRecords, selections, existing.records, previousSelections);
-  } else {
-    writeCustomProviders(nextRecords);
-  }
-  commitCatalogueChange();
+    if (has("models")) {
+      selections.set(providerId, normalized.record.models);
+      writeProviderConfigTransactionUnlocked(nextRecords, selections, existing.records, previousSelections);
+    } else {
+      writeCustomProvidersUnlocked(nextRecords);
+    }
 
-  log("info", `updated custom provider ${providerId} (${normalized.record.baseUrl}, ${normalized.record.apiStyle})`);
-  return { providerId, needsReload: true };
+    let result;
+    try {
+      result = syncProvidersLocked({ force: true, expectedCustom: normalized.record });
+    } catch (error) {
+      if (error.code !== "CATALOGUE_CONFLICT") return requirePublished(markPublicationPending(error));
+      // The same locks are still held, so no newer writer can be overwritten.
+      // Never rotate a rejected endpoint into the recovery backup.
+      if (has("models")) {
+        writeProviderConfigTransactionUnlocked(existing.records, previousSelections, nextRecords, selections, { skipBackup: true });
+      } else {
+        writeCustomProvidersUnlocked(existing.records, { skipBackup: true });
+      }
+      try {
+        const restored = syncProvidersLocked({ force: true });
+        if (restored.publicationPending) {
+          throw new Error(restored.publicationError);
+        }
+      } catch (cause) {
+        markPublicationPending(cause);
+        throw new Error(`${error.message} Previous settings were restored; manifest publication remains pending: ${cause.message || cause}.`);
+      }
+      throw error;
+    }
+    requirePublished(result);
+    log("info", `updated custom provider ${providerId} (${normalized.record.baseUrl}, ${normalized.record.apiStyle})`);
+    return { providerId, needsReload: true };
+  });
 }
 
 /**
@@ -1878,8 +1805,6 @@ function removeCustomProvider(payload) {
 
     requireStore().removeEmpty(providerId);
     writeProviderConfigTransactionUnlocked(nextRecords, selections, currentRecords.records, currentSelections);
-    presets.setOverrides(selections);
-    setProviderCatalogue(presets.syncedEntries(), readCustomProviders().entries);
   });
 
   commitCatalogueChange();

@@ -757,3 +757,100 @@ test("disabled Settings sync reports pending publication and its successful retr
     plugin.__internals.syncProviders({ force: true });
   }
 });
+
+
+test("an endpoint edit losing a race with Settings restores the previous provider and selection", async () => {
+  const id = "late-edit";
+  const endpoint = "https://late-edit.example/v1";
+  const claimed = "https://late-claim.example/v1";
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: id, name: "Late edit", baseUrl: endpoint,
+    apiStyle: "chat_completions", models: ["old-model"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const selected = await plugin.onPanelInvoke("keypool.setModels", { providerId: id, models: ["old-model"] });
+  assert.equal(selected.ok, true, selected.error);
+  const originalRows = appRows;
+  appRows = [...appRows, appRow("late-claim", claimed, "2026-02-12 11:00:00")];
+  try {
+    const reply = await plugin.onPanelInvoke("keypool.updateProvider", {
+      providerId: id, baseUrl: claimed, models: ["rejected-model"],
+    });
+    assert.equal(reply.ok, false);
+    assert.match(String(reply.error), /endpoint|catalogue/i);
+    assert.equal(storedProviders().find(entry => entry.id === id).baseUrl, endpoint);
+    assert.deepEqual(storedOverrides().providers[id], ["old-model"]);
+    assert.equal(card(id).baseUrl, endpoint);
+    assert.equal(readManifest().contributes.providers.find(entry => entry.id === id).baseUrl, endpoint);
+    assert.notEqual(JSON.parse(fs.readFileSync(storage.backupPathFor(PROVIDERS_FILE), "utf8")).find(entry => entry.id === id)?.baseUrl, claimed);
+  } finally {
+    appRows = originalRows;
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("name edits patch the latest provider records under the configuration locks", async () => {
+  const id = "metadata-edit";
+  const other = "metadata-other";
+  for (const providerId of [id, other]) {
+    const added = await plugin.onPanelInvoke("keypool.addProvider", {
+      providerId, name: providerId, baseUrl: "https://" + providerId + ".example/v1",
+      apiStyle: "chat_completions", models: ["m"],
+    });
+    assert.equal(added.ok, true, added.error);
+  }
+  const store = await plugin.__internals.initStore();
+  const oldLock = store.withLocks;
+  let changed = false;
+  store.withLocks = (ids, fn) => {
+    if (!changed && ids.includes("providers")) {
+      changed = true;
+      fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(storedProviders().filter(entry => entry.id !== other)));
+    }
+    return oldLock(ids, fn);
+  };
+  try {
+    const reply = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: id, name: "Renamed" });
+    assert.equal(reply.ok, true, reply.error);
+    assert.equal(changed, true);
+    assert.equal(storedProviders().find(entry => entry.id === id).name, "Renamed");
+    assert.equal(storedProviders().some(entry => entry.id === other), false);
+  } finally {
+    store.withLocks = oldLock;
+  }
+});
+
+test("local configuration changes rebuild the manifest even when Settings has not changed", async () => {
+  const id = "metadata-edit";
+  const before = storedProviders();
+  fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(before.map(entry => entry.id === id ? { ...entry, name: "Other window" } : entry)));
+  try {
+    const result = plugin.__internals.syncProviders();
+    assert.equal(result.changed, true);
+    assert.equal(card(id).name, "Other window");
+    assert.equal(readManifest().contributes.providers.find(entry => entry.id === id).name, "Other window");
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(before));
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("sync reads a provider and model selection snapshot under both configuration locks", async () => {
+  const store = await plugin.__internals.initStore();
+  const originalRead = storage.readJsonReported;
+  let reads = 0;
+  storage.readJsonReported = (file, ...args) => {
+    if (file === PROVIDERS_FILE || file === OVERRIDES_FILE) {
+      assert.ok(fs.existsSync(PROVIDERS_FILE + ".lock"), "provider lock held");
+      assert.ok(fs.existsSync(OVERRIDES_FILE + ".lock"), "model override lock held");
+      reads += 1;
+    }
+    return originalRead(file, ...args);
+  };
+  try {
+    plugin.__internals.syncProviders({ force: true });
+    assert.ok(reads >= 2);
+  } finally {
+    storage.readJsonReported = originalRead;
+  }
+});
