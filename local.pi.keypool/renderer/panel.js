@@ -1330,14 +1330,18 @@ function render() {
   el("dataDirLine").textContent = overview.dataDir
     ? `Key files: ${overview.dataDir}`
     : "Key files: (data directory unavailable)";
-  // One extra line only while the running app is behind the merged list.
+  renderSyncLine(overview);
+  if (!overview.probeSupported) {
+    setStatus("error", "This PI-Desktop build does not expose net.fetch, so keys cannot be probed.");
+  }
+}
+
+// Publication status is independent of the focused key input and its card.
+function renderSyncLine(overview) {
   el("syncLine").textContent =
     overview.sync && overview.sync.needsReload && !overview.sync.publicationPending
       ? `${RELOAD_NOTICE} · ${describeSync(overview.sync)}`
       : describeSync(overview.sync);
-  if (!overview.probeSupported) {
-    setStatus("error", "This PI-Desktop build does not expose net.fetch, so keys cannot be probed.");
-  }
 }
 
 /** Keep countdown badges honest between polls without rebuilding the DOM. */
@@ -1403,9 +1407,14 @@ async function refresh(force) {
     state.status = "ready";
     const next = fingerprint(overview);
     if (force || next !== state.hash) {
-      state.hash = next;
-      if (force || !hasFocusInsideProviders()) render();
-      else el("providers").dataset.stale = "1";
+      if (force || !hasFocusInsideProviders()) {
+        render();
+        state.hash = next;
+        delete el("providers").dataset.stale;
+      } else {
+        el("providers").dataset.stale = "1";
+        renderSyncLine(overview);
+      }
     }
     if (overview.probeSupported) setStatus("info", "");
   } catch (error) {

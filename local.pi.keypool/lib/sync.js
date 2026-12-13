@@ -283,14 +283,6 @@ function mergeCatalogue(curated, synced, options) {
     curatedByUrl.set(key, entry);
   }
 
-  const syncedByUrl = new Map();
-  for (const entry of Array.isArray(synced) ? synced : []) {
-    if (!entry || !entry.id) continue;
-    const key = normalizeBaseUrl(entry.baseUrl);
-    if (!key || syncedByUrl.has(key)) continue;
-    syncedByUrl.set(key, entry);
-  }
-
   // Custom pool IDs own credential files. Reserve them before assigning any
   // Settings IDs so an ID collision can never make two cards share credentials.
   const customByUrl = new Map();
@@ -308,6 +300,21 @@ function mergeCatalogue(curated, synced, options) {
   const owners = options?.owners || [];
   const assigned = new Map(owners.map(record => [record.identity, record.id]));
   const owned = new Map(owners.map(record => [record.id.toLowerCase(), record.identity]));
+  function hasDurableOwner(entry) {
+    const identity = settingsIdentity(entry);
+    const id = assigned.get(identity)?.toLowerCase();
+    return Boolean(id && !usedIds.has(id) && owned.get(id) === identity);
+  }
+  const syncedByUrl = new Map();
+  for (const entry of Array.isArray(synced) ? synced : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (!key) continue;
+    const previous = syncedByUrl.get(key);
+    if (!previous || (!hasDurableOwner(previous) && hasDurableOwner(entry))) {
+      syncedByUrl.set(key, entry);
+    }
+  }
   const curatedIds = new Set([...curatedByUrl.values()].map(entry => entry.id.toLowerCase()));
   const preferredCounts = new Map();
   for (const entry of syncedByUrl.values()) {

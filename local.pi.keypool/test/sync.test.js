@@ -619,3 +619,17 @@ test("endpoint identity folds only the scheme and hostname, preserving curated o
   assert.notEqual(sync.endpointIdentity({ ...row, apiStyle: "responses" }), sync.endpointIdentity(curated));
   assert.notEqual(sync.normalizeBaseUrl("https://openrouter.ai/API/v1"), sync.normalizeBaseUrl(curated.baseUrl));
 });
+
+test("duplicate Settings endpoints retain their established credential owner regardless of row order", () => {
+  const established = { ...sync.entryFromRow(VERBOO), origin: "app" };
+  const other = { ...established, id: "p_duplicate", appProviderId: "duplicate" };
+  const owners = [{ id: established.id, identity: sync.settingsIdentity(established) }];
+  for (const entries of [[other, established], [established, other]]) {
+    const merged = sync.mergeCatalogue([], entries, { owners });
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].appProviderId, established.appProviderId);
+    assert.equal(merged[0].id, established.id);
+  }
+  const unowned = sync.mergeCatalogue([], [other, established]);
+  assert.equal(unowned[0].appProviderId, other.appProviderId);
+});

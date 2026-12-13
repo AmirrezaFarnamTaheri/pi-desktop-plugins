@@ -861,3 +861,26 @@ test("an API-style edit sends its opening destination and no unchanged fields in
     });
   }
 });
+
+test("deferred panel refresh updates publication status immediately and renders after focus leaves", async () => {
+  let overview = { ...overviewFixture([customFixture()]), sync: {
+    at: Date.now(), synced: 1, providers: 1, needsReload: true,
+  } };
+  const { page, api } = await openPage(PANEL, { overview: () => overview });
+  const card = page.selectors(".card")[0];
+  card.querySelector(".add-key-open").click();
+  const input = card.querySelector(".secrets-input");
+  input.value = "unsaved-fixture";
+  input.focus();
+  overview = { ...overviewFixture([customFixture({ name: "Updated gateway" })]), sync: {
+    at: Date.now(), synced: 1, providers: 1,
+    publicationPending: true, publicationError: "fixture write failed", needsReload: false,
+  } };
+  await api.refresh(false);
+  assert.match(page.element("syncLine").textContent, /publication failed.*fixture write failed/i);
+  assert.equal(page.selectors(".card")[0], card, "typing must not trigger a card rebuild");
+  assert.equal(input.value, "unsaved-fixture");
+  page.element("addProviderBtn").focus();
+  await api.refresh(false);
+  assert.equal(page.selectors(".card")[0].querySelector(".provider-name").textContent, "Updated gateway");
+});
