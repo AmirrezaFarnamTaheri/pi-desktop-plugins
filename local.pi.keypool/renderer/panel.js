@@ -297,7 +297,7 @@ function providerFormProblem(values) {
   if (!PROVIDER_ID_PATTERN.test(values.providerId)) {
     return "The provider id must start with a lower-case letter and use only lower-case letters, digits, dashes or underscores — e.g. my-gateway.";
   }
-  if (values.providerId === "providers" || values.providerId === "model-overrides" || values.providerId.startsWith("p_")) {
+  if (["providers", "model-overrides", "settings-pool-owners"].includes(values.providerId) || values.providerId.startsWith("p_")) {
     return "That provider id is reserved for configuration or Settings providers. Choose a different id.";
   }
   if (!values.name) return "Give the provider a name: it is what the model picker shows.";

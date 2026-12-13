@@ -889,3 +889,40 @@ test("Settings ownership survives a suffixed collision and protects unidentified
     plugin.__internals.syncProviders({ force: true });
   }
 });
+
+
+test("damaged custom-provider configuration cannot turn an orphan into a Settings credential", async () => {
+  const row = appRow("unidentified-legacy", "https://unidentified-settings.example/v1", "2026-02-12 13:00:00");
+  const entry = syncLib.entryFromRow(row);
+  const before = fs.readFileSync(PROVIDERS_FILE);
+  const backup = storage.backupPathFor(PROVIDERS_FILE);
+  const oldBackup = fs.existsSync(backup) ? fs.readFileSync(backup) : null;
+  const oldNames = new Set(fs.readdirSync(dataDir));
+  const unknownFile = path.join(dataDir, entry.id + ".json");
+  const unknown = { version: 1, providerId: entry.id, keys: [{ id: "k1", secret: "fixture-unknown-legacy-owner" }] };
+  const originalRows = appRows;
+  fs.rmSync(backup, { force: true });
+  fs.writeFileSync(PROVIDERS_FILE, "{broken");
+  fs.writeFileSync(unknownFile, JSON.stringify(unknown));
+  appRows = [...appRows, row];
+  try {
+    plugin.__internals.syncProviders({ force: true });
+    const assigned = presets.PRESETS.find(item => item.appProviderId === row.id);
+    assert.ok(assigned);
+    assert.notEqual(assigned.id.toLowerCase(), entry.id.toLowerCase());
+    assert.equal(card(entry.id), null);
+    assert.throws(() => plugin.__internals.assignKey(assigned.id), /no keys/i);
+    assert.deepEqual(JSON.parse(fs.readFileSync(unknownFile, "utf8")), unknown);
+    assert.ok(plugin.__internals.overview().sync.unassignedPoolIds.includes(entry.id.toLowerCase()));
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, before);
+    if (oldBackup) fs.writeFileSync(backup, oldBackup);
+    else fs.rmSync(backup, { force: true });
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!oldNames.has(name) && name.startsWith("providers.json.corrupt-")) fs.unlinkSync(path.join(dataDir, name));
+    }
+    fs.rmSync(unknownFile, { force: true });
+    appRows = originalRows;
+    plugin.__internals.syncProviders({ force: true });
+  }
+});

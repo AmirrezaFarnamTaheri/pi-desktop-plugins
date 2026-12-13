@@ -251,7 +251,10 @@ function assertLiveProvider(providerId) {
     error.code = "PROVIDER_OWNER_CHANGED";
     throw error;
   };
+  const owners = readSettingsOwners();
+  const owner = owners.find(item => item.id.toLowerCase() === providerId.toLowerCase());
   if (preset.origin === "custom") {
+    if (owner) fail("This pool ID conflicts with a durable Settings owner. Recover the configuration before using its keys.");
     if (!record || existing.dropped.length || record.baseUrl !== preset.baseUrl || record.apiStyle !== preset.apiStyle) {
       fail("The custom provider was removed, changed or needs recovery. Refresh the catalogue before using its keys.");
     }
@@ -259,8 +262,6 @@ function assertLiveProvider(providerId) {
     if (record || existing.dropped.some(item => String(item.id).toLowerCase() === providerId.toLowerCase())) {
       fail("This credential pool belongs to a custom provider. Refresh the catalogue before using its keys.");
     }
-    const owners = readSettingsOwners();
-    const owner = owners.find(item => item.id.toLowerCase() === providerId.toLowerCase());
     if (preset.origin === "app") {
       const identity = syncLib.settingsIdentity(preset);
       const assigned = owners.filter(item => item.identity === identity).at(-1);
@@ -859,7 +860,7 @@ function validSettingsOwners(document) {
   if (!document || document.version !== 1 || !Array.isArray(document.entries)) return false;
   const ids = new Set();
   for (const owner of document.entries) {
-    if (!owner || typeof owner.id !== "string" || !storage.safeId(owner.id) ||
+    if (!owner || typeof owner.id !== "string" || storage.safeId(owner.id) !== owner.id ||
         RESERVED_PROVIDER_IDS.has(owner.id.toLowerCase()) || ids.has(owner.id.toLowerCase()) ||
         typeof owner.identity !== "string") return false;
     try {
@@ -881,7 +882,7 @@ function readSettingsOwners() {
   try {
     if (storage.hasQuarantine(file)) throw new Error("quarantined ownership data remains");
     if (fs.statSync(file).size > storage.MAX_FILE_BYTES) throw new Error("ownership history is too large");
-    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file)));
     if (!validSettingsOwners(value)) throw new Error("invalid ownership history");
     return value.entries;
   } catch (error) {
@@ -1026,7 +1027,7 @@ function syncProvidersLocked(options = {}) {
     log("warn", `could not rewrite the manifest: ${publicationError}`);
   }
   lastSyncFingerprint = fingerprint;
-  lastConfigFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections], catalogue.owners]);
+  lastConfigFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections], store ? catalogue.owners : owners]);
   const declarations = written.providers || presets.manifestProviders();
   lastSync = {
     at: Date.now(),
@@ -1135,7 +1136,9 @@ function adoptReplacedPools() {
           assertLiveProvider(preset.id);
           if (storage.hasQuarantine(requireStore().file(staleId))) return;
           const orphan = readPool(staleId);
+          if (storage.hasQuarantine(requireStore().file(staleId))) return;
           const target = readPool(preset.id);
+          if (storage.hasQuarantine(requireStore().file(preset.id))) return;
           let moved = 0;
           let changed = false;
           const transferred = new Set();
