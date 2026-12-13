@@ -930,23 +930,39 @@ test("damaged custom-provider configuration cannot turn an orphan into a Setting
   }
 });
 
+// These tests run after the shared gateway has been removed by the removal
+// suite. Give each regression its own real provider and credential.
+async function createRegressionProvider(id) {
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: id, name: id, baseUrl: `https://${id}.example/v1`,
+    apiStyle: "chat_completions", models: ["fixture-model"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const key = await plugin.onPanelInvoke("keypool.addKey", {
+    providerId: id, secret: `fixture-secret-${id}`,
+  });
+  assert.equal(key.ok, true, key.error);
+}
+
 test("a missing provider primary restored from backup blocks custom credentials until acknowledged", async () => {
+  const id = "missing-primary-fixture";
+  await createRegressionProvider(id);
   const primary = fs.readFileSync(PROVIDERS_FILE);
   const backup = storage.backupPathFor(PROVIDERS_FILE);
   const oldBackup = fs.existsSync(backup) ? fs.readFileSync(backup) : null;
   const marker = PROVIDERS_FILE + ".recovery-pending";
-  const oldRecords = JSON.parse(primary).map(record => record.id === "gw"
+  const oldRecords = JSON.parse(primary).map(record => record.id === id
     ? { ...record, baseUrl: "https://previous-gateway.example/v1" } : record);
   try {
     fs.writeFileSync(backup, JSON.stringify(oldRecords));
     fs.unlinkSync(PROVIDERS_FILE);
     plugin.__internals.syncProviders({ force: true });
     assert.equal(fs.existsSync(marker), true);
-    assert.equal(storedProviders().find(record => record.id === "gw").baseUrl, "https://previous-gateway.example/v1");
+    assert.equal(storedProviders().find(record => record.id === id).baseUrl, "https://previous-gateway.example/v1");
     plugin.__internals.syncProviders({ force: true });
-    assert.throws(() => plugin.__internals.assignKey("gw"), /recovery/i);
+    assert.throws(() => plugin.__internals.assignKey(id), /recovery/i);
     lastRequest = null;
-    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: "gw" });
+    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: id });
     assert.equal(reply.ok, false);
     assert.equal(reply.error.code, "provider_recovery");
     assert.equal(lastRequest, null, "no key reached the restored destination");
@@ -957,15 +973,17 @@ test("a missing provider primary restored from backup blocks custom credentials 
     fs.rmSync(marker, { force: true });
     plugin.__internals.syncProviders({ force: true });
   }
-  assert.ok(plugin.__internals.assignKey("gw").key);
+  assert.ok(plugin.__internals.assignKey(id).key);
 });
 
 test("model discovery distinguishes a refused ownership read from an empty pool", async () => {
+  const id = "refused-read-fixture";
+  await createRegressionProvider(id);
   const primary = fs.readFileSync(PROVIDERS_FILE);
   try {
-    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(JSON.parse(primary).filter(record => record.id !== "gw")));
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(JSON.parse(primary).filter(record => record.id !== id)));
     lastRequest = null;
-    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: "gw" });
+    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: id });
     assert.equal(reply.ok, false);
     assert.equal(reply.error.code, "provider_recovery");
     assert.equal(lastRequest, null);
@@ -976,25 +994,27 @@ test("model discovery distinguishes a refused ownership read from an empty pool"
 });
 
 test("destination changes reject stale or missing confirmation while name-only edits preserve the latest endpoint", async () => {
-  const record = storedProviders().find(entry => entry.id === "gw");
+  const id = "destination-confirm-fixture";
+  await createRegressionProvider(id);
+  const record = storedProviders().find(entry => entry.id === id);
   const before = fs.readFileSync(PROVIDERS_FILE);
   const oldDestination = { baseUrl: record.baseUrl, apiStyle: record.apiStyle };
   const next = "https://new-destination.example/v1";
   try {
     const first = await plugin.onPanelInvoke("keypool.updateProvider", {
-      providerId: "gw", baseUrl: next, expectedDestination: oldDestination,
+      providerId: id, baseUrl: next, expectedDestination: oldDestination,
     });
     assert.equal(first.ok, true, first.error);
     const stale = await plugin.onPanelInvoke("keypool.updateProvider", {
-      providerId: "gw", apiStyle: "chat_completions", expectedDestination: oldDestination,
+      providerId: id, apiStyle: "responses", expectedDestination: oldDestination,
     });
     assert.equal(stale.ok, false);
     assert.match(String(stale.error), /refresh/i);
-    const missing = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: "gw", baseUrl: oldDestination.baseUrl });
+    const missing = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: id, baseUrl: oldDestination.baseUrl });
     assert.equal(missing.ok, false);
-    const rename = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: "gw", name: "Renamed safely" });
+    const rename = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: id, name: "Renamed safely" });
     assert.equal(rename.ok, true, rename.error);
-    assert.equal(storedProviders().find(entry => entry.id === "gw").baseUrl, next);
+    assert.equal(storedProviders().find(entry => entry.id === id).baseUrl, next);
   } finally {
     fs.writeFileSync(PROVIDERS_FILE, before);
     plugin.__internals.syncProviders({ force: true });
