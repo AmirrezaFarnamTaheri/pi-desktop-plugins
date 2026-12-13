@@ -404,6 +404,7 @@ test("updateProvider edits a provider this plugin added", async () => {
     name: "Gateway two",
     baseUrl: "https://gw2.example/v1",
     apiStyle: "responses",
+    expectedDestination: { baseUrl: "https://gw.example/v1", apiStyle: "chat_completions" },
     models: ["up-a"],
   });
   assert.equal(reply.ok, true, reply.error);
@@ -464,6 +465,7 @@ test("combined provider and model edits roll back together when the override wri
       name: "Gateway partial edit",
       baseUrl: "https://gw-partial.example/v1",
       apiStyle: "responses",
+      expectedDestination: { baseUrl: "https://gw2.example/v1", apiStyle: "responses" },
       models: ["partial-model"],
     });
   } finally {
@@ -775,6 +777,7 @@ test("an endpoint edit losing a race with Settings restores the previous provide
   try {
     const reply = await plugin.onPanelInvoke("keypool.updateProvider", {
       providerId: id, baseUrl: claimed, models: ["rejected-model"],
+      expectedDestination: { baseUrl: endpoint, apiStyle: "chat_completions" },
     });
     assert.equal(reply.ok, false);
     assert.match(String(reply.error), /endpoint|catalogue/i);
@@ -923,6 +926,126 @@ test("damaged custom-provider configuration cannot turn an orphan into a Setting
     }
     fs.rmSync(unknownFile, { force: true });
     appRows = originalRows;
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("a missing provider primary restored from backup blocks custom credentials until acknowledged", async () => {
+  const primary = fs.readFileSync(PROVIDERS_FILE);
+  const backup = storage.backupPathFor(PROVIDERS_FILE);
+  const oldBackup = fs.existsSync(backup) ? fs.readFileSync(backup) : null;
+  const marker = PROVIDERS_FILE + ".recovery-pending";
+  const oldRecords = JSON.parse(primary).map(record => record.id === "gw"
+    ? { ...record, baseUrl: "https://previous-gateway.example/v1" } : record);
+  try {
+    fs.writeFileSync(backup, JSON.stringify(oldRecords));
+    fs.unlinkSync(PROVIDERS_FILE);
+    plugin.__internals.syncProviders({ force: true });
+    assert.equal(fs.existsSync(marker), true);
+    assert.equal(storedProviders().find(record => record.id === "gw").baseUrl, "https://previous-gateway.example/v1");
+    plugin.__internals.syncProviders({ force: true });
+    assert.throws(() => plugin.__internals.assignKey("gw"), /recovery/i);
+    lastRequest = null;
+    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: "gw" });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, "provider_recovery");
+    assert.equal(lastRequest, null, "no key reached the restored destination");
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, primary);
+    if (oldBackup) fs.writeFileSync(backup, oldBackup);
+    else fs.rmSync(backup, { force: true });
+    fs.rmSync(marker, { force: true });
+    plugin.__internals.syncProviders({ force: true });
+  }
+  assert.ok(plugin.__internals.assignKey("gw").key);
+});
+
+test("model discovery distinguishes a refused ownership read from an empty pool", async () => {
+  const primary = fs.readFileSync(PROVIDERS_FILE);
+  try {
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(JSON.parse(primary).filter(record => record.id !== "gw")));
+    lastRequest = null;
+    const reply = await plugin.onPanelInvoke("keypool.listModels", { providerId: "gw" });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, "provider_recovery");
+    assert.equal(lastRequest, null);
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, primary);
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("destination changes reject stale or missing confirmation while name-only edits preserve the latest endpoint", async () => {
+  const record = storedProviders().find(entry => entry.id === "gw");
+  const before = fs.readFileSync(PROVIDERS_FILE);
+  const oldDestination = { baseUrl: record.baseUrl, apiStyle: record.apiStyle };
+  const next = "https://new-destination.example/v1";
+  try {
+    const first = await plugin.onPanelInvoke("keypool.updateProvider", {
+      providerId: "gw", baseUrl: next, expectedDestination: oldDestination,
+    });
+    assert.equal(first.ok, true, first.error);
+    const stale = await plugin.onPanelInvoke("keypool.updateProvider", {
+      providerId: "gw", apiStyle: "chat_completions", expectedDestination: oldDestination,
+    });
+    assert.equal(stale.ok, false);
+    assert.match(String(stale.error), /refresh/i);
+    const missing = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: "gw", baseUrl: oldDestination.baseUrl });
+    assert.equal(missing.ok, false);
+    const rename = await plugin.onPanelInvoke("keypool.updateProvider", { providerId: "gw", name: "Renamed safely" });
+    assert.equal(rename.ok, true, rename.error);
+    assert.equal(storedProviders().find(entry => entry.id === "gw").baseUrl, next);
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, before);
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("a full verified migration retries on an unchanged catalogue after capacity becomes available", () => {
+  const ledger = path.join(dataDir, "settings-pool-owners.json");
+  const before = fs.readFileSync(ledger);
+  const oldRows = appRows;
+  const row = appRow("migration-retry", "https://migration-retry.example/v1", "2026-02-12 14:00:00");
+  const identity = syncLib.settingsIdentity(syncLib.entryFromRow(row));
+  const source = "p_migrationold";
+  const target = "p_migrationretry";
+  const sourceFile = path.join(dataDir, source + ".json");
+  const targetFile = path.join(dataDir, target + ".json");
+  const keys = Array.from({ length: 50 }, (_, i) => ({
+    id: "k" + (i + 1), secret: "fixture-target-key-" + i, enabled: true, createdAt: 100 + i,
+  }));
+  const orphan = { id: "k1", secret: "fixture-migration-source", enabled: true, createdAt: 1 };
+  const targetDoc = { version: 1, providerId: target, keys };
+  const realNow = Date.now;
+  let now = realNow();
+  try {
+    fs.writeFileSync(ledger, JSON.stringify({ version: 1, entries: [
+      ...JSON.parse(before).entries, { id: source, identity }, { id: target, identity },
+    ] }));
+    fs.writeFileSync(sourceFile, JSON.stringify({ version: 1, providerId: source, keys: [orphan] }));
+    fs.writeFileSync(targetFile, JSON.stringify(targetDoc));
+    appRows = [...oldRows, row];
+    Date.now = () => now;
+    const first = plugin.__internals.syncProviders({ force: true });
+    assert.equal(first.adopted, 0);
+    assert.equal(fs.existsSync(sourceFile), true);
+    fs.writeFileSync(targetFile, JSON.stringify({ ...targetDoc, keys: keys.slice(1) }));
+    assert.equal(plugin.__internals.syncProviders().adopted, 0, "polls do not retry immediately");
+    assert.equal(fs.existsSync(sourceFile), true);
+    now += 60_000;
+    const retry = plugin.__internals.syncProviders();
+    assert.equal(retry.rebuilt, false);
+    assert.equal(retry.adopted, 1);
+    assert.equal(fs.existsSync(sourceFile), false);
+    assert.ok(JSON.parse(fs.readFileSync(targetFile, "utf8")).keys.some(key => key.secret === orphan.secret));
+  } finally {
+    Date.now = realNow;
+    appRows = oldRows;
+    fs.writeFileSync(ledger, before);
+    for (const file of [sourceFile, targetFile]) {
+      fs.rmSync(file, { force: true });
+      fs.rmSync(file + ".bak", { force: true });
+    }
     plugin.__internals.syncProviders({ force: true });
   }
 });

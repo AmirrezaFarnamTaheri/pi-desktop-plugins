@@ -609,3 +609,13 @@ test("a suffixed Settings ID survives removal of the legacy collision, while unk
   assert.notEqual(sync.mergeCatalogue([], [other], { owners, reservedIds: [app.id, alternative] })[0].id, occupied);
   assert.notEqual(sync.mergeCatalogue([], [app], { reservedIds: [app.id] })[0].id, app.id);
 });
+
+test("endpoint identity folds only the scheme and hostname, preserving curated ownership", () => {
+  const curated = { id: "openrouter", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "chat_completions", models: [] };
+  const row = { ...curated, id: "p_settings", appProviderId: "settings", origin: "app", baseUrl: "HTTPS://OPENROUTER.AI/api/v1/" };
+  assert.equal(sync.endpointIdentity(row), sync.endpointIdentity(curated));
+  assert.equal(sync.mergeCatalogue([curated], [row])[0].id, "openrouter");
+  assert.notEqual(sync.endpointIdentity({ ...row, baseUrl: "https://openrouter.ai/API/v1" }), sync.endpointIdentity(curated));
+  assert.notEqual(sync.endpointIdentity({ ...row, apiStyle: "responses" }), sync.endpointIdentity(curated));
+  assert.notEqual(sync.normalizeBaseUrl("https://openrouter.ai/API/v1"), sync.normalizeBaseUrl(curated.baseUrl));
+});

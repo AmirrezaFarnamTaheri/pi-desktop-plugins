@@ -462,6 +462,8 @@ test("an add that loses a race to a newly configured Settings endpoint rolls bac
     assert.equal(reply.ok, false, "the Settings provider wins the endpoint race");
     assert.doesNotMatch(String(reply.error), /manifest publication/i);
     assert.equal(stored().some((entry) => entry.id === id), false, "no hidden provider record remains");
+    assert.equal(JSON.parse(fs.readFileSync(PROVIDERS_FILE + ".bak", "utf8")).some(entry => entry.id === id), false,
+      "a rejected record must not be resurrected from the backup");
     assert.equal(presets.hasPreset(id), false, "the rejected provider is not in the live catalogue");
   } finally {
     syncLib.readAppProviders = originalRead;

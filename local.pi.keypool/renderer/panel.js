@@ -675,9 +675,21 @@ function openEditDialog(provider) {
       dialog.showMessage("error", "Enter a valid base URL.");
       return;
     }
-    const moved = values.baseUrl !== provider.baseUrl;
-    const question = moved
-      ? `Point ${current} at ${values.baseUrl}? Every key in this pool will be sent there from now on.`
+    const patch = { providerId: values.providerId };
+    if (values.name !== (provider.name || "")) patch.name = values.name;
+    if (values.baseUrl !== (provider.baseUrl || "")) patch.baseUrl = values.baseUrl;
+    if (values.apiStyle !== provider.apiStyle) patch.apiStyle = values.apiStyle;
+    if (values.models !== undefined) patch.models = values.models;
+    const destinationChanged = patch.baseUrl !== undefined || patch.apiStyle !== undefined;
+    if (destinationChanged) {
+      patch.expectedDestination = { baseUrl: provider.baseUrl, apiStyle: provider.apiStyle };
+    }
+    if (Object.keys(patch).length === 1) {
+      closeDialog(dialog.backdrop);
+      return;
+    }
+    const question = destinationChanged
+      ? `Point ${current} at ${values.baseUrl} using ${values.apiStyle}? Every key in this pool will be sent there from now on.`
       : `Save the changes to ${current}?`;
     if (!window.confirm(question)) return;
 
@@ -686,7 +698,7 @@ function openEditDialog(provider) {
     dialog.showMessage("", "");
     void (async () => {
       try {
-        await call("keypool.updateProvider", values);
+        await call("keypool.updateProvider", patch);
         closeDialog(dialog.backdrop);
         notify(`${values.name} updated.`);
         await refresh(true);
@@ -1356,6 +1368,7 @@ function fingerprint(overview) {
       baseUrl: provider.baseUrl,
       apiStyle: provider.apiStyle,
       origin: provider.origin,
+      connected: provider.connected,
       models: modelIds(provider.models),
       error: provider.error,
       strategy: provider.pool ? provider.pool.strategy : null,

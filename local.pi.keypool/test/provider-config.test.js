@@ -486,7 +486,7 @@ test("Edit sends keypool.updateProvider with the typed name, endpoint and style,
     providerId: CUSTOM_ID,
     name: "Gateway, renamed",
     baseUrl: "https://gateway2.example/v1",
-    apiStyle: "chat_completions",
+    expectedDestination: { baseUrl: "https://gateway.example/v1", apiStyle: "chat_completions" },
   });
   await settle(() => /reload/i.test(statusText(page)));
   assert.match(statusText(page), /reload/i, "the operator is told a reload is what shows the change");
@@ -734,6 +734,8 @@ test("provider configuration fingerprints include models and endpoint fields", a
     const changedEndpoint = api.fingerprint(overviewFixture([customFixture({ baseUrl: "https://new.example/v1" })]));
     assert.notEqual(first, changedModels, "model changes invalidate the render fingerprint");
     assert.notEqual(first, changedEndpoint, "endpoint changes invalidate the render fingerprint");
+    const changedConnection = api.fingerprint(overviewFixture([customFixture({ connected: false })]));
+    assert.notEqual(first, changedConnection, "connection changes invalidate the render fingerprint");
   }
 });
 
@@ -833,7 +835,29 @@ test("name-only edits do not submit an older model selection in either surface",
     dialog.querySelector(".edit-save").click();
     await settle(() => page.callsTo("keypool.updateProvider").length > 0);
     const payload = payloadOf(page.callsTo("keypool.updateProvider")[0]);
-    assert.equal(payload.name, "New name");
-    assert.equal(Object.hasOwn(payload, "models"), false);
+    assert.deepEqual(payload, { providerId: CUSTOM_ID, name: "New name" });
+  }
+});
+
+test("an API-style edit sends its opening destination and no unchanged fields in either surface", async () => {
+  for (const config of [PANEL, DOCK]) {
+    const { page } = await openPage(config, {
+      overview: overviewFixture([customFixture()]),
+      answers: { "keypool.updateProvider": () => ({ ok: true, data: { providerId: CUSTOM_ID, needsReload: true } }) },
+    });
+    page.selectors(config === PANEL ? ".card" : ".provider")[0].querySelector(".provider-edit").click();
+    await flush();
+    const dialog = page.selectors(".edit-dialog")[0];
+    dialog.querySelector(".edit-style").value = "responses";
+    let question = "";
+    page.sandbox.confirm = text => { question = text; return true; };
+    dialog.querySelector(".edit-save").click();
+    await settle(() => page.callsTo("keypool.updateProvider").length > 0);
+    assert.match(question, /every key/i);
+    assert.deepEqual(payloadOf(page.callsTo("keypool.updateProvider")[0]), {
+      providerId: CUSTOM_ID,
+      apiStyle: "responses",
+      expectedDestination: { baseUrl: "https://gateway.example/v1", apiStyle: "chat_completions" },
+    });
   }
 });

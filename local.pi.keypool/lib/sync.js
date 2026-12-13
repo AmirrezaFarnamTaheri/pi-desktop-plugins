@@ -55,12 +55,12 @@ function baseUrlProblem(url) {
   return null;
 }
 
-/** Compare endpoints ignoring a trailing slash and case, which vendors vary on. */
+/** Schemes and hosts are case-insensitive; paths are not. */
 function normalizeBaseUrl(url) {
   return String(url ?? "")
     .trim()
     .replace(/\/+$/, "")
-    .toLowerCase();
+    .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+/i, authority => authority.toLowerCase());
 }
 
 /**
@@ -250,7 +250,7 @@ function mergeModels(primary, secondary) {
 // Match the original Settings row and its credential destination, not its
 // display name, sanitized ID, model selection or a coincidentally named file.
 function endpointIdentity(entry) {
-  return JSON.stringify([String(entry.baseUrl || "").trim().replace(/\/+$/, ""), String(entry.apiStyle || "chat_completions")]);
+  return JSON.stringify([normalizeBaseUrl(entry.baseUrl), String(entry.apiStyle || "chat_completions")]);
 }
 
 function settingsIdentity(entry) {

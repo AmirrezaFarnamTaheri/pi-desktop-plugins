@@ -374,7 +374,18 @@ function quarantineFile(file, date) {
  * A structural problem (an absurdly large file) still throws: that is not a
  * corruption to route around, it is a file this plugin must not load.
  */
-function readJsonReported(file, validate = () => true) {
+// Configuration recovery is not consent to reuse the older destination.
+function hasPendingRecovery(file) {
+  try {
+    fs.lstatSync(file + ".recovery-pending");
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function readJsonReported(file, validate = () => true, { requireRecoveryAcknowledgement = false } = {}) {
   let raw = null;
   let reason = null;
   try { raw = readTextFile(file); }
@@ -416,6 +427,11 @@ function readJsonReported(file, validate = () => true) {
       /* the backup is corrupt too */
     }
     if (valid) {
+      if (requireRecoveryAcknowledgement && !reason && raw === null) {
+        // Publish the marker before restoring the primary. A crash or failed
+        // marker write must not turn stale configuration into authorization.
+        writeJsonAtomic(file + ".recovery-pending", { reason: "primary file was missing; verify the restored destination" }, { skipBackup: true });
+      }
       let restoreError = null;
       // Do not save over a primary that failed quarantine: writeJsonAtomic would
       // back up the corrupt bytes over the good backup. The restore itself is an
@@ -686,6 +702,7 @@ module.exports = {
   renameWithRetry,
   backupPathFor,
   hasQuarantine,
+  hasPendingRecovery,
   quarantinePathFor,
   poolFile,
   safeId,

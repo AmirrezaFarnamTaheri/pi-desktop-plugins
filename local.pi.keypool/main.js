@@ -663,6 +663,8 @@ let lastSync = null;
 /** Fingerprint of the provider table the current catalogue was built from. */
 let lastSyncFingerprint = null;
 let lastConfigFingerprint = null;
+let migrationPending = false;
+let migrationRetryAt = 0;
 
 /**
  * The provider list the currently running host knows about, as JSON.
@@ -884,7 +886,12 @@ function readSettingsOwners() {
     if (fs.statSync(file).size > storage.MAX_FILE_BYTES) throw new Error("ownership history is too large");
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file)));
     if (!validSettingsOwners(value)) throw new Error("invalid ownership history");
-    return value.entries;
+    // Older ledgers stored the hostname with its original casing. Canonicalize
+    // without changing the row ID, path, API style or allocated credential ID.
+    return value.entries.map(owner => {
+      const [appProviderId, baseUrl, apiStyle] = JSON.parse(owner.identity);
+      return { ...owner, identity: syncLib.settingsIdentity({ appProviderId, baseUrl, apiStyle }) };
+    });
   } catch (error) {
     if (error.code === "ENOENT" && !fs.existsSync(storage.backupPathFor(file)) && !storage.hasQuarantine(file)) return [];
     throw new Error("Settings pool ownership needs recovery; credentials were not reassigned. " + error.message);
@@ -962,7 +969,10 @@ function syncProviders(options = {}) {
   const result = withConfigLocks(() => syncProvidersLocked(options));
   // Migration takes its own pool locks. Do not acquire those while holding the
   // configuration locks (removal uses the same global lock order).
-  if (result.rebuilt && store && !result.error && !result.publicationPending && !result.customsDropped.length) {
+  result.adopted = 0;
+  if (store && !result.error && !result.publicationPending && !result.customsDropped.length &&
+      (result.rebuilt || (migrationPending && Date.now() >= migrationRetryAt))) {
+    migrationRetryAt = Date.now() + SYNC_INTERVAL_PANEL_MS;
     result.adopted = adoptReplacedPools();
   }
   return result;
@@ -1118,9 +1128,12 @@ function stopSyncTimer() {
  */
 function adoptReplacedPools() {
   let adopted = 0;
+  // Leave a retry scheduled if even the ownership-history read fails.
+  migrationPending = true;
   // Never infer a source owner from its filename. Migrate only historical
   // IDs durably assigned to the same original Settings row and destination.
   const history = requireStore().withLock(CUSTOM_PROVIDERS_LOCK, readSettingsOwners);
+  migrationPending = false;
   for (const preset of presets.PRESETS) {
     if (preset.origin !== "app") continue;
     const identity = syncLib.settingsIdentity(preset);
@@ -1134,11 +1147,11 @@ function adoptReplacedPools() {
           const live = readSettingsOwners();
           if (!live.some(owner => owner.id === staleId && owner.identity === identity)) return;
           assertLiveProvider(preset.id);
-          if (storage.hasQuarantine(requireStore().file(staleId))) return;
+          if (storage.hasQuarantine(requireStore().file(staleId))) { migrationPending = true; return; }
           const orphan = readPool(staleId);
-          if (storage.hasQuarantine(requireStore().file(staleId))) return;
+          if (storage.hasQuarantine(requireStore().file(staleId))) { migrationPending = true; return; }
           const target = readPool(preset.id);
-          if (storage.hasQuarantine(requireStore().file(preset.id))) return;
+          if (storage.hasQuarantine(requireStore().file(preset.id))) { migrationPending = true; return; }
           let moved = 0;
           let changed = false;
           const transferred = new Set();
@@ -1185,8 +1198,9 @@ function adoptReplacedPools() {
               else delete target.migrationReceipts;
               writePool(target);
             }
-          } else if (transferred.size) {
-            writePool(orphan);
+          } else {
+            migrationPending = true;
+            if (transferred.size) writePool(orphan);
           }
           if (moved > 0 || transferred.size > 0) {
             log("warn", `adopted ${moved} key(s) from the replaced ${staleId} pool into ${preset.id}` +
@@ -1194,6 +1208,7 @@ function adoptReplacedPools() {
           }
         });
       } catch (cause) {
+        migrationPending = true;
         log("warn", `could not migrate ${staleId} into ${preset.id}: ${cause && cause.message}`);
       }
     }
@@ -1344,7 +1359,7 @@ function readCustomProviders() {
   const file = customProvidersFile();
   let report;
   try {
-    report = storage.readJsonReported(file);
+    report = storage.readJsonReported(file, undefined, { requireRecoveryAcknowledgement: true });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     log("warn", `${CUSTOM_PROVIDERS_FILE} could not be read: ${reason}`);
@@ -1356,6 +1371,12 @@ function readCustomProviders() {
 
   const parsed = report.value;
   const dropped = [];
+  if (storage.hasPendingRecovery(file)) {
+    dropped.push({
+      id: CUSTOM_PROVIDERS_FILE,
+      reason: "provider configuration was restored from backup; verify every active destination, then archive providers.json.recovery-pending before using custom keys",
+    });
+  }
   if (storage.hasQuarantine(file) || report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
     dropped.push({
       id: CUSTOM_PROVIDERS_FILE,
@@ -1486,7 +1507,7 @@ function addCustomProvider(payload) {
         if (pending && JSON.stringify(pending) !== JSON.stringify(record)) {
           throw new Error("The provider was changed in another window; the newer record was retained.");
         }
-        writeCustomProvidersUnlocked(current.records.filter((candidate) => candidate.id !== entry.id));
+        writeCustomProvidersUnlocked(current.records.filter((candidate) => candidate.id !== entry.id), { skipBackup: true });
       });
     } catch (rollbackError) {
       throw new Error(
@@ -1710,6 +1731,13 @@ async function listModelsReply(payload) {
     selected = pool.selectKey(readAuthorizedPool(preset.id), Date.now()).key;
   } catch (error) {
     log("warn", `could not read the ${preset.id} pool: ${error && error.message}`);
+    const recovery = error?.code === "PROVIDER_OWNER_CHANGED";
+    return { ok: false, error: {
+      code: recovery ? "provider_recovery" : "pool_read_failed",
+      message: recovery
+        ? "Provider ownership or configuration needs recovery. Refresh the catalogue and verify the destination before using its keys."
+        : "The credential pool could not be read. Check its storage and recovery status before retrying.",
+    } };
   }
   if (!selected) {
     return {
@@ -1833,6 +1861,13 @@ function updateCustomProvider(payload) {
     }
     const normalized = normalizeCustomProvider(patch);
     if (normalized.problem) throw new Error(`That provider cannot be saved: ${normalized.problem}.`);
+
+    if (has("baseUrl") || has("apiStyle")) {
+      const expected = asked.expectedDestination;
+      if (!expected || expected.baseUrl !== record.baseUrl || expected.apiStyle !== record.apiStyle) {
+        throw new Error("The provider destination must be confirmed against its current settings. Refresh and reopen the edit dialog.");
+      }
+    }
 
     const endpoint = syncLib.normalizeBaseUrl(normalized.record.baseUrl);
     const clash = [...presets.PRESETS, ...existing.entries].find(
