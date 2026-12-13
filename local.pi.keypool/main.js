@@ -197,12 +197,12 @@ function writePool(providerPool) {
  * a few kilobytes and the hook that reads them sits on the request path, where a
  * background write queue would only add moving parts.
  */
-function mutatePool(providerId, mutator) {
+function mutatePool(providerId, mutator, shouldWrite = () => true) {
   return requireStore().withLock(providerId, () => {
     if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
     const providerPool = readPool(providerId);
     const result = mutator(providerPool);
-    writePool(providerPool);
+    if (shouldWrite()) writePool(providerPool);
     return result;
   });
 }
@@ -237,8 +237,31 @@ function credentialFor(preset, key, providerPool) {
  *   3. a committed call reuses the key it started on, or refuses;
  *   4. otherwise the pool's own strategy chooses, so every fresh request rotates.
  */
+function withProviderLocks(providerId, fn) {
+  const preset = presets.getPreset(providerId);
+  const ids = preset?.origin === "custom" ? [providerId, CUSTOM_PROVIDERS_LOCK] : [providerId];
+  return requireStore().withLocks(ids, fn);
+}
+
+function assertLiveProvider(providerId) {
+  const preset = presets.getPreset(providerId);
+  if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+  if (preset.origin === "custom") {
+    const existing = readCustomProviders();
+    const record = existing.records.find(entry => entry.id === providerId);
+    if (!record || existing.dropped.length ||
+        record.baseUrl !== preset.baseUrl || record.apiStyle !== preset.apiStyle) {
+      throw new Error("The custom provider was removed, changed or needs recovery. Refresh the catalogue before using its keys.");
+    }
+  }
+  return preset;
+}
+
 function assignKey(providerId, options = {}) {
-  return requireStore().withLock(providerId, () => assignKeyLocked(providerId, options));
+  return withProviderLocks(providerId, () => {
+    assertLiveProvider(providerId);
+    return assignKeyLocked(providerId, options);
+  });
 }
 
 function assignKeyLocked(providerId, options) {
@@ -465,7 +488,7 @@ async function probeOne(providerId, keyId) {
       }
       applied = true;
       return current;
-    });
+    }, () => applied);
 
     if (discarded) {
       probeDiscards[discarded] += 1;
@@ -808,11 +831,13 @@ function setProviderCatalogue(entries, customs) {
 function syncProviders(options = {}) {
   const force = Boolean(options && options.force);
   let retriedChange = false;
+  let retryError = lastSync?.publicationError || null;
   if (manifestPublicationPending && !force) {
     try {
       const retried = manifestBuilder.writeManifestIfChanged(manifestDir());
       manifestPublicationPending = false;
       retriedChange = Boolean(retried.changed);
+      retryError = null;
       if (lastSync) {
         lastSync = {
           ...lastSync,
@@ -826,6 +851,7 @@ function syncProviders(options = {}) {
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+      retryError = message;
       log("warn", `manifest publication remains pending: ${message}`);
     }
   }
@@ -835,7 +861,7 @@ function syncProviders(options = {}) {
       at: Date.now(),
       synced: 0,
       providers: presets.PRESETS.length,
-      changed: false,
+      changed: retriedChange,
       adopted: 0,
       skipped: [],
       error: "sync disabled",
@@ -846,7 +872,9 @@ function syncProviders(options = {}) {
       fingerprint: lastSyncFingerprint,
       modelsMerged: 0,
       ...registrationCounters(),
-      needsReload: Boolean(lastSync && lastSync.needsReload),
+      needsReload: !manifestPublicationPending && Boolean(lastSync && lastSync.needsReload),
+      publicationPending: manifestPublicationPending,
+      publicationError: retryError,
     };
     return lastSync;
   }
@@ -939,7 +967,7 @@ function syncProviders(options = {}) {
     ...registrationCounters(),
     // The running host cannot be handed a new list, so a change here is only
     // visible to its Settings list after a reload.
-    needsReload: declarationText(declarations) !== hostDeclarations,
+    needsReload: !manifestPublicationPending && declarationText(declarations) !== hostDeclarations,
     // Providers the operator added in the panel: how many are pooled, and which
     // stored entries could not be used (reported, never thrown).
     customs: customs.entries.length,
@@ -1272,7 +1300,7 @@ function readCustomProviders() {
 
   const parsed = report.value;
   const dropped = [];
-  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+  if (storage.hasQuarantine(file) || report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
     dropped.push({
       id: CUSTOM_PROVIDERS_FILE,
       reason: "the provider file is corrupt or only partially recovered; repair it before changing provider records",
@@ -1330,8 +1358,8 @@ function customProvidersValid(value) {
     );
 }
 
-function writeCustomProvidersUnlocked(records) {
-  return storage.writeJsonAtomic(customProvidersFile(), records, { validate: customProvidersValid });
+function writeCustomProvidersUnlocked(records, { skipBackup = false } = {}) {
+  return storage.writeJsonAtomic(customProvidersFile(), records, { validate: customProvidersValid, skipBackup });
 }
 
 function writeCustomProviders(records) {
@@ -1488,8 +1516,9 @@ function readModelOverrides() {
 }
 
 function readModelOverridesForWrite() {
-  const report = storage.readJsonReported(modelOverridesFile());
-  if (report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
+  const file = modelOverridesFile();
+  const report = storage.readJsonReported(file);
+  if (storage.hasQuarantine(file) || report.source === "empty" || report.droppedSave || report.quarantineError || report.restoreError) {
     throw new Error(`Cannot safely change provider settings: ${MODEL_OVERRIDES_FILE} is corrupt or only partially recovered. Preserve and repair it before retrying.`);
   }
   if (report.source === "absent" || report.value === null) return new Map();
@@ -1528,8 +1557,8 @@ function modelOverridesValid(value) {
   );
 }
 
-function writeModelOverridesUnlocked(selections) {
-  return storage.writeJsonAtomic(modelOverridesFile(), modelOverridesDocument(selections), { validate: modelOverridesValid });
+function writeModelOverridesUnlocked(selections, { skipBackup = false } = {}) {
+  return storage.writeJsonAtomic(modelOverridesFile(), modelOverridesDocument(selections), { validate: modelOverridesValid, skipBackup });
 }
 
 function writeModelOverrides(selections) {
@@ -1542,9 +1571,9 @@ function writeProviderConfigTransactionUnlocked(records, selections, previousRec
     writeModelOverridesUnlocked(selections);
   } catch (cause) {
     const rollbackErrors = [];
-    try { writeCustomProvidersUnlocked(previousRecords); }
+    try { writeCustomProvidersUnlocked(previousRecords, { skipBackup: true }); }
     catch (error) { rollbackErrors.push(`provider record: ${error.message || error}`); }
-    try { writeModelOverridesUnlocked(previousSelections); }
+    try { writeModelOverridesUnlocked(previousSelections, { skipBackup: true }); }
     catch (error) { rollbackErrors.push(`model selection: ${error.message || error}`); }
     const original = cause instanceof Error ? cause.message : String(cause);
     if (rollbackErrors.length) {
@@ -1598,7 +1627,7 @@ function commitCatalogueChange() {
   } catch (error) {
     manifestPublicationPending = true;
     const message = error instanceof Error ? error.message : String(error);
-    if (lastSync) lastSync = { ...lastSync, publicationPending: true, publicationError: message, at: Date.now() };
+    if (lastSync) lastSync = { ...lastSync, needsReload: false, publicationPending: true, publicationError: message, at: Date.now() };
     throw new Error(
       `The provider configuration was saved, but manifest publication failed: ${message}. The saved change will be retried automatically on the next sync; do not reload until publication succeeds.`,
     );
@@ -1608,7 +1637,7 @@ function commitCatalogueChange() {
     lastSync = {
       ...lastSync,
       changed: Boolean(written.changed || lastSync.changed),
-      needsReload: Boolean(written.changed || lastSync.needsReload),
+      needsReload: declarationText(presets.manifestProviders()) !== hostDeclarations,
       publicationPending: false,
       publicationError: null,
       at: Date.now(),
@@ -2017,8 +2046,8 @@ function addKeyBatch(providerId, text, options = {}) {
   const added = [];
   const rejected = [];
   if (batch.secrets.length > 0) {
-    requireStore().withLock(providerId, () => {
-      if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+    withProviderLocks(providerId, () => {
+      assertLiveProvider(providerId);
       const providerPool = readPool(providerId);
       for (let index = 0; index < batch.secrets.length; index += 1) {
         const secret = batch.secrets[index];

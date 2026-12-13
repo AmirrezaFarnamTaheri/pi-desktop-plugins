@@ -227,6 +227,9 @@ test("a probe result from the previous endpoint cannot bench a key after provide
     const request = inflight.at(-1).request;
     assert.match(request.url, /api\.openai\.com/, "the request started against endpoint A");
 
+    const file = path.join(dataDir, "openai.json");
+    const before = fs.readFileSync(file);
+    const backup = fs.readFileSync(file + ".bak");
     preset.baseUrl = "https://new-endpoint.example/v1";
     preset.apiStyle = "responses";
     inflight.at(-1).resolve({ status: 429, headers: { "retry-after": "600" }, bodyText: "" });
@@ -238,6 +241,8 @@ test("a probe result from the previous endpoint cannot bench a key after provide
     assert.equal(view.state, "ready", "endpoint A's failure cannot bench the key for endpoint B");
     assert.equal(view.cooldownMs, 0);
     assert.ok(plugin.__internals.probeDiscards.provider_config_changed >= 1);
+    assert.ok(fs.readFileSync(file).equals(before));
+    assert.ok(fs.readFileSync(file + ".bak").equals(backup), "discard leaves recovery bytes untouched");
   } finally {
     preset.baseUrl = original.baseUrl;
     preset.apiStyle = original.apiStyle;

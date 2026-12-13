@@ -487,7 +487,6 @@ test("Edit sends keypool.updateProvider with the typed name, endpoint and style,
     name: "Gateway, renamed",
     baseUrl: "https://gateway2.example/v1",
     apiStyle: "chat_completions",
-    models: ["model-a"],
   });
   await settle(() => /reload/i.test(statusText(page)));
   assert.match(statusText(page), /reload/i, "the operator is told a reload is what shows the change");
@@ -815,4 +814,26 @@ test("the dock reports model IDs dropped by the 64-model add limit", async () =>
   await settle(() => page.callsTo("keypool.addProvider").length > 0);
   await settle(() => /1 model id\(s\) were not saved/.test(statusText(page)));
   assert.match(statusText(page), /1 model id\(s\) were not saved/);
+});
+
+
+test("name-only edits do not submit an older model selection in either surface", async () => {
+  for (const config of [PANEL, DOCK]) {
+    const { page } = await openPage(config, {
+      overview: overviewFixture([customFixture()]),
+      answers: {
+        "keypool.updateProvider": () => ({ ok: true, data: { providerId: CUSTOM_ID, needsReload: true } }),
+      },
+    });
+    page.selectors(config === PANEL ? ".card" : ".provider")[0].querySelector(".provider-edit").click();
+    await flush();
+    const dialog = page.selectors(".edit-dialog")[0];
+    dialog.querySelector(".edit-name").value = "New name";
+    page.sandbox.confirm = () => true;
+    dialog.querySelector(".edit-save").click();
+    await settle(() => page.callsTo("keypool.updateProvider").length > 0);
+    const payload = payloadOf(page.callsTo("keypool.updateProvider")[0]);
+    assert.equal(payload.name, "New name");
+    assert.equal(Object.hasOwn(payload, "models"), false);
+  }
 });

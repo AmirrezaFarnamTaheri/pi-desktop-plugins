@@ -656,7 +656,7 @@ function openEditDialog(provider) {
       dialog.showMessage("error", "Keep at least one model ID; use the Models dialog to change the selection.");
       return;
     }
-    if (enteredModels.length > 0) values.models = enteredModels;
+    if (JSON.stringify(enteredModels) !== JSON.stringify(modelIds(provider.models))) values.models = enteredModels;
     if (!values.name) {
       dialog.showMessage("error", "Give the provider a name: it is what the model picker shows.");
       return;
@@ -1262,6 +1262,7 @@ function keyRow(provider, row, handlers = {}) {
  */
 function describeSync(status) {
   if (!status) return "Not synced from PI-Desktop yet — press Sync.";
+  if (status.publicationPending) return `Manifest publication failed: ${status.publicationError || "write pending"}. Do not reload until publication succeeds.`;
   const parts = [
     `Synced ${formatWhen(status.at)}`,
     `${status.synced} provider${status.synced === 1 ? "" : "s"} from PI-Desktop`,
@@ -1319,7 +1320,7 @@ function render() {
     : "Key files: (data directory unavailable)";
   // One extra line only while the running app is behind the merged list.
   el("syncLine").textContent =
-    overview.sync && overview.sync.needsReload
+    overview.sync && overview.sync.needsReload && !overview.sync.publicationPending
       ? `${RELOAD_NOTICE} · ${describeSync(overview.sync)}`
       : describeSync(overview.sync);
   if (!overview.probeSupported) {
@@ -1346,6 +1347,9 @@ function fingerprint(overview) {
   // Volatile fields are excluded so a poll that only advances a clock does not
   // rebuild the list (and steal focus).
   const stable = {
+    publicationPending: overview.sync?.publicationPending,
+    publicationError: overview.sync?.publicationError,
+    needsReload: overview.sync?.needsReload,
     providers: overview.providers.map((provider) => ({
       id: provider.providerId,
       name: provider.name,

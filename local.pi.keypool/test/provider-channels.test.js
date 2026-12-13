@@ -475,6 +475,8 @@ test("combined provider and model edits roll back together when the override wri
   assert.match(String(reply.error), /previous provider and model settings were restored/i);
   assert.deepEqual(storedProviders().find((entry) => entry.id === "gw"), beforeProvider);
   assert.equal(fs.readFileSync(OVERRIDES_FILE, "utf8"), beforeOverrides);
+  const recovery = JSON.parse(fs.readFileSync(storage.backupPathFor(PROVIDERS_FILE), "utf8"));
+  assert.deepEqual(recovery.find(entry => entry.id === "gw"), beforeProvider, "the rejected endpoint never becomes the recovery backup");
   assert.equal(card("gw").baseUrl, beforeProvider.baseUrl);
 });
 
@@ -673,4 +675,85 @@ test("a recovered empty pool cannot be removed while quarantined credentials rem
   assert.match(String(retry.error), /quarantined/i);
   assert.ok(storedProviders().some(entry => entry.id === id));
   assert.ok(card(id));
+});
+
+
+test("a deleted custom record cannot be resurrected by a stale window adding keys", async () => {
+  const id = "stale-window";
+  const added = await plugin.onPanelInvoke("keypool.addProvider", {
+    providerId: id, name: "Stale window", baseUrl: "https://stale-window.example/v1",
+    apiStyle: "chat_completions", models: ["m"],
+  });
+  assert.equal(added.ok, true, added.error);
+  const records = storedProviders();
+  fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(records.filter(entry => entry.id !== id)));
+  try {
+    const reply = await plugin.onPanelInvoke("keypool.addKeys", {
+      providerId: id, text: "sk-fixture-stale-window-key",
+    });
+    assert.equal(reply.ok, false);
+    assert.match(String(reply.error), /refresh|no longer|removed/i);
+    assert.equal(fs.existsSync(path.join(dataDir, id + ".json")), false);
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(records));
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("recovery quarantine blocks later provider writes even after the primary has been restored", async () => {
+  const before = fs.readFileSync(PROVIDERS_FILE, "utf8");
+  const backup = storage.backupPathFor(PROVIDERS_FILE);
+  const oldBackup = fs.existsSync(backup) ? fs.readFileSync(backup) : null;
+  const beforeNames = new Set(fs.readdirSync(dataDir));
+  try {
+    fs.writeFileSync(backup, before);
+    fs.writeFileSync(PROVIDERS_FILE, "{broken");
+    plugin.__internals.syncProviders({ force: true });
+    assert.deepEqual(storedProviders(), JSON.parse(before));
+    const reply = await plugin.onPanelInvoke("keypool.addProvider", {
+      providerId: "recovery-refused", name: "Recovery refused",
+      baseUrl: "https://recovery-refused.example/v1", apiStyle: "chat_completions", models: ["m"],
+    });
+    assert.equal(reply.ok, false);
+    assert.match(String(reply.error), /repair|recovery|invalid/i);
+    assert.deepEqual(storedProviders(), JSON.parse(before));
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, before);
+    if (oldBackup) fs.writeFileSync(backup, oldBackup);
+    else fs.rmSync(backup, { force: true });
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!beforeNames.has(name) && name.startsWith("providers.json.corrupt-")) fs.unlinkSync(path.join(dataDir, name));
+    }
+    plugin.__internals.syncProviders({ force: true });
+  }
+});
+
+test("disabled Settings sync reports pending publication and its successful retry", async () => {
+  const id = "offline-publication";
+  const saved = process.env.PI_KEYPOOL_DISABLE_SYNC;
+  const originalWrite = manifestBuilder.writeManifestIfChanged;
+  process.env.PI_KEYPOOL_DISABLE_SYNC = "1";
+  try {
+    manifestBuilder.writeManifestIfChanged = () => { throw new Error("offline write failure"); };
+    const reply = await plugin.onPanelInvoke("keypool.addProvider", {
+      providerId: id, name: "Offline publication", baseUrl: "https://offline-publish.example/v1",
+      apiStyle: "chat_completions", models: ["m"],
+    });
+    assert.equal(reply.ok, false);
+    const pending = plugin.__internals.syncProviders();
+    assert.equal(pending.publicationPending, true);
+    assert.equal(pending.needsReload, false);
+    assert.match(pending.publicationError, /offline write failure/);
+    manifestBuilder.writeManifestIfChanged = originalWrite;
+    const retry = plugin.__internals.syncProviders();
+    assert.equal(retry.publicationPending, false);
+    assert.equal(retry.changed, true);
+    assert.equal(retry.needsReload, true);
+    assert.ok(readManifest().contributes.providers.some(entry => entry.id === id));
+  } finally {
+    manifestBuilder.writeManifestIfChanged = originalWrite;
+    if (saved === undefined) delete process.env.PI_KEYPOOL_DISABLE_SYNC;
+    else process.env.PI_KEYPOOL_DISABLE_SYNC = saved;
+    plugin.__internals.syncProviders({ force: true });
+  }
 });

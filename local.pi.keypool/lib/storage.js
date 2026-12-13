@@ -280,6 +280,18 @@ function backupPathFor(file) {
   return `${file}${BACKUP_SUFFIX}`;
 }
 
+// A successful backup recovery does not acknowledge the lost generation.
+// An operator must explicitly recover or archive quarantined copies first.
+function hasQuarantine(file) {
+  const prefix = (path.basename(file) + CORRUPT_SUFFIX).toLowerCase();
+  try {
+    return fs.readdirSync(path.dirname(file)).some(name => name.toLowerCase().startsWith(prefix));
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * Take `<name>.corrupt-<timestamp>`, with the timestamp in a form Windows accepts:
  * `:` and `.` are illegal in a file name there, so an ISO string is flattened
@@ -600,8 +612,7 @@ function createStore(dir, options) {
   // after quarantine is not proof that the original pool contained no keys.
   function inspectForRemoval(providerId) {
     const file = poolFile(dir, providerId);
-    const prefix = (path.basename(file) + CORRUPT_SUFFIX).toLowerCase();
-    if (fs.readdirSync(dir).some(name => name.toLowerCase().startsWith(prefix))) {
+    if (hasQuarantine(file)) {
       throw new Error("Cannot safely remove this provider: quarantined pool data remains. Recover or archive it before retrying; no files were deleted.");
     }
     const inspect = target => {
@@ -666,6 +677,7 @@ module.exports = {
   readJsonReported,
   renameWithRetry,
   backupPathFor,
+  hasQuarantine,
   quarantinePathFor,
   poolFile,
   safeId,

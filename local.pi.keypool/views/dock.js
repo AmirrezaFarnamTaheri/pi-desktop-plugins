@@ -762,7 +762,7 @@ function openEditDialog(provider) {
       dialog.showMessage("error", "Keep at least one model ID; use the Models dialog to change the selection.");
       return;
     }
-    if (enteredModels.length > 0) values.models = enteredModels;
+    if (JSON.stringify(enteredModels) !== JSON.stringify(modelIds(provider.models))) values.models = enteredModels;
     if (!values.name) {
       dialog.showMessage("error", "Give the provider a name: it is what the model picker shows.");
       return;
