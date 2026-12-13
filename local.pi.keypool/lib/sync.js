@@ -247,6 +247,30 @@ function mergeModels(primary, secondary) {
  * Models are unioned, curated ids first (they resolve for that vendor) and the
  * app's own bindings after them, bounded so a declaration cannot grow forever.
  */
+// Match the original Settings row and its credential destination, not its
+// display name, sanitized ID, model selection or a coincidentally named file.
+function endpointIdentity(entry) {
+  return JSON.stringify([String(entry.baseUrl || "").trim().replace(/\/+$/, ""), String(entry.apiStyle || "chat_completions")]);
+}
+
+function settingsIdentity(entry) {
+  return JSON.stringify([String(entry.appProviderId || entry.id), ...JSON.parse(endpointIdentity(entry))]);
+}
+
+function alternativeId(entry, suffix = 1) {
+  const source = String(entry.appProviderId || entry.id);
+  const flat = source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40) || "provider";
+  const digest = crypto.createHash("sha256").update(source).digest("hex").slice(0, 10);
+  return suffix === 1 ? `p_app_${flat}_${digest}` : `p_app_${flat.slice(0, 36)}_${digest}_${suffix}`;
+}
+
+function legacyAppIdMatches(entry, id) {
+  const folded = String(id).toLowerCase();
+  if (folded === entry.id.toLowerCase() || folded === alternativeId(entry).toLowerCase()) return true;
+  const stem = alternativeId(entry, 2).slice(0, -1).toLowerCase();
+  return folded.startsWith(stem) && /^[0-9]+$/.test(folded.slice(stem.length));
+}
+
 function mergeCatalogue(curated, synced, options) {
   const merged = [];
   const seenEndpoints = new Set();
@@ -279,32 +303,38 @@ function mergeCatalogue(curated, synced, options) {
     customByUrl.set(key, entry);
     customIds.add(id);
   }
-  const usedIds = new Set(customIds);
-  const knownIds = new Set((options?.knownIds || []).map(id => String(id).toLowerCase()));
+  const blockedIds = new Set((options?.reservedIds || []).map(id => String(id).toLowerCase()));
+  const usedIds = new Set([...customIds, ...blockedIds]);
+  const owners = options?.owners || [];
+  const assigned = new Map(owners.map(record => [record.identity, record.id]));
+  const owned = new Map(owners.map(record => [record.id.toLowerCase(), record.identity]));
+  const curatedIds = new Set([...curatedByUrl.values()].map(entry => entry.id.toLowerCase()));
   const preferredCounts = new Map();
   for (const entry of syncedByUrl.values()) {
-    const preferred = String(curatedByUrl.get(normalizeBaseUrl(entry.baseUrl))?.id || entry.id).toLowerCase();
+    const match = curatedByUrl.get(normalizeBaseUrl(entry.baseUrl));
+    const preferred = (match && endpointIdentity(match) === endpointIdentity(entry) ? match.id : entry.id).toLowerCase();
     preferredCounts.set(preferred, (preferredCounts.get(preferred) || 0) + 1);
   }
 
   function uniqueAppId(entry, preferredId) {
-    const preferred = String(preferredId);
-    const folded = preferred.toLowerCase();
-    const source = String(entry.appProviderId || entry.id);
-    const flat = source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40) || "provider";
-    const digest = crypto.createHash("sha256").update(source).digest("hex").slice(0, 10);
-    let candidate = `p_app_${flat}_${digest}`;
-    let suffix = 2;
-    // Keep an alternate ID after a legacy custom collision disappears. A
-    // previously published or populated alternate still owns its credentials.
-    while (usedIds.has(candidate.toLowerCase()) ||
-           preferredCounts.has(candidate.toLowerCase())) {
-      candidate = `p_app_${flat.slice(0, 36)}_${digest}_${suffix++}`;
+    const identity = settingsIdentity(entry);
+    const existing = assigned.get(identity);
+    if (existing && !usedIds.has(existing.toLowerCase()) &&
+        owned.get(existing.toLowerCase()) === identity) {
+      usedIds.add(existing.toLowerCase());
+      return existing;
     }
-    const alternateKnown = knownIds.has(candidate.toLowerCase());
-    if (!alternateKnown && !usedIds.has(folded) && preferredCounts.get(folded) === 1) {
+    const folded = preferredId.toLowerCase();
+    if (!usedIds.has(folded) && !owned.has(folded) &&
+        preferredCounts.get(folded) === 1) {
       usedIds.add(folded);
-      return preferred;
+      return preferredId;
+    }
+    let suffix = 1;
+    let candidate = alternativeId(entry, suffix);
+    while (usedIds.has(candidate.toLowerCase()) || owned.has(candidate.toLowerCase()) ||
+           curatedIds.has(candidate.toLowerCase()) || preferredCounts.has(candidate.toLowerCase())) {
+      candidate = alternativeId(entry, ++suffix);
     }
     usedIds.add(candidate.toLowerCase());
     return candidate;
@@ -315,7 +345,7 @@ function mergeCatalogue(curated, synced, options) {
     if (seenEndpoints.has(key)) continue;
     seenEndpoints.add(key);
     const curatedMatch = curatedByUrl.get(key);
-    const preferredId = curatedMatch ? curatedMatch.id : entry.id;
+    const preferredId = curatedMatch && endpointIdentity(curatedMatch) === endpointIdentity(entry) ? curatedMatch.id : entry.id;
     const id = uniqueAppId(entry, preferredId);
     merged.push(
       curatedMatch
@@ -344,7 +374,12 @@ function mergeCatalogue(curated, synced, options) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
     if (key && seenEndpoints.has(key)) continue;
-    if (usedIds.has(String(entry.id).toLowerCase())) continue;
+    const folded = String(entry.id).toLowerCase();
+    if (usedIds.has(folded)) continue;
+    const owner = owned.get(folded);
+    // A static starter may serve its established destination, never a pool
+    // previously bound to a different Settings endpoint.
+    if (owner && JSON.stringify(JSON.parse(owner).slice(1)) !== endpointIdentity(entry)) continue;
     if (key) seenEndpoints.add(key);
     usedIds.add(String(entry.id).toLowerCase());
     merged.push({ ...entry, origin: entry.origin || "catalogue" });
@@ -527,6 +562,9 @@ module.exports = {
   OWNER_PLUGIN_ID,
   MAX_SYNCED_MODELS,
   normalizeBaseUrl,
+  endpointIdentity,
+  settingsIdentity,
+  legacyAppIdMatches,
   poolIdForRow,
   modelsForRow,
   entryFromRow,

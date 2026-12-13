@@ -578,7 +578,7 @@ test("legacy collision alternatives stay stable and IDs are unique ignoring case
   const alternative = first.find(entry => entry.origin === "app").id;
   assert.match(alternative, /^p_app_/);
   assert.notEqual(alternative.toLowerCase(), custom.id);
-  const second = sync.mergeCatalogue([], [app], { knownIds: [alternative] });
+  const second = sync.mergeCatalogue([], [app], { owners: [{ id: alternative, identity: sync.settingsIdentity(app) }] });
   assert.equal(second[0].id, alternative, "removing the legacy collision must not strand the app pool");
   assert.throws(() => sync.providerDeclarations([custom, { ...app, id: "P_SETTINGS1" }]), /duplicate provider id/i);
 });
@@ -594,4 +594,18 @@ test("two distinct Settings rows with the same derived ID receive distinct stabl
     assert.match(entry.id, /^p_app_/);
     assert.equal(reversed.find(other => other.baseUrl === entry.baseUrl).id, entry.id);
   }
+});
+
+
+test("a suffixed Settings ID survives removal of the legacy collision, while unknown files stay reserved", () => {
+  const app = sync.entryFromRow({ ...VERBOO, id: "settings-owner", base_url: "https://owner.example/v1" });
+  const custom = { id: app.id, origin: "custom", name: "Legacy", baseUrl: "https://legacy.example/v1", models: [] };
+  const alternative = sync.mergeCatalogue([], [app], { customs: [custom] }).find(entry => entry.origin === "app").id;
+  const occupied = sync.mergeCatalogue([], [app], { customs: [custom], reservedIds: [alternative] }).find(entry => entry.origin === "app").id;
+  assert.match(occupied, /_2$/);
+  const owners = [{ id: occupied, identity: sync.settingsIdentity(app) }];
+  assert.equal(sync.mergeCatalogue([], [app], { owners })[0].id, occupied);
+  const other = sync.entryFromRow({ ...VERBOO, id: "settings-owner", base_url: "https://other.example/v1" });
+  assert.notEqual(sync.mergeCatalogue([], [other], { owners, reservedIds: [app.id, alternative] })[0].id, occupied);
+  assert.notEqual(sync.mergeCatalogue([], [app], { reservedIds: [app.id] })[0].id, app.id);
 });

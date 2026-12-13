@@ -198,8 +198,8 @@ function writePool(providerPool) {
  * background write queue would only add moving parts.
  */
 function mutatePool(providerId, mutator, shouldWrite = () => true) {
-  return requireStore().withLock(providerId, () => {
-    if (!presets.hasPreset(providerId)) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+  return withProviderLocks(providerId, () => {
+    assertLiveProvider(providerId);
     const providerPool = readPool(providerId);
     const result = mutator(providerPool);
     if (shouldWrite()) writePool(providerPool);
@@ -238,23 +238,48 @@ function credentialFor(preset, key, providerPool) {
  *   4. otherwise the pool's own strategy chooses, so every fresh request rotates.
  */
 function withProviderLocks(providerId, fn) {
-  const preset = presets.getPreset(providerId);
-  const ids = preset?.origin === "custom" ? [providerId, CUSTOM_PROVIDERS_LOCK] : [providerId];
-  return requireStore().withLocks(ids, fn);
+  return requireStore().withLocks([providerId, CUSTOM_PROVIDERS_LOCK], fn);
 }
 
 function assertLiveProvider(providerId) {
   const preset = presets.getPreset(providerId);
   if (!preset) throw new Error(`Unknown key pool provider: ${describeId(providerId)}`);
+  const existing = readCustomProviders();
+  const record = existing.records.find(entry => entry.id.toLowerCase() === providerId.toLowerCase());
+  const fail = message => {
+    const error = new Error(message);
+    error.code = "PROVIDER_OWNER_CHANGED";
+    throw error;
+  };
   if (preset.origin === "custom") {
-    const existing = readCustomProviders();
-    const record = existing.records.find(entry => entry.id === providerId);
-    if (!record || existing.dropped.length ||
-        record.baseUrl !== preset.baseUrl || record.apiStyle !== preset.apiStyle) {
-      throw new Error("The custom provider was removed, changed or needs recovery. Refresh the catalogue before using its keys.");
+    if (!record || existing.dropped.length || record.baseUrl !== preset.baseUrl || record.apiStyle !== preset.apiStyle) {
+      fail("The custom provider was removed, changed or needs recovery. Refresh the catalogue before using its keys.");
+    }
+  } else {
+    if (record || existing.dropped.some(item => String(item.id).toLowerCase() === providerId.toLowerCase())) {
+      fail("This credential pool belongs to a custom provider. Refresh the catalogue before using its keys.");
+    }
+    const owners = readSettingsOwners();
+    const owner = owners.find(item => item.id.toLowerCase() === providerId.toLowerCase());
+    if (preset.origin === "app") {
+      const identity = syncLib.settingsIdentity(preset);
+      const assigned = owners.filter(item => item.identity === identity).at(-1);
+      if (owner?.identity !== identity || assigned?.id !== providerId) {
+        fail("Settings provider ownership is not established. Refresh the catalogue before using its keys.");
+      }
+    } else if ((existing.dropped.length && !owner) ||
+        (owner && JSON.stringify(JSON.parse(owner.identity).slice(1)) !== syncLib.endpointIdentity(preset))) {
+      fail("This credential pool needs ownership recovery. Refresh the catalogue before using its keys.");
     }
   }
   return preset;
+}
+
+function readAuthorizedPool(providerId) {
+  return withProviderLocks(providerId, () => {
+    assertLiveProvider(providerId);
+    return readPool(providerId);
+  });
 }
 
 function assignKey(providerId, options = {}) {
@@ -381,7 +406,7 @@ async function probeOne(providerId, keyId) {
   const api = hostPi();
   const fetch = api && api.net && typeof api.net.fetch === "function" ? api.net.fetch.bind(api.net) : null;
 
-  const providerPool = readPool(providerId);
+  const providerPool = readAuthorizedPool(providerId);
   // A named key that does not exist is an error, exactly as it is for enable,
   // disable, resetCooldown and remove. It used to answer `{ok: true, probed: 0}`,
   // which reads as "checked, nothing to report" for a key nobody has.
@@ -396,7 +421,7 @@ async function probeOne(providerId, keyId) {
     if (!preset) break;
     // Re-read between probes: an earlier probe in this run may have run for
     // seconds, and the operator may have added, replaced or removed a key.
-    const key = pool.findKey(readPool(providerId), target.id);
+    const key = pool.findKey(readAuthorizedPool(providerId), target.id);
     if (!key) {
       probeDiscards.key_removed += 1;
       results.push({
@@ -431,7 +456,8 @@ async function probeOne(providerId, keyId) {
     let currentPenalty = null;
     if (!presets.getPreset(providerId)) {
       discarded = "provider_config_changed";
-    } else latest = mutatePool(providerId, (current) => {
+    } else try {
+      latest = mutatePool(providerId, (current) => {
       const live = pool.findKey(current, snapshot.keyId);
       if (!live) {
         discarded = "key_removed";
@@ -488,7 +514,11 @@ async function probeOne(providerId, keyId) {
       }
       applied = true;
       return current;
-    }, () => applied);
+      }, () => applied);
+    } catch (error) {
+      if (error.code !== "PROVIDER_OWNER_CHANGED") throw error;
+      discarded = "provider_config_changed";
+    }
 
     if (discarded) {
       probeDiscards[discarded] += 1;
@@ -797,7 +827,7 @@ function declareAtLoad() {
     // different object, so `overview().sync` reported "pending" forever — hence
     // `registrationCounters()` below, read live wherever the panel looks.
     Object.assign(lastSync, registrationCounters());
-    lastSync.needsReload = text !== hostDeclarations;
+    lastSync.needsReload = !lastSync.publicationPending && text !== hostDeclarations;
   }
   if (!result.available) {
     log("info", "no provider registration API in this build: the pool list is what manifest.json declares at load");
@@ -819,14 +849,108 @@ function declareAtLoad() {
  * work at all — no catalogue rebuild, no manifest read, no write — which is what
  * makes it safe to call from every panel poll and from a timer.
  */
-function setProviderCatalogue(entries, customs) {
+// The providers lock also guards this ownership history. Old assignments are
+// retained, so an abandoned or suffixed ID cannot become another row's pool.
+function settingsOwnersFile() {
+  return path.join(pluginDataDir || fallbackDataDir(), "settings-pool-owners.json");
+}
+
+function validSettingsOwners(document) {
+  if (!document || document.version !== 1 || !Array.isArray(document.entries)) return false;
+  const ids = new Set();
+  for (const owner of document.entries) {
+    if (!owner || typeof owner.id !== "string" || !storage.safeId(owner.id) ||
+        RESERVED_PROVIDER_IDS.has(owner.id.toLowerCase()) || ids.has(owner.id.toLowerCase()) ||
+        typeof owner.identity !== "string") return false;
+    try {
+      const identity = JSON.parse(owner.identity);
+      if (!Array.isArray(identity) || identity.length !== 3 ||
+          identity.some(value => typeof value !== "string" || !value) ||
+          syncLib.baseUrlProblem(identity[1])) return false;
+    } catch { return false; }
+    ids.add(owner.id.toLowerCase());
+  }
+  return true;
+}
+
+function readSettingsOwners() {
+  if (!store) return [];
+  const file = settingsOwnersFile();
+  // Do not automatically restore an older ownership ledger: it might omit a
+  // newer allocation, allowing that credential file to be reassigned.
+  try {
+    if (storage.hasQuarantine(file)) throw new Error("quarantined ownership data remains");
+    if (fs.statSync(file).size > storage.MAX_FILE_BYTES) throw new Error("ownership history is too large");
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!validSettingsOwners(value)) throw new Error("invalid ownership history");
+    return value.entries;
+  } catch (error) {
+    if (error.code === "ENOENT" && !fs.existsSync(storage.backupPathFor(file)) && !storage.hasQuarantine(file)) return [];
+    throw new Error("Settings pool ownership needs recovery; credentials were not reassigned. " + error.message);
+  }
+}
+
+function setProviderCatalogue(entries, customs, history) {
   const declarations = manifestBuilder.readManifestProviders(manifestDir()) || [];
-  const knownIds = [
-    ...presets.PRESETS.filter(entry => entry.origin === "app").map(entry => entry.id),
-    ...declarations.map(entry => entry.id),
-    ...(store ? store.listFiles() : []),
-  ];
-  return presets.setSynced(entries, { customs, knownIds });
+  const owners = history.slice();
+  const owned = new Set(owners.map(owner => owner.id.toLowerCase()));
+  const assigned = new Set(owners.map(owner => owner.identity));
+  const customIds = new Set(customs.records.map(record => record.id.toLowerCase()));
+  const reserved = new Set((store ? store.listReservedIds() : []).map(id => id.toLowerCase()));
+  const counts = new Map();
+  for (const entry of entries) counts.set(entry.id.toLowerCase(), (counts.get(entry.id.toLowerCase()) || 0) + 1);
+
+  // Upgrade a legacy published binding only if the configuration is intact,
+  // its declaration is unique, and both the row-derived ID and destination
+  // match. Mere filenames never prove ownership.
+  if (!customs.dropped.length) {
+    for (const entry of entries) {
+      const identity = syncLib.settingsIdentity(entry);
+      if (assigned.has(identity)) continue;
+      const matches = declarations.filter(declaration => {
+        const id = String(declaration.id).toLowerCase();
+        const curated = presets.CURATED.find(item => item.id.toLowerCase() === id);
+        const plausible = syncLib.legacyAppIdMatches(entry, declaration.id) &&
+          (id !== entry.id.toLowerCase() || counts.get(id) === 1);
+        return !owned.has(id) && !customIds.has(id) &&
+          syncLib.endpointIdentity(declaration) === syncLib.endpointIdentity(entry) &&
+          (plausible || (curated && syncLib.endpointIdentity(curated) === syncLib.endpointIdentity(entry))) &&
+          declarations.filter(other => String(other.id).toLowerCase() === id).length === 1;
+      });
+      if (matches.length !== 1) continue;
+      owners.push({ id: matches[0].id, identity });
+      owned.add(matches[0].id.toLowerCase());
+      assigned.add(identity);
+    }
+  }
+
+  // Known curated starters and durable owners can use their own IDs. With
+  // incomplete custom records, even a curated-looking orphan is untrusted.
+  if (!customs.dropped.length) {
+    for (const entry of presets.CURATED) {
+      if (!customIds.has(entry.id.toLowerCase())) reserved.delete(entry.id.toLowerCase());
+    }
+  }
+  for (const id of owned) reserved.delete(id);
+  for (const dropped of customs.dropped) {
+    if (typeof dropped.id === "string" && storage.safeId(dropped.id)) reserved.add(dropped.id.toLowerCase());
+  }
+  const options = { customs: customs.entries, owners, reservedIds: [...reserved] };
+  const planned = syncLib.mergeCatalogue(presets.CURATED, entries, options);
+  for (const entry of planned) {
+    if (entry.origin !== "app" || owned.has(entry.id.toLowerCase())) continue;
+    owners.push({ id: entry.id, identity: syncLib.settingsIdentity(entry) });
+    owned.add(entry.id.toLowerCase());
+  }
+  if (store && JSON.stringify(owners) !== JSON.stringify(history)) {
+    storage.writeJsonAtomic(settingsOwnersFile(), { version: 1, entries: owners }, { validate: validSettingsOwners });
+  }
+  // Publish the runtime catalogue only after its new bindings are durable.
+  presets.setSynced(entries, { ...options, owners });
+  const served = new Set(presets.PRESETS.map(entry => entry.id.toLowerCase()));
+  const unassigned = [...reserved].filter(id => !served.has(id) && !customIds.has(id));
+  if (unassigned.length) log("warn", "Credential pools retained for ownership recovery: " + unassigned.join(", "));
+  return { owners, unassigned };
 }
 
 function withConfigLocks(fn) {
@@ -853,7 +977,8 @@ function syncProvidersLocked(options = {}) {
   const fingerprint = error ? lastSyncFingerprint : syncLib.providerFingerprint(rows, error);
   const customs = readCustomProviders();
   const selections = readModelOverrides();
-  const configFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections]]);
+  const owners = readSettingsOwners();
+  const configFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections], owners]);
   const force = Boolean(options.force);
   if (!force && !manifestPublicationPending && lastSync &&
       fingerprint === lastSyncFingerprint && configFingerprint === lastConfigFingerprint) {
@@ -870,7 +995,7 @@ function syncProvidersLocked(options = {}) {
   }
   const entries = error ? presets.syncedEntries() : rows.map(syncLib.entryFromRow).filter(Boolean);
   presets.setOverrides(selections);
-  setProviderCatalogue(entries, customs.entries);
+  const catalogue = setProviderCatalogue(entries, customs, owners);
 
   // An edit cannot succeed if the freshly read Settings catalogue hides it.
   if (options.expectedCustom) {
@@ -901,7 +1026,7 @@ function syncProvidersLocked(options = {}) {
     log("warn", `could not rewrite the manifest: ${publicationError}`);
   }
   lastSyncFingerprint = fingerprint;
-  lastConfigFingerprint = configFingerprint;
+  lastConfigFingerprint = JSON.stringify([customs.records, customs.dropped, [...selections], catalogue.owners]);
   const declarations = written.providers || presets.manifestProviders();
   lastSync = {
     at: Date.now(),
@@ -918,6 +1043,7 @@ function syncProvidersLocked(options = {}) {
     needsReload: !manifestPublicationPending && declarationText(declarations) !== hostDeclarations,
     customs: customs.entries.length,
     customsDropped: customs.dropped,
+    unassignedPoolIds: catalogue.unassigned,
     publicationPending: manifestPublicationPending,
     publicationError,
   };
@@ -991,42 +1117,23 @@ function stopSyncTimer() {
  */
 function adoptReplacedPools() {
   let adopted = 0;
-  // Even hidden legacy custom records own their pool files. A colliding app
-  // row must never adopt those credentials, or an ambiguous derived ID.
-  const customIds = new Set(presets.customEntries().map(entry => entry.id.toLowerCase()));
-  const derivedCounts = new Map();
-  for (const entry of presets.syncedEntries()) {
-    const id = entry.id.toLowerCase();
-    derivedCounts.set(id, (derivedCounts.get(id) || 0) + 1);
-  }
-  const curatedByUrl = new Map();
-  for (const entry of presets.CURATED) {
-    const key = syncLib.normalizeBaseUrl(entry.baseUrl);
-    if (key && !curatedByUrl.has(key)) curatedByUrl.set(key, entry);
-  }
-
+  // Never infer a source owner from its filename. Migrate only historical
+  // IDs durably assigned to the same original Settings row and destination.
+  const history = requireStore().withLock(CUSTOM_PROVIDERS_LOCK, readSettingsOwners);
   for (const preset of presets.PRESETS) {
     if (preset.origin !== "app") continue;
-
-    // Every id this endpoint has been stored under: the one derived from the app's
-    // provider row, then the curated one.
-    const candidates = [];
-    if (preset.appProviderId) {
-      const derived = syncLib.poolIdForRow({ id: preset.appProviderId });
-      if (derived && !preset.id.startsWith("p_app_") &&
-          derivedCounts.get(derived.toLowerCase()) === 1) candidates.push(derived);
-    }
-    const curated = curatedByUrl.get(syncLib.normalizeBaseUrl(preset.baseUrl));
-    if (curated) candidates.push(curated.id);
-
-    for (const staleId of candidates) {
-      if (staleId === preset.id) continue;
-      // Still served in its own right (another card owns it): not ours to drain.
-      if (customIds.has(staleId.toLowerCase()) ||
-          presets.PRESETS.some(entry => entry.id.toLowerCase() === staleId.toLowerCase())) continue;
+    const identity = syncLib.settingsIdentity(preset);
+    for (const { id: staleId } of history.filter(owner => owner.identity === identity)) {
+      if (staleId === preset.id || presets.PRESETS.some(entry => entry.id.toLowerCase() === staleId.toLowerCase())) continue;
 
       try {
-        requireStore().withLocks([staleId, preset.id], () => {
+        requireStore().withLocks([staleId, preset.id, CUSTOM_PROVIDERS_LOCK], () => {
+          const customs = readCustomProviders();
+          if (customs.dropped.length || customs.records.some(record => record.id.toLowerCase() === staleId.toLowerCase())) return;
+          const live = readSettingsOwners();
+          if (!live.some(owner => owner.id === staleId && owner.identity === identity)) return;
+          assertLiveProvider(preset.id);
+          if (storage.hasQuarantine(requireStore().file(staleId))) return;
           const orphan = readPool(staleId);
           const target = readPool(preset.id);
           let moved = 0;
@@ -1122,7 +1229,7 @@ const CUSTOM_API_STYLES = ["chat_completions", "responses", "anthropic_messages"
  * lower case so two ids cannot differ by case alone.
  */
 const CUSTOM_PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
-const RESERVED_PROVIDER_IDS = new Set(["providers", "model-overrides"]);
+const RESERVED_PROVIDER_IDS = new Set(["providers", "model-overrides", "settings-pool-owners"]);
 /** `MAX_PLUGIN_PROVIDER_MODELS` in the host's manifest validator. */
 const MAX_CUSTOM_MODELS = 64;
 /** The host's own limit for one model id. */
@@ -1342,6 +1449,11 @@ function addCustomProvider(payload) {
     const existing = readCustomProviders();
     if (existing.dropped.length > 0) {
       throw new Error(`Cannot add a provider while ${CUSTOM_PROVIDERS_FILE} contains unreadable or invalid records. Repair that file first; no records were changed.`);
+    }
+    if (presets.CURATED.some(candidate => candidate.id.toLowerCase() === entry.id) ||
+        readSettingsOwners().some(owner => owner.id.toLowerCase() === entry.id) ||
+        requireStore().listReservedIds().some(id => id.toLowerCase() === entry.id)) {
+      throw new Error(`The id "${entry.id}" is reserved by an existing credential pool. Choose another ID or recover that pool first.`);
     }
     if (existing.records.some((candidate) => candidate.id === entry.id)) {
       throw new Error(`The pool already has a provider with the id "${entry.id}". Pick another id.`);
@@ -1592,7 +1704,7 @@ async function listModelsReply(payload) {
   try {
     // `selectKey` prefers an eligible key and falls back to the soonest-recovering
     // one; either way it only ever returns a key that is enabled.
-    selected = pool.selectKey(readPool(preset.id), Date.now()).key;
+    selected = pool.selectKey(readAuthorizedPool(preset.id), Date.now()).key;
   } catch (error) {
     log("warn", `could not read the ${preset.id} pool: ${error && error.message}`);
   }
@@ -2135,7 +2247,7 @@ async function onPanelInvoke(channel, payload = {}) {
 
       case "keypool.revealKey": {
         const providerId = validateProviderId(payload.providerId);
-        const providerPool = readPool(providerId);
+        const providerPool = readAuthorizedPool(providerId);
         const key = providerPool.keys.find((entry) => entry.id === String(payload.keyId));
         if (!key) throw new Error("Unknown key.");
         // A secret leaves the pool here. The audit line records that it happened,
@@ -2147,7 +2259,7 @@ async function onPanelInvoke(channel, payload = {}) {
 
       case "keypool.exportKeys": {
         const providerId = validateProviderId(payload.providerId);
-        const providerPool = readPool(providerId);
+        const providerPool = readAuthorizedPool(providerId);
         const lines = providerPool.keys
           .filter((key) => key.enabled)
           .map((key) => `${key.label || key.id}\t${key.secret}`);
@@ -2157,7 +2269,7 @@ async function onPanelInvoke(channel, payload = {}) {
 
       case "keypool.revealAll": {
         const providerId = validateProviderId(payload.providerId);
-        const providerPool = readPool(providerId);
+        const providerPool = readAuthorizedPool(providerId);
         const secrets = {};
         for (const key of providerPool.keys) secrets[key.id] = key.secret;
         // One audited call per card beats an unlock per row. The log records the

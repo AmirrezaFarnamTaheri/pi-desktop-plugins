@@ -854,3 +854,38 @@ test("sync reads a provider and model selection snapshot under both configuratio
     storage.readJsonReported = originalRead;
   }
 });
+
+
+test("Settings ownership survives a suffixed collision and protects unidentified stored credentials", async () => {
+  const row = appRow("owner-proof", "https://owner-proof.example/v1", "2026-02-12 12:00:00");
+  const entry = syncLib.entryFromRow(row);
+  const before = storedProviders();
+  const originalRows = appRows;
+  const legacy = { id: entry.id.toLowerCase(), name: "Legacy owner", baseUrl: "https://legacy-owner.example/v1", apiStyle: "chat_completions", models: ["legacy"] };
+  const baseAlt = syncLib.mergeCatalogue([], [entry], { customs: [legacy] }).find(item => item.origin === "app").id;
+  const unknownFile = path.join(dataDir, baseAlt + ".json");
+  const oldPool = { version: 1, providerId: baseAlt, keys: [{ id: "k1", secret: "fixture-unknown-owner-key" }] };
+  fs.writeFileSync(PROVIDERS_FILE, JSON.stringify([...before, legacy]));
+  fs.writeFileSync(unknownFile, JSON.stringify(oldPool));
+  appRows = [...originalRows, row];
+  try {
+    plugin.__internals.syncProviders({ force: true });
+    const assigned = presets.PRESETS.find(item => item.origin === "app" && item.appProviderId === row.id);
+    assert.match(assigned.id, /_2$/);
+    assert.ok(!card(baseAlt));
+    assert.ok(plugin.__internals.overview().sync.unassignedPoolIds.includes(baseAlt.toLowerCase()));
+    const reply = await plugin.onPanelInvoke("keypool.addKey", { providerId: assigned.id, secret: "fixture-known-owner-key" });
+    assert.equal(reply.ok, true, reply.error);
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(before));
+    plugin.__internals.syncProviders({ force: true });
+    assert.equal(presets.PRESETS.find(item => item.origin === "app" && item.appProviderId === row.id).id, assigned.id);
+    assert.equal(plugin.__internals.assignKey(assigned.id).key.secret, "fixture-known-owner-key");
+    assert.deepEqual(JSON.parse(fs.readFileSync(unknownFile, "utf8")), oldPool);
+    const history = JSON.parse(fs.readFileSync(path.join(dataDir, "settings-pool-owners.json"), "utf8"));
+    assert.ok(history.entries.some(item => item.id === assigned.id && item.identity === syncLib.settingsIdentity(entry)));
+  } finally {
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify(before));
+    appRows = originalRows;
+    plugin.__internals.syncProviders({ force: true });
+  }
+});

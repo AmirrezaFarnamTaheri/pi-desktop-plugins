@@ -103,7 +103,7 @@ function safeId(value) {
   return /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(raw) ? raw : null;
 }
 
-const CONFIG_FILE_IDS = new Set(["providers", "model-overrides"]);
+const CONFIG_FILE_IDS = new Set(["providers", "model-overrides", "settings-pool-owners"]);
 
 function poolFile(dir, providerId) {
   const id = safeId(providerId);
@@ -655,6 +655,14 @@ function createStore(dir, options) {
         inspectForRemoval(providerId);
         removeFiles(providerId);
       });
+    },
+    // Unlike the display list, an unreadable directory must fail closed for
+    // allocation. Even a quarantine-only filename reserves that pool ID.
+    listReservedIds() {
+      return [...new Set(fs.readdirSync(dir).flatMap(name => {
+        const match = /^([a-zA-Z][a-zA-Z0-9_-]{0,63})\.json(?:\.bak)?(?:\.corrupt-.+)?$/i.exec(name);
+        return match && !CONFIG_FILE_IDS.has(match[1].toLowerCase()) ? [match[1]] : [];
+      }))].sort();
     },
     listFiles() {
       try {
