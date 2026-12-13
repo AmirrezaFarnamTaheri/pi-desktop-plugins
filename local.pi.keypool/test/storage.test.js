@@ -460,3 +460,71 @@ test("invalid persisted enabled fields cannot become eligible credentials", () =
     assert.deepEqual(store.read("openai"), legacy);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test("configuration JSON files cannot be opened or enumerated as provider pools", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    fs.writeFileSync(path.join(dir, "providers.json"), JSON.stringify([{ id: "fixture" }]), "utf8");
+    fs.writeFileSync(path.join(dir, "model-overrides.json"), JSON.stringify({ version: 1, providers: {} }), "utf8");
+    store.write("openai", { version: 1, providerId: "openai", keys: [] });
+
+    assert.throws(() => store.file("providers"), /Invalid pool provider id/);
+    assert.throws(() => store.read("model-overrides"), /Invalid pool provider id/);
+    assert.deepEqual(store.listFiles(), ["openai"]);
+    assert.equal(store.withLock("providers", () => "locked"), "locked", "configuration lock IDs remain usable");
+    assert.equal(fs.existsSync(path.join(dir, "providers.json")), true, "the provider catalogue was not quarantined");
+    assert.equal(fs.existsSync(path.join(dir, "model-overrides.json")), true, "the model selections were not quarantined");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("removeEmpty refuses corrupt and quarantined pools even after a recovery read", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const file = store.file("openai");
+    const empty = { version: 1, providerId: "openai", keys: [] };
+    store.write("openai", empty);
+    store.write("openai", empty);
+    corruptFile(file, CORRUPT);
+    assert.throws(() => store.removeEmpty("openai"), /could not be read/i);
+    assert.equal(fs.readFileSync(file, "utf8"), CORRUPT);
+    assert.deepEqual(store.read("openai"), empty);
+    const before = names(dir);
+    assert.throws(() => store.removeEmpty("openai"), /quarantined/i);
+    assert.deepEqual(names(dir), before);
+    assert.deepEqual(store.read("openai"), empty);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("removeEmpty checks a backup when the primary is absent and permits intentional key removal", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    const file = store.file("openai");
+    const full = { version: 1, providerId: "openai", keys: [{ id: "k1", secret: "test-key" }] };
+    store.write("openai", full);
+    store.write("openai", full);
+    fs.unlinkSync(file);
+    assert.throws(() => store.removeEmpty("openai"), /still holds 1 key/i);
+    assert.deepEqual(JSON.parse(fs.readFileSync(storage.backupPathFor(file), "utf8")), full);
+    store.read("openai");
+    store.write("openai", { ...full, keys: [] });
+    store.removeEmpty("openai");
+    assert.deepEqual(store.listFiles(), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("reserved configuration names cannot address pool files on case-insensitive filesystems", () => {
+  const dir = tempDir();
+  try {
+    const store = storage.createStore(dir);
+    for (const id of ["providers", "Providers", "MODEL-OVERRIDES"]) {
+      assert.throws(() => store.file(id), /invalid pool provider id/i);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

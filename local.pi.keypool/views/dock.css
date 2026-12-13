@@ -533,3 +533,166 @@ body {
   opacity: 0.6;
   cursor: progress;
 }
+
+/* The bar's add-provider control: wider than an icon because it changes what
+   the list below can contain, and it reads as a word, not a glyph. */
+.bar-add {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.bar-add:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.bar-add:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* The configuration dialogs (models, edit, add provider). They sit on <body>:
+   the pool list is rebuilt on every poll and a form inside it would vanish. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.dialog {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 420px;
+  max-height: 90vh;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.dialog-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dialog-help {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dialog-fields {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.dialog-label {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.dialog .input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.dialog .input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.models-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg-soft);
+}
+
+.models-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 3px;
+  border-radius: 3px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.models-row:hover {
+  background: var(--hover);
+}
+
+.models-check {
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+/* A model id is text the provider chose: shown as written, never parsed. */
+.models-id {
+  overflow-wrap: anywhere;
+}
+
+.models-empty {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.dialog-message {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dialog-message.is-error {
+  color: var(--bad);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.mini.is-danger {
+  color: var(--bad);
+  border-color: var(--bad);
+}

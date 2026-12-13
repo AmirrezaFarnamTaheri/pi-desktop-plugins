@@ -51,15 +51,16 @@ function baseUrlProblem(url) {
   }
   if (parsed.username || parsed.password) return "base URL contains credentials";
   if (!parsed.hostname) return "base URL has no host";
+  if (raw.includes("?") || raw.includes("#")) return "base URL cannot include a query or fragment";
   return null;
 }
 
-/** Compare endpoints ignoring a trailing slash and case, which vendors vary on. */
+/** Schemes and hosts are case-insensitive; paths are not. */
 function normalizeBaseUrl(url) {
   return String(url ?? "")
     .trim()
     .replace(/\/+$/, "")
-    .toLowerCase();
+    .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+/i, authority => authority.toLowerCase());
 }
 
 /**
@@ -89,7 +90,11 @@ function modelsForRow(row) {
   const out = [];
   const seen = new Set();
   for (const model of models) {
-    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
+    const id = typeof model === "string"
+      ? model.trim()
+      : model && typeof model === "object" && !Array.isArray(model) && typeof model.id === "string"
+        ? model.id.trim()
+        : "";
     if (!id || id.length > 256 || seen.has(id)) continue;
     seen.add(id);
     const contextWindow = Number(model && model.contextWindow);
@@ -120,7 +125,7 @@ function entryFromRow(row) {
   const models = modelsForRow(row);
   if (models.length === 0) return null;
 
-  const label = String(row.name || "").trim() || id;
+  const label = (typeof row.name === "string" ? row.name.trim() : "") || id;
   const name = `${label.slice(0, MAX_NAME_LENGTH)} key pool`;
 
   return {
@@ -203,7 +208,7 @@ function readAppProviders(dbPath) {
 }
 
 /** How many models one provider declaration may carry after the merge. */
-const MAX_MERGED_MODELS = 24;
+const MAX_MERGED_MODELS = 64;
 
 /** Union of two model lists, `primary` first, ids deduplicated and bounded. */
 function mergeModels(primary, secondary) {
@@ -211,8 +216,12 @@ function mergeModels(primary, secondary) {
   const seen = new Set();
   const sources = [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])];
   for (const model of sources) {
-    const id = typeof model === "string" ? model.trim() : String((model && model.id) || "").trim();
-    if (!id || seen.has(id)) continue;
+    const id = typeof model === "string"
+      ? model.trim()
+      : model && typeof model === "object" && !Array.isArray(model) && typeof model.id === "string"
+        ? model.id.trim()
+        : "";
+    if (!id || id.length > 256 || seen.has(id)) continue;
     seen.add(id);
     out.push(typeof model === "string" ? { id } : { ...model });
     if (out.length >= MAX_MERGED_MODELS) break;
@@ -238,9 +247,33 @@ function mergeModels(primary, secondary) {
  * Models are unioned, curated ids first (they resolve for that vendor) and the
  * app's own bindings after them, bounded so a declaration cannot grow forever.
  */
+// Match the original Settings row and its credential destination, not its
+// display name, sanitized ID, model selection or a coincidentally named file.
+function endpointIdentity(entry) {
+  return JSON.stringify([normalizeBaseUrl(entry.baseUrl), String(entry.apiStyle || "chat_completions")]);
+}
+
+function settingsIdentity(entry) {
+  return JSON.stringify([String(entry.appProviderId || entry.id), ...JSON.parse(endpointIdentity(entry))]);
+}
+
+function alternativeId(entry, suffix = 1) {
+  const source = String(entry.appProviderId || entry.id);
+  const flat = source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40) || "provider";
+  const digest = crypto.createHash("sha256").update(source).digest("hex").slice(0, 10);
+  return suffix === 1 ? `p_app_${flat}_${digest}` : `p_app_${flat.slice(0, 36)}_${digest}_${suffix}`;
+}
+
+function legacyAppIdMatches(entry, id) {
+  const folded = String(id).toLowerCase();
+  if (folded === entry.id.toLowerCase() || folded === alternativeId(entry).toLowerCase()) return true;
+  const stem = alternativeId(entry, 2).slice(0, -1).toLowerCase();
+  return folded.startsWith(stem) && /^[0-9]+$/.test(folded.slice(stem.length));
+}
+
 function mergeCatalogue(curated, synced, options) {
   const merged = [];
-  const seen = new Set();
+  const seenEndpoints = new Set();
 
   const curatedByUrl = new Map();
   for (const entry of Array.isArray(curated) ? curated : []) {
@@ -250,55 +283,127 @@ function mergeCatalogue(curated, synced, options) {
     curatedByUrl.set(key, entry);
   }
 
+  // Custom pool IDs own credential files. Reserve them before assigning any
+  // Settings IDs so an ID collision can never make two cards share credentials.
+  const customByUrl = new Map();
+  const customIds = new Set();
+  for (const entry of Array.isArray(options && options.customs) ? options.customs : []) {
+    if (!entry || !entry.id) continue;
+    const key = normalizeBaseUrl(entry.baseUrl);
+    const id = String(entry.id).toLowerCase();
+    if (!key || customByUrl.has(key) || customIds.has(id)) continue;
+    customByUrl.set(key, entry);
+    customIds.add(id);
+  }
+  const blockedIds = new Set((options?.reservedIds || []).map(id => String(id).toLowerCase()));
+  const usedIds = new Set([...customIds, ...blockedIds]);
+  const owners = options?.owners || [];
+  const assigned = new Map(owners.map(record => [record.identity, record.id]));
+  const owned = new Map(owners.map(record => [record.id.toLowerCase(), record.identity]));
+  function hasDurableOwner(entry) {
+    const identity = settingsIdentity(entry);
+    const id = assigned.get(identity)?.toLowerCase();
+    return Boolean(id && !usedIds.has(id) && owned.get(id) === identity);
+  }
   const syncedByUrl = new Map();
   for (const entry of Array.isArray(synced) ? synced : []) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (!key || syncedByUrl.has(key)) continue;
-    syncedByUrl.set(key, entry);
+    if (!key) continue;
+    const previous = syncedByUrl.get(key);
+    if (!previous || (!hasDurableOwner(previous) && hasDurableOwner(entry))) {
+      syncedByUrl.set(key, entry);
+    }
+  }
+  const curatedIds = new Set([...curatedByUrl.values()].map(entry => entry.id.toLowerCase()));
+  const preferredCounts = new Map();
+  for (const entry of syncedByUrl.values()) {
+    const match = curatedByUrl.get(normalizeBaseUrl(entry.baseUrl));
+    const preferred = (match && endpointIdentity(match) === endpointIdentity(entry) ? match.id : entry.id).toLowerCase();
+    preferredCounts.set(preferred, (preferredCounts.get(preferred) || 0) + 1);
+  }
+
+  function uniqueAppId(entry, preferredId) {
+    const identity = settingsIdentity(entry);
+    const existing = assigned.get(identity);
+    if (existing && !usedIds.has(existing.toLowerCase()) &&
+        owned.get(existing.toLowerCase()) === identity) {
+      usedIds.add(existing.toLowerCase());
+      return existing;
+    }
+    const folded = preferredId.toLowerCase();
+    if (!usedIds.has(folded) && !owned.has(folded) &&
+        preferredCounts.get(folded) === 1) {
+      usedIds.add(folded);
+      return preferredId;
+    }
+    let suffix = 1;
+    let candidate = alternativeId(entry, suffix);
+    while (usedIds.has(candidate.toLowerCase()) || owned.has(candidate.toLowerCase()) ||
+           curatedIds.has(candidate.toLowerCase()) || preferredCounts.has(candidate.toLowerCase())) {
+      candidate = alternativeId(entry, ++suffix);
+    }
+    usedIds.add(candidate.toLowerCase());
+    return candidate;
   }
 
   for (const entry of syncedByUrl.values()) {
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seenEndpoints.has(key)) continue;
+    seenEndpoints.add(key);
     const curatedMatch = curatedByUrl.get(key);
+    const preferredId = curatedMatch && endpointIdentity(curatedMatch) === endpointIdentity(entry) ? curatedMatch.id : entry.id;
+    const id = uniqueAppId(entry, preferredId);
     merged.push(
       curatedMatch
-        ? {
-            ...entry,
-            id: curatedMatch.id,
-            models: mergeModels(curatedMatch.models, entry.models),
-          }
-        : entry,
+        ? { ...entry, id, models: mergeModels(curatedMatch.models, entry.models) }
+        : { ...entry, id },
     );
   }
 
-  // Once the app has providers of its own, the pool mirrors the app instead of
-  // also offering the curated starter set: a pool for a provider you never
-  // configured cannot rotate anything, and shows up as an empty, broken card.
+  // A custom provider keeps its own ID and its models stay ahead of curated
+  // supplements, so an operator's 25th model is not silently discarded.
+  for (const entry of customByUrl.values()) {
+    const key = normalizeBaseUrl(entry.baseUrl);
+    if (seenEndpoints.has(key)) continue;
+    seenEndpoints.add(key);
+    const curatedMatch = curatedByUrl.get(key);
+    merged.push({
+      ...entry,
+      origin: entry.origin || "custom",
+      models: curatedMatch ? mergeModels(entry.models, curatedMatch.models) : mergeModels(entry.models, []),
+    });
+  }
+
   if (options && options.configuredOnly && merged.length > 0) return merged;
 
   for (const entry of Array.isArray(curated) ? curated : []) {
     if (!entry || !entry.id) continue;
     const key = normalizeBaseUrl(entry.baseUrl);
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
+    if (key && seenEndpoints.has(key)) continue;
+    const folded = String(entry.id).toLowerCase();
+    if (usedIds.has(folded)) continue;
+    const owner = owned.get(folded);
+    // A static starter may serve its established destination, never a pool
+    // previously bound to a different Settings endpoint.
+    if (owner && JSON.stringify(JSON.parse(owner).slice(1)) !== endpointIdentity(entry)) continue;
+    if (key) seenEndpoints.add(key);
+    usedIds.add(String(entry.id).toLowerCase());
     merged.push({ ...entry, origin: entry.origin || "catalogue" });
   }
   return merged;
 }
 
-/**
- * The provider block that goes into the manifest, from a merged catalogue.
- *
- * A declaration is published — the manifest ships with the plugin and is world
- * readable — so an endpoint that carries credentials stops the write instead of
- * travelling into it. Failing loudly is the point: a manifest with a silently
- * missing provider is a support ticket, a manifest with a key in it is an incident.
- */
 function providerDeclarations(entries) {
+  const seenIds = new Set();
   return (Array.isArray(entries) ? entries : []).map((preset) => {
+    if (typeof preset.id !== "string" || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(preset.id)) {
+      throw new Error(`Refusing to declare an invalid provider id: ${String(preset.id)}.`);
+    }
+    if (seenIds.has(preset.id.toLowerCase())) {
+      throw new Error(`Refusing to declare duplicate provider id ${preset.id}; pool credentials must never be shared.`);
+    }
+    seenIds.add(preset.id.toLowerCase());
     const problem = baseUrlProblem(preset.baseUrl);
     if (problem) {
       throw new Error(`Refusing to declare ${preset.id}: ${problem}. The manifest is published with the plugin.`);
@@ -318,14 +423,6 @@ function providerDeclarations(entries) {
   });
 }
 
-/**
- * The bare hostnames a provider list talks to, for `net.domains`.
- *
- * `net.domains` was empty while `net.anyHost` was true, so the manifest declared
- * nothing about the hosts this plugin reaches. Declaring the known endpoints does
- * not narrow anything on its own (`anyHost` stays, because a provider the operator
- * adds later must still work) — it makes the outbound set auditable.
- */
 function providerDomains(entries) {
   const hosts = new Set();
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -472,6 +569,9 @@ module.exports = {
   OWNER_PLUGIN_ID,
   MAX_SYNCED_MODELS,
   normalizeBaseUrl,
+  endpointIdentity,
+  settingsIdentity,
+  legacyAppIdMatches,
   poolIdForRow,
   modelsForRow,
   entryFromRow,

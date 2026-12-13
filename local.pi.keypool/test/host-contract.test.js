@@ -27,6 +27,7 @@ const path = require("node:path");
 const pool = require("../lib/pool");
 const probe = require("../lib/probe");
 const presets = require("../lib/presets");
+const sync = require("../lib/sync");
 
 const T0 = 1_700_000_000_000;
 
@@ -223,6 +224,13 @@ test("keys stranded under the old derived id move to the card that is served", (
   assert.equal(presets.hasPreset("openrouter"), true, "the card keeps the endpoint-derived id");
   assert.equal(presets.hasPreset(derivedId), false, "the old derived id is not served any more");
 
+  // A legacy filename alone cannot authorize migration. Record the verified
+  // Settings identity for both historical allocations before moving credentials.
+  const owner = sync.settingsIdentity(presets.getPreset("openrouter"));
+  const ownersFile = path.join(dataDir, "settings-pool-owners.json");
+  fs.writeFileSync(ownersFile, JSON.stringify({ version: 1, entries: [
+    { id: derivedId, identity: owner }, { id: "openrouter", identity: owner },
+  ] }));
   const adopted = plugin.__internals.adoptReplacedPools();
   assert.equal(adopted, 2, "both stranded keys were adopted");
 
@@ -284,6 +292,10 @@ test("partial migration drains transferred keys and never replays their stale re
   fs.writeFileSync(sourceFile, JSON.stringify(orphan));
   fs.writeFileSync(targetFile, JSON.stringify(target));
   presets.setSynced([{ id: staleId, appProviderId: "ac4c515d-320f-42f0-a278-8568f101dd43", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "chat_completions", models: [{ id: "openai/gpt-4o" }], origin: "app" }]);
+  const owner = sync.settingsIdentity(presets.getPreset("openrouter"));
+  fs.writeFileSync(path.join(dataDir, "settings-pool-owners.json"), JSON.stringify({ version: 1, entries: [
+    { id: staleId, identity: owner }, { id: "openrouter", identity: owner },
+  ] }));
   try {
     assert.equal(plugin.__internals.adoptReplacedPools(), 1);
     let remaining = JSON.parse(fs.readFileSync(sourceFile, "utf8"));

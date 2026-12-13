@@ -738,6 +738,16 @@ textarea.input {
   font-size: 12px;
 }
 
+/* The add-provider form sits under the top bar, outside any card. */
+.add-form.panel-form {
+  margin-top: 12px;
+  max-width: 900px;
+}
+
+.panel-form .add-row .field:first-child {
+  flex: 0 1 160px;
+}
+
 /* ------------------------------------------------------------------ footer */
 
 .footer {
@@ -895,4 +905,132 @@ textarea.input {
   * {
     transition: none !important;
   }
+}
+
+/* -------------------------------------------------------- provider dialogs */
+
+/* The dialog sits on <body>, not inside a card: the provider list is rebuilt on
+   every poll, and a form inside it would vanish under the operator's hands. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.38);
+}
+
+.dialog {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 520px;
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.3);
+}
+
+.dialog-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dialog-help {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dialog-fields {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dialog-label {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.models-list {
+  max-height: 260px;
+  overflow-y: auto;
+  display: grid;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-sunken);
+}
+
+.models-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.models-row:hover {
+  background: var(--row-hover);
+}
+
+.models-check {
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+/* A model id is text the provider chose: shown as written, never parsed. */
+.models-id {
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.models-empty {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.dialog-message {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dialog-message.is-error {
+  color: var(--bad);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.btn-danger {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.btn-danger:hover {
+  background: var(--bad-bg);
 }

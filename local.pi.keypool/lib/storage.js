@@ -103,9 +103,18 @@ function safeId(value) {
   return /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(raw) ? raw : null;
 }
 
+const CONFIG_FILE_IDS = new Set(["providers", "model-overrides", "settings-pool-owners"]);
+
 function poolFile(dir, providerId) {
   const id = safeId(providerId);
-  if (!id) throw new Error(`Invalid provider id: ${providerId}`);
+  if (!id || CONFIG_FILE_IDS.has(id.toLowerCase())) throw new Error(`Invalid pool provider id: ${providerId}`);
+  return path.join(dir, `${id}.json`);
+}
+
+/** Lock IDs share the JSON filename namespace but may name configuration files. */
+function lockFile(dir, providerId) {
+  const id = safeId(providerId);
+  if (!id) throw new Error(`Invalid provider lock id: ${providerId}`);
   return path.join(dir, `${id}.json`);
 }
 
@@ -271,6 +280,18 @@ function backupPathFor(file) {
   return `${file}${BACKUP_SUFFIX}`;
 }
 
+// A successful backup recovery does not acknowledge the lost generation.
+// An operator must explicitly recover or archive quarantined copies first.
+function hasQuarantine(file) {
+  const prefix = (path.basename(file) + CORRUPT_SUFFIX).toLowerCase();
+  try {
+    return fs.readdirSync(path.dirname(file)).some(name => name.toLowerCase().startsWith(prefix));
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * Take `<name>.corrupt-<timestamp>`, with the timestamp in a form Windows accepts:
  * `:` and `.` are illegal in a file name there, so an ISO string is flattened
@@ -353,7 +374,18 @@ function quarantineFile(file, date) {
  * A structural problem (an absurdly large file) still throws: that is not a
  * corruption to route around, it is a file this plugin must not load.
  */
-function readJsonReported(file, validate = () => true) {
+// Configuration recovery is not consent to reuse the older destination.
+function hasPendingRecovery(file) {
+  try {
+    fs.lstatSync(file + ".recovery-pending");
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function readJsonReported(file, validate = () => true, { requireRecoveryAcknowledgement = false } = {}) {
   let raw = null;
   let reason = null;
   try { raw = readTextFile(file); }
@@ -395,6 +427,11 @@ function readJsonReported(file, validate = () => true) {
       /* the backup is corrupt too */
     }
     if (valid) {
+      if (requireRecoveryAcknowledgement && !reason && raw === null) {
+        // Publish the marker before restoring the primary. A crash or failed
+        // marker write must not turn stale configuration into authorization.
+        writeJsonAtomic(file + ".recovery-pending", { reason: "primary file was missing; verify the restored destination" }, { skipBackup: true });
+      }
       let restoreError = null;
       // Do not save over a primary that failed quarantine: writeJsonAtomic would
       // back up the corrupt bytes over the good backup. The restore itself is an
@@ -541,7 +578,7 @@ function createStore(dir, options) {
 
   const held = new Set();
   function withLock(providerId, fn) {
-    const file = poolFile(dir, providerId);
+    const file = lockFile(dir, providerId);
     if (held.has(file)) throw new Error("Store locked by this transaction; nested explicit locks are not allowed.");
     // A lock left behind by a process that died inside the critical section used to
     // disable this provider for good: every later read and every credential request
@@ -566,7 +603,7 @@ function createStore(dir, options) {
     );
   }
   // Internal calls made by an existing synchronous transaction reuse its lock.
-  const access = (providerId, fn) => held.has(poolFile(dir, providerId)) ? fn() : withLock(providerId, fn);
+  const access = (providerId, fn) => held.has(lockFile(dir, providerId)) ? fn() : withLock(providerId, fn);
   function withLocks(providerIds, fn) {
     const ids = [...new Set(providerIds)].sort();
     const acquire = index => index === ids.length ? fn() : withLock(ids[index], () => acquire(index + 1));
@@ -576,6 +613,43 @@ function createStore(dir, options) {
     const report = access(providerId, () => readJsonReported(poolFile(dir, providerId), validPool(providerId)));
     notify(report);
     return report;
+  }
+
+  function removeFiles(providerId) {
+    const file = poolFile(dir, providerId);
+    // Remove the backup first so a crash cannot resurrect a deleted pool.
+    for (const target of [backupPathFor(file), file]) {
+      try { fs.unlinkSync(target); }
+      catch (error) { if (!error || error.code !== "ENOENT") throw error; }
+    }
+  }
+
+  // Destructive operations must not use the recovery reader: a missing primary
+  // after quarantine is not proof that the original pool contained no keys.
+  function inspectForRemoval(providerId) {
+    const file = poolFile(dir, providerId);
+    if (hasQuarantine(file)) {
+      throw new Error("Cannot safely remove this provider: quarantined pool data remains. Recover or archive it before retrying; no files were deleted.");
+    }
+    const inspect = target => {
+      try {
+        const raw = readTextFile(target);
+        if (raw === null) return null;
+        const value = JSON.parse(raw);
+        if (!validPool(providerId)(value)) throw new Error("invalid pool document");
+        return value;
+      } catch (error) {
+        throw new Error(`Cannot safely remove this provider: its pool could not be read (${error.message || error}). Repair or recover it before retrying; no files were deleted.`);
+      }
+    };
+    const primary = inspect(file);
+    const backup = inspect(backupPathFor(file));
+    // A valid empty primary is authoritative after intentional key removal.
+    // Without a primary, the backup may be the only copy of live credentials.
+    const current = primary || backup;
+    if (current && current.keys.length) {
+      throw new Error(`This provider still holds ${current.keys.length} key(s). Remove every key first; the provider and pool files were retained.`);
+    }
   }
 
   return {
@@ -590,22 +664,28 @@ function createStore(dir, options) {
       return access(providerId, () => writeJsonAtomic(poolFile(dir, providerId), value, { validate: validPool(providerId) }));
     },
     remove(providerId) {
+      return access(providerId, () => removeFiles(providerId));
+    },
+    removeEmpty(providerId) {
       return access(providerId, () => {
-        const file = poolFile(dir, providerId);
-        // Remove the backup first so a crash after removing the primary cannot
-        // resurrect the deleted pool on the next read.
-        for (const target of [backupPathFor(file), file]) {
-          try { fs.unlinkSync(target); }
-          catch (error) { if (!error || error.code !== "ENOENT") throw error; }
-        }
+        inspectForRemoval(providerId);
+        removeFiles(providerId);
       });
+    },
+    // Unlike the display list, an unreadable directory must fail closed for
+    // allocation. Even a quarantine-only filename reserves that pool ID.
+    listReservedIds() {
+      return [...new Set(fs.readdirSync(dir).flatMap(name => {
+        const match = /^([a-zA-Z][a-zA-Z0-9_-]{0,63})\.json(?:\.bak)?(?:\.corrupt-.+)?$/i.exec(name);
+        return match && !CONFIG_FILE_IDS.has(match[1].toLowerCase()) ? [match[1]] : [];
+      }))].sort();
     },
     listFiles() {
       try {
         return [...new Set(fs.readdirSync(dir)
           .filter(name => /\.json(?:\.bak)?$/.test(name))
           .map(name => name.replace(/\.json(?:\.bak)?$/, ""))
-          .filter(id => safeId(id)))].sort();
+          .filter(id => safeId(id) && !CONFIG_FILE_IDS.has(id.toLowerCase())))].sort();
       } catch {
         return [];
       }
@@ -621,6 +701,8 @@ module.exports = {
   readJsonReported,
   renameWithRetry,
   backupPathFor,
+  hasQuarantine,
+  hasPendingRecovery,
   quarantinePathFor,
   poolFile,
   safeId,

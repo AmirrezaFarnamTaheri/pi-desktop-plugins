@@ -525,3 +525,14 @@ destination key. Receipts for a source are released after its primary and backup
 are removed. This is cooperative crash recovery, not an atomic transaction
 across two independent filesystem documents. Backups and receipt digests are
 private operational data.
+
+### Recovering a missing custom-provider configuration
+
+If `providers.json` disappears and its backup is restored, the pool writes
+`providers.json.recovery-pending` before publishing the restored file. Custom
+credentials stay blocked, including after restarting the plugin. The backup may
+describe an older endpoint. Stop the plugin, inspect and correct every restored
+provider's URL and API style, recover any quarantined configuration, and archive
+the recovery-pending marker outside the data directory only after confirming the
+destinations. Restart or refresh the catalogue. A normal first run without a
+provider file or backup does not require this acknowledgement.

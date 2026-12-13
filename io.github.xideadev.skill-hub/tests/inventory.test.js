@@ -48,9 +48,10 @@ test('every shipped skill has name + description frontmatter matching its filena
   }
 });
 
-test('/learn is declared in contributes.commands', () => {
+test('the namespaced palette command does not shadow the extension /learn command', () => {
   const ids = (manifest.contributes.commands || []).map((entry) => entry.id);
-  assert.ok(ids.includes('learn'), `/learn is registered by the extension but not declared: ${ids.join(', ')}`);
+  assert.ok(ids.includes('skill-hub.learn'), 'the palette command is declared');
+  assert.ok(!ids.includes('learn'), 'bare /learn belongs to the extension');
 });
 
 test('one version, read from the manifest', () => {
